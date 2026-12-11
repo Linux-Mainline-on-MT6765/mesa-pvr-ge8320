@@ -1010,13 +1010,18 @@ static bool
 pvr_can_fetch_merge_destination(const struct pvr_device_info *dev_info,
                                 const struct pvr_transfer_cmd *transfer_cmd)
 {
+   const bool fill =
+      (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U;
+
    return pvr_is_ge8320(dev_info) &&
           !PVR_HAS_ENHANCEMENT(dev_info, 42064) &&
-          transfer_cmd->source_count == 1U &&
           (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U &&
-          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) == 0U &&
-          transfer_cmd->sources[0].surface.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED &&
-          transfer_cmd->dst.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED;
+          (fill ? transfer_cmd->source_count == 0U
+                : transfer_cmd->source_count == 1U) &&
+          transfer_cmd->dst.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED &&
+          (fill ||
+           transfer_cmd->sources[0].surface.mem_layout !=
+              PVR_MEMLAYOUT_3DTWIDDLED);
 }
 
 /**
@@ -1768,6 +1773,39 @@ pvr_sampler_image_state(struct pvr_transfer_ctx *ctx,
                uf_image++;
             }
          }
+      }
+
+      /* A constant-source merge has no source surface, but still needs the
+       * destination texture bound to fetch the untouched aspect.
+       */
+      if (state->shader_props.const_source) {
+         const struct pvr_device_info *dev_info =
+            &transfer_cmd->cmd_buffer->device->pdevice->dev_info;
+         const bool nn_coords = state->shader_props.layer_props.linear ||
+                                !state->shader_props.iterated;
+         VkResult result;
+
+         result = pvr_sampler_state_for_surface(dev_info,
+                                                &transfer_cmd->dst,
+                                                PVR_FILTER_POINT,
+                                                sh_reg_layout,
+                                                1U,
+                                                nn_coords,
+                                                mem_ptr);
+         if (result != VK_SUCCESS)
+            return result;
+
+         result = pvr_image_state_for_surface(ctx,
+                                              transfer_cmd,
+                                              &transfer_cmd->dst,
+                                              1U,
+                                              0U,
+                                              sh_reg_layout,
+                                              state,
+                                              1U,
+                                              mem_ptr);
+         if (result != VK_SUCCESS)
+            return result;
       }
    }
 
@@ -2707,7 +2745,11 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
    state->dynamic_const_reg_ptr = 0U;
    state->usc_const_reg_ptr = 0U;
 
-   if ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U) {
+   const bool merge_dst =
+      pvr_can_fetch_merge_destination(dev_info, transfer_cmd);
+
+   if ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U &&
+       !merge_dst) {
       uint32_t packed_color[4U] = { 0U };
 
       if (transfer_cmd->source_count != 0U)
@@ -2755,7 +2797,7 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
       state->pds_shader_task_offset = 0U;
       state->uni_tex_code_offset = 0U;
       state->tex_state_data_offset = 0U;
-   } else if (transfer_cmd->source_count > 0U) {
+   } else if (transfer_cmd->source_count > 0U || merge_dst) {
       const struct pvr_tq_frag_sh_reg_layout nop_sh_reg_layout = {
          /* TODO: Setting this to 1 so that we don't try to pvr_bo_alloc() with
           * zero size. The device will ignore the PDS program if USC_SHAREDSIZE
@@ -2779,17 +2821,20 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
       state->shader_props.iterated = false;
 
       state->shader_props.layer_props.sample =
+         transfer_cmd->source_count > 0U &&
          transfer_cmd->sources[0].surface.mem_layout ==
-         PVR_MEMLAYOUT_3DTWIDDLED;
+            PVR_MEMLAYOUT_3DTWIDDLED;
 
       /* GE8320 FastScale drops the IPF foreground, so the DSMERGE shader is
        * the background object and cannot rely on framebuffer fetch to read
-       * the untouched aspect. Sample it from the destination instead. 3D
-       * destinations would need a third coordinate, so keep the old path
-       * there.
+       * the untouched aspect. Sample it from the destination instead. A
+       * single-aspect transfer clear has no source image, so it generates the
+       * clear value in the shader from the packed clear color. 3D destinations
+       * would need a third coordinate, so keep the old path there.
        */
-      state->shader_props.fetch_dst_texture =
-         pvr_can_fetch_merge_destination(dev_info, transfer_cmd);
+      state->shader_props.fetch_dst_texture = merge_dst;
+      state->shader_props.const_source =
+         merge_dst && transfer_cmd->source_count == 0U;
 
       result = pvr_msaa_state(dev_info, transfer_cmd, state, 0);
       if (result != VK_SUCCESS)
@@ -2798,7 +2843,8 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
       state->shader_props.pick_component =
          pvr_pick_component_needed(&state->custom_mapping);
 
-      if (state->filter[0] == PVR_FILTER_LINEAR &&
+      if (transfer_cmd->source_count > 0U &&
+          state->filter[0] == PVR_FILTER_LINEAR &&
           pvr_requires_usc_linear_filter(
              transfer_cmd->sources[0].surface.vk_format)) {
          if (pvr_int_pbe_usc_linear_filter(
@@ -2854,13 +2900,29 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
 
       pvr_dma_texture_floats(transfer_cmd, state, sh_reg_layout, dma_space);
 
-      if (transfer_cmd->sources[0].surface.mem_layout ==
-          PVR_MEMLAYOUT_3DTWIDDLED) {
+      if (transfer_cmd->source_count > 0U &&
+          transfer_cmd->sources[0].surface.mem_layout ==
+             PVR_MEMLAYOUT_3DTWIDDLED) {
          dma_space[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
             fui(transfer_cmd->sources[0].surface.z_position);
       }
 
       pvr_write_usc_constants(sh_reg_layout, dma_space);
+
+      if (state->shader_props.const_source && !state->empty_dst) {
+         uint32_t packed_color[4U] = { 0U };
+
+         result = pvr_pack_clear_color(transfer_cmd->dst.vk_format,
+                                       transfer_cmd->clear_color,
+                                       packed_color);
+         if (result != VK_SUCCESS)
+            return result;
+
+         assert(sh_reg_layout->dynamic_consts.count >= 2U);
+         dma_space[sh_reg_layout->dynamic_consts.offset] = packed_color[0U];
+         dma_space[sh_reg_layout->dynamic_consts.offset + 1U] =
+            packed_color[1U];
+      }
 
       if (pvr_pick_component_needed(&state->custom_mapping))
          pvr_dma_texel_unwind(state, sh_reg_layout, dma_space);
@@ -5704,11 +5766,12 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
        * GE8320 FastScale only runs the background object, so the clip path's
        * foreground merge never executes. There the transfer shader fetches the
        * untouched aspect from the destination texture instead, which works
-       * without the byte mask.
+       * without the byte mask. A transfer clear has no source image, so the
+       * shader generates the clear value from the packed clear color.
        */
-      if ((!PVR_HAS_ENHANCEMENT(dev_info, 42064) &&
-           !pvr_can_fetch_merge_destination(dev_info, active_cmd)) ||
-          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U) {
+      if ((!PVR_HAS_ENHANCEMENT(dev_info, 42064) ||
+           (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U) &&
+          !pvr_can_fetch_merge_destination(dev_info, active_cmd)) {
          return pvr_reroute_to_clip(ctx,
                                     active_cmd,
                                     &active_cmd->scissor,

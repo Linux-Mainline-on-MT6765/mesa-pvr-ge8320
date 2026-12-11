@@ -908,6 +908,25 @@ pvr_uscgen_tq_frag_coords(nir_builder *b,
    return coords;
 }
 
+/* Whether the merge format needs two words of source data (D32S8) or one
+ * (D24S8). Used when the source is a packed clear color instead of a texture.
+ */
+static bool pbe_const_source_is_64bit(enum pvr_transfer_pbe_pixel_src format)
+{
+   switch (format) {
+   case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D32S8_D32S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
+      return true;
+
+   case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
+      return false;
+
+   default:
+      UNREACHABLE("Const source requires a depth/stencil merge format");
+   }
+}
+
 pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
                           const struct pvr_tq_shader_properties *shader_props,
                           struct pvr_tq_frag_sh_reg_layout *sh_reg_layout)
@@ -958,13 +977,31 @@ pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
    };
 
    nir_def *loaded_data;
-   nir_def *coords =
-      pvr_uscgen_tq_frag_coords(&b, &next_sh, shader_props, sh_reg_layout);
 
    assert(!layer_props->linear);
 
-   loaded_data =
-      pvr_uscgen_tq_frag_load(&b, 0, coords, shader_props, sh_reg_layout);
+   if (shader_props->const_source) {
+      /* A single-aspect transfer clear has no source image. The packed clear
+       * color comes in through the dynamic constants in the same layout the
+       * equivalent image fetch would have produced.
+       */
+      const unsigned const_base = sh_reg_layout->dynamic_consts.offset;
+      const bool is_64bit = pbe_const_source_is_64bit(layer_props->pbe_format);
+      nir_def *lo =
+         nir_load_preamble(&b, 1, 32, .base = next_sh + const_base);
+      nir_def *hi =
+         nir_load_preamble(&b, 1, 32, .base = next_sh + const_base + 1);
+
+      next_sh += 2;
+
+      loaded_data = is_64bit ? nir_vec2(&b, lo, hi) : lo;
+   } else {
+      nir_def *coords =
+         pvr_uscgen_tq_frag_coords(&b, &next_sh, shader_props, sh_reg_layout);
+
+      loaded_data =
+         pvr_uscgen_tq_frag_load(&b, 0, coords, shader_props, sh_reg_layout);
+   }
 
    loaded_data =
       pvr_uscgen_tq_frag_conv(&b, loaded_data, layer_props->pbe_format);

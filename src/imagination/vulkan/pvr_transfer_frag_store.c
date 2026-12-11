@@ -165,6 +165,9 @@ static uint32_t pvr_transfer_frag_shader_key(
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->fetch_dst_texture;
 
+   shift_hash(hash, 1U);
+   hash |= (uint32_t)shader_props->const_source;
+
    shift_hash(hash, num_layers_bits);
    /* Just 1 layer. */
    hash |= 1;
