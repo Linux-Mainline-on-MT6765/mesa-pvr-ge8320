@@ -68,6 +68,18 @@ struct pvr_tq_shader_properties {
    /* Sample specific channel of pixel. */
    bool pick_component;
 
+   /* Fetch the untouched depth/stencil aspect from the destination texture
+    * instead of the framebuffer, for FastScale merges without a PBE byte
+    * mask.
+    */
+   bool fetch_dst_texture;
+
+   /* Use the packed clear color from the dynamic constants instead of
+    * sampling a source image. Used to merge a single-aspect transfer clear
+    * into a packed depth/stencil destination.
+    */
+   bool const_source;
+
    struct pvr_tq_layer_properties {
       /* Controls whether we need to send the sample count to the TPU. */
       bool msaa;
