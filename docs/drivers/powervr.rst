@@ -51,6 +51,7 @@ GE7800    Series 7XE  Rogue        15.5.1.64
 GE8300    Series 8XE  Rogue        22.67.54.30
 GE8300    Series 8XE  Rogue        22.68.54.30
 GE8300    Series 8XE  Rogue        22.102.54.38
+GE8320    Series 8XE  Rogue        22.87.104.18
 BXE-2-32  B-Series    Rogue        36.29.52.182
 BXE-4-32  B-Series    Rogue        36.50.54.182
 ========= =========== ============ ==============

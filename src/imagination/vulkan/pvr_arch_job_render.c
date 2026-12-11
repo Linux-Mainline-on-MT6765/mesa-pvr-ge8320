@@ -126,10 +126,10 @@ void pvr_arch_rt_mtile_info_init(const struct pvr_device_info *dev_info,
 
    rogue_get_num_macrotiles_xy(dev_info, &info->mtiles_x, &info->mtiles_y);
 
-   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
-      assert(PVR_GET_FEATURE_VALUE(dev_info,
-                                   simple_parameter_format_version,
-                                   0) == 2);
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+       PVR_GET_FEATURE_VALUE(dev_info,
+                             simple_parameter_format_version,
+                             0) == 2) {
       /* Set up 16 macrotiles with a multiple of 2x2 tiles per macrotile,
        * which is aligned to a tile group.
        */
@@ -141,6 +141,18 @@ void pvr_arch_rt_mtile_info_init(const struct pvr_device_info *dev_info,
       info->mtile_y3 = 0;
       info->x_tile_max = ALIGN_POT(info->num_tiles_x, 2) - 1;
       info->y_tile_max = ALIGN_POT(info->num_tiles_y, 2) - 1;
+   } else if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
+      /* Version 1 of the simple parameter format uses a single macrotile
+       * spanning the whole render target.
+       */
+      info->mtile_x1 = info->num_tiles_x;
+      info->mtile_y1 = info->num_tiles_y;
+      info->mtile_x2 = 0;
+      info->mtile_y2 = 0;
+      info->mtile_x3 = 0;
+      info->mtile_y3 = 0;
+      info->x_tile_max = info->num_tiles_x - 1;
+      info->y_tile_max = info->num_tiles_y - 1;
    } else {
       /* Set up 16 macrotiles with a multiple of 4x4 tiles per macrotile. */
       info->mtile_x1 = ALIGN_POT(DIV_ROUND_UP(info->num_tiles_x, 4), 4);
@@ -157,10 +169,10 @@ void pvr_arch_rt_mtile_info_init(const struct pvr_device_info *dev_info,
    info->tiles_per_mtile_y = info->mtile_y1 * samples_in_y;
 }
 
-/* Note that the unit of the return value depends on the GPU. For cores with the
- * simple_internal_parameter_format feature the returned size is interpreted as
- * the number of region headers. For cores without this feature its interpreted
- * as the size in dwords.
+/* Note that the unit of the return value depends on the GPU. For cores using
+ * the version 2 simple parameter format the returned size is interpreted by
+ * the firmware as the number of region headers. For every other format the
+ * firmware expects the size of the region header array in dwords.
  */
 static uint64_t
 pvr_rt_get_isp_region_size(struct pvr_device *device,
@@ -184,6 +196,12 @@ pvr_rt_get_isp_region_size(struct pvr_device *device,
       if (version == 2) {
          /* One region header per 2x2 tile group. */
          rgn_size /= (2U * 2U);
+      } else {
+         /* The firmware expects the size in dwords. */
+         const uint64_t single_rgn_header_size =
+            rogue_get_region_header_size(dev_info);
+
+         rgn_size = DIV_ROUND_UP(rgn_size * single_rgn_header_size, 4);
       }
    } else {
       const uint64_t single_rgn_header_size =
