@@ -289,6 +289,16 @@ static VkResult pvr_device_init_compute_idfwdf_state(struct pvr_device *device)
    /* Fill the shareds buffer. */
    dword_ptr = (uint32_t *)device->idfwdf_state.shareds_bo->bo->map;
 
+   /* Compile-time check that the shared register layout does not overlap. */
+   STATIC_ASSERT(PVR_DW_TO_BYTES(PVR_IDFWDF_DATA_SMP) >=
+                 sizeof(image_state.words));
+   STATIC_ASSERT(PVR_DW_TO_BYTES(PVR_IDFWDF_DATA_ADDR_LO -
+                                 PVR_IDFWDF_DATA_SMP) >=
+                 sizeof(sampler_state.words));
+   STATIC_ASSERT(PVR_DW_TO_BYTES(_PVR_IDFWDF_DATA_COUNT -
+                                 PVR_IDFWDF_DATA_ADDR_LO) >=
+                 2 * sizeof(uint32_t));
+
    memcpy(&dword_ptr[PVR_IDFWDF_DATA_TEX],
           image_state.words,
           sizeof(image_state.words));
