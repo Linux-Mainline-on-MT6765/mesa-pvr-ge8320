@@ -126,10 +126,12 @@ enum pvr_load_store_sr_data {
 
 /** IDFWDF shader data; shared registers. */
 enum pvr_idfwdf_sr_data {
+   /* TEX and SMP state are four dwords each (two 64-bit hardware words). */
    PVR_IDFWDF_DATA_TEX = 0,
    PVR_IDFWDF_DATA_SMP = 4,
 
-   PVR_IDFWDF_DATA_ADDR_LO,
+   /* The fence store address must not overlap the sampler state. */
+   PVR_IDFWDF_DATA_ADDR_LO = PVR_IDFWDF_DATA_SMP + 4,
    PVR_IDFWDF_DATA_ADDR_HI,
 
    _PVR_IDFWDF_DATA_COUNT,
