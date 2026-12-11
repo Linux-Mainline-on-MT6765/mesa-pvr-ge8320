@@ -3183,10 +3183,6 @@ pvr_isp_prim_block_tsp_vertex_block(const struct pvr_device_info *dev_info,
       /* Skipped optional primitive id. */
       for (uint32_t i = 0U; i < tsp_comp_format_in_dw; i++)
          *cs_ptr++ = 0x88888888U;
-   } else {
-      /* Align back to 64 bits. */
-      if (((uintptr_t)cs_ptr & 7U) != 0U)
-         cs_ptr++;
    }
 
    *cs_ptr_out = cs_ptr;
@@ -3649,6 +3645,7 @@ pvr_isp_primitive_block_size(const struct pvr_device_info *dev_info,
    uint32_t num_tsp_vertices_per_isp_vertex;
    uint32_t isp_vertex_data_size_dw;
    bool color_fill = (src == NULL);
+   uint32_t trailing_pad_dw;
    uint32_t tsp_comp_format_dw;
    uint32_t isp_state_size_dw;
    uint32_t pds_state_size_dw;
@@ -3673,7 +3670,23 @@ pvr_isp_primitive_block_size(const struct pvr_device_info *dev_info,
       /* Round to even for 64 bit boundary. */
       idx_data_size_dw = ALIGN_POT(num_mappings, 2U);
       tsp_comp_format_dw = 0U;
-      isp_state_size_dw = 4U;
+
+      /* SIPF v1 writes ISPCTL, ISPA, the compression size word and the two
+       * ISP compression words (five dwords). SIPF v2 writes the vertex format
+       * word followed by ISPCTL and ISPA (four dwords).
+       */
+      if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2)) {
+         isp_state_size_dw = 4U;
+         trailing_pad_dw = 0U;
+      } else {
+         isp_state_size_dw = 5U;
+         /* Keep every block an even number of dwords so the next primitive
+          * block stays 8-byte aligned. The pad is structural, so the size
+          * function is independent of the stream address.
+          */
+         trailing_pad_dw = 1U;
+      }
+
       pds_state_size_dw = 8U;
    } else {
       tsp_comp_format_dw = color_fill ? 0U : PVR_TRANSFER_NUM_LAYERS;
@@ -3691,13 +3704,15 @@ pvr_isp_primitive_block_size(const struct pvr_device_info *dev_info,
       /* 4 triangles fit in 3 dw: t0t0t0t1_t1t1t2t2_t2t3t3t3. */
       idx_data_size_dw = num_mappings + DIV_ROUND_UP(num_mappings, 2U);
       isp_state_size_dw = 5U;
+      trailing_pad_dw = 0U;
       pds_state_size_dw = 7U;
    }
 
    stream_size =
       tsp_data_size + PVR_DW_TO_BYTES(idx_data_size_dw + tsp_comp_format_dw +
                                       isp_vertex_data_size_dw +
-                                      isp_state_size_dw + pds_state_size_dw);
+                                      isp_state_size_dw + pds_state_size_dw +
+                                      trailing_pad_dw);
 
    return stream_size;
 }
@@ -3839,6 +3854,13 @@ pvr_isp_primitive_block(const struct pvr_device_info *dev_info,
       if (result != VK_SUCCESS)
          return result;
    }
+
+   /* Structural trailing pad keeps every v1 block an even number of dwords and
+    * is part of pvr_isp_primitive_block_size().
+    */
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+       !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2))
+      *(*cs_ptr_out)++ = 0U;
 
    assert((*cs_ptr_out - cs_ptr_start) * sizeof(cs_ptr_start[0]) ==
           stream_size_in_bytes);
@@ -4394,7 +4416,15 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
    }
 
    pvr_csb_pack (&regs->isp_render, CR_ISP_RENDER, reg) {
-      reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_2D;
+      /* SIPF v1 fast-2D primitives complete but trip the fragment watchdog on
+       * this firmware generation; fast-scale mode handles the same IPF stream
+       * correctly and keeps the transfer queue quiet.
+       */
+      if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+          !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2))
+         reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_SCALE;
+      else
+         reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_2D;
    }
 
    if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2) &&
@@ -4783,6 +4813,69 @@ static void pvr_split_rect(uint32_t stride,
    rect_b->extent.width = texel_unwind;
    rect_b->offset.y = 0;
    rect_b->extent.height = height;
+}
+
+static bool
+pvr_is_ge8320(const struct pvr_device_info *dev_info)
+{
+   return pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
+}
+
+static bool
+pvr_use_double_stride_background(
+   const struct pvr_device_info *dev_info,
+   const struct pvr_transfer_cmd *transfer_cmd,
+   const struct pvr_transfer_custom_mapping *custom_mapping)
+{
+   const struct pvr_rect_mapping *mapping = &transfer_cmd->sources[0].mappings[0];
+   const bool unscaled = transfer_cmd->source_count == 0U ||
+      (mapping->src_rect.extent.width == mapping->dst_rect.extent.width &&
+       mapping->src_rect.extent.height == mapping->dst_rect.extent.height);
+
+   return pvr_is_ge8320(dev_info) && custom_mapping->double_stride &&
+          unscaled &&
+          custom_mapping->texel_unwind_src == 0U &&
+          custom_mapping->texel_unwind_dst == 0U &&
+          custom_mapping->texel_extend_src == 1U &&
+          custom_mapping->texel_extend_dst == 1U &&
+          custom_mapping->passes[0U].source_count == 1U &&
+          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) == 0U;
+}
+
+/* The double-stride workaround splits one rectangle into two mappings that
+ * sample alternating rows. The per-mapping texture coordinates travel in the
+ * IPF foreground, but GE8320 SIPF v1 FAST_SCALE only runs the background
+ * object, so the clip stream leaves the destination untouched. Move every
+ * mapping into its own pass: each pass then has a single source mapping and
+ * can use the background-object copy path, which FAST_SCALE does execute.
+ *
+ * The background shader evaluates its texture coordinate at the destination
+ * pixel centre, so a 2:1 vertical point sample lands on the odd source row.
+ * Shift both halves up by one source row to select the even/odd rows the
+ * double-stride layout expects.
+ */
+static void
+pvr_split_mapping_passes(struct pvr_transfer_custom_mapping *custom_mapping)
+{
+   struct pvr_transfer_pass *pass = &custom_mapping->passes[0U];
+   struct pvr_transfer_wa_source *src = &pass->sources[0U];
+   uint32_t mapping_count = src->mapping_count;
+
+   if (mapping_count <= 1U)
+      return;
+
+   for (uint32_t i = 1U; i < mapping_count; i++) {
+      struct pvr_transfer_pass *new_pass =
+         pvr_create_pass(custom_mapping, pass->dst_offset);
+      struct pvr_transfer_wa_source *new_src =
+         pvr_create_source(new_pass, src->src_offset, src->extend_height);
+
+      *pvr_create_mapping(new_src) = src->mappings[i];
+      new_src->mappings[0U].src_rect.offset.y--;
+   }
+
+   src->mappings[0U].src_rect.offset.y--;
+   src->mapping_count = 1U;
 }
 
 static bool pvr_rect_width_covered_by(const VkRect2D *rect_a,
@@ -5220,6 +5313,21 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
                                   custom_mapping);
    }
 
+   /* GE8320 SIPF v1 FAST_SCALE does not execute the IPF foreground, so the
+    * clip path cannot carry the per-mapping texture coordinates of the
+    * double-stride workaround. Split those mappings into one background-only
+    * copy pass each. Unwind and texel-extend paths keep the existing clip
+    * behaviour until they have their own hardware-verified replacement.
+    */
+   if (pvr_use_double_stride_background(dev_info, transfer_cmd, custom_mapping)) {
+      pvr_split_mapping_passes(custom_mapping);
+
+      /* Clip rects were merged across the original mappings; rebuild them per
+       * pass now that each pass carries a single mapping.
+       */
+      pvr_map_clip_rects(custom_mapping);
+   }
+
    return true;
 }
 
@@ -5522,7 +5630,10 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
 
       pvr_modify_command(&state->custom_mapping, pass_idx, active_cmd);
 
-      if (state->custom_mapping.double_stride ||
+      if ((state->custom_mapping.double_stride &&
+           !pvr_use_double_stride_background(dev_info,
+                                             transfer_cmd,
+                                             &state->custom_mapping)) ||
           pass->sources[0].mapping_count > 1U || pass->source_count > 1U) {
          result =
             pvr_3d_clip_blit(ctx, active_cmd, prep_data, pass_idx, finished_out);
@@ -5743,6 +5854,7 @@ pvr_submit_info_flags_init(const struct pvr_device_info *const dev_info,
 static void pvr_transfer_job_ws_submit_info_init(
    struct pvr_transfer_ctx *ctx,
    struct pvr_transfer_submit *submit,
+   uint32_t first_prep_idx,
    struct vk_sync *wait,
    struct pvr_winsys_transfer_submit_info *submit_info)
 {
@@ -5752,11 +5864,13 @@ static void pvr_transfer_job_ws_submit_info_init(
    submit_info->frame_num = device->global_queue_present_count;
    submit_info->job_num = device->global_cmd_buffer_submit_count;
    submit_info->wait = wait;
+
    submit_info->cmd_count = submit->prep_count;
 
    for (uint32_t i = 0U; i < submit->prep_count; i++) {
-      struct pvr_winsys_transfer_cmd *const cmd = &submit_info->cmds[i];
-      struct pvr_transfer_prep_data *prep_data = &submit->prep_array[i];
+      struct pvr_winsys_transfer_cmd *cmd = &submit_info->cmds[i];
+      struct pvr_transfer_prep_data *prep_data =
+         &submit->prep_array[first_prep_idx + i];
 
       pvr_submit_info_stream_init(ctx, prep_data, cmd);
       pvr_submit_info_flags_init(dev_info, prep_data, &cmd->flags);
@@ -5765,12 +5879,17 @@ static void pvr_transfer_job_ws_submit_info_init(
 
 static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
                                     struct pvr_transfer_submit *submit,
+                                    uint32_t first_prep_idx,
                                     struct vk_sync *wait,
                                     struct vk_sync *signal_sync)
 {
    struct pvr_winsys_transfer_submit_info submit_info;
 
-   pvr_transfer_job_ws_submit_info_init(ctx, submit, wait, &submit_info);
+   pvr_transfer_job_ws_submit_info_init(ctx,
+                                        submit,
+                                        first_prep_idx,
+                                        wait,
+                                        &submit_info);
 
    return ctx->device->ws->ops->transfer_submit(ctx->ws_ctx,
                                                 &submit_info,
@@ -5783,6 +5902,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
                                    struct vk_sync *wait,
                                    struct vk_sync *signal_sync)
 {
+   const bool submit_each_pass = pvr_is_ge8320(&ctx->device->pdevice->dev_info);
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
    struct pvr_transfer_submit *submit = &ctx->submit;
@@ -5790,44 +5910,27 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
    uint32_t pass = 0U;
    VkResult result;
 
-   /* Transfer queue might decide to do a blit in multiple passes. When the
-    * prepare doesn't set the finished flag this code will keep calling the
-    * prepare with increasing pass. If queued transfers are submitted from
-    * here we submit them straight away. That's why we only need a single
-    * prepare for the blit rather then one for each pass. Otherwise we insert
-    * each prepare into the prepare array. When the client does blit batching
-    * and we split the blit into multiple passes each pass in each queued
-    * transfer adds one more prepare. Thus the prepare array after 2
-    * pvr_queue_transfer calls might look like:
-    *
-    * +------+------++-------+-------+-------+
-    * |B0/P0 |B0/P1 || B1/P0 | B1/P1 | B1/P2 |
-    * +------+------++-------+-------+-------+
-    * F           S/U F                    S/U
-    *
-    * Bn/Pm : nth blit (queue transfer call) / mth prepare
-    * F     : fence point
-    * S/U   : update / server sync update point
+   /* The GE8320 DRM path takes one command stream per submit. Alternate prep
+    * slots so each pass can inherit the previous state. The transfer context
+    * orders the kicks, with the first waiting and the last signalling.
     */
 
    submit->prep_count = 0U;
 
    while (!finished) {
-      prev_prep_data = prep_data;
-      prep_data = &submit->prep_array[submit->prep_count++];
+      const uint32_t prep_idx = submit_each_pass ? pass & 1U : submit->prep_count;
 
-      /* Clear down the memory before we write to this prep. */
-      memset(prep_data, 0U, sizeof(*prep_data));
+      prev_prep_data = prep_data;
+      prep_data = &submit->prep_array[prep_idx];
 
       if (pass == 0U) {
          if (!pvr_3d_validate_addr(transfer_cmd))
             return vk_error(ctx->device, VK_ERROR_FEATURE_NOT_PRESENT);
-      } else {
-         /* Transfer queue workarounds could use more than one pass with 3D
-          * path.
-          */
-         prep_data->state = prev_prep_data->state;
       }
+
+      memset(prep_data, 0U, sizeof(*prep_data));
+      if (prev_prep_data)
+         prep_data->state = prev_prep_data->state;
 
       if (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FAST2D) {
          result =
@@ -5839,18 +5942,19 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
       if (result != VK_SUCCESS)
          return result;
 
-      /* Submit if we have finished the blit or if we are out of prepares. */
-      if (finished || submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
+      submit->prep_count++;
+
+      if (submit_each_pass || finished ||
+          submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
          result = pvr_submit_transfer(ctx,
                                       submit,
-                                      wait,
+                                      submit_each_pass ? prep_idx : 0U,
+                                      submit_each_pass && pass != 0U ? NULL : wait,
                                       finished ? signal_sync : NULL);
          if (result != VK_SUCCESS)
             return result;
 
-         /* Check if we need to reset prep_count. */
-         if (submit->prep_count == ARRAY_SIZE(submit->prep_array))
-            submit->prep_count = 0U;
+         submit->prep_count = 0U;
       }
 
       pass++;
