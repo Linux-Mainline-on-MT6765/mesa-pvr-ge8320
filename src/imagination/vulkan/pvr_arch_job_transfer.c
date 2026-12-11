@@ -3183,10 +3183,6 @@ pvr_isp_prim_block_tsp_vertex_block(const struct pvr_device_info *dev_info,
       /* Skipped optional primitive id. */
       for (uint32_t i = 0U; i < tsp_comp_format_in_dw; i++)
          *cs_ptr++ = 0x88888888U;
-   } else {
-      /* Align back to 64 bits. */
-      if (((uintptr_t)cs_ptr & 7U) != 0U)
-         cs_ptr++;
    }
 
    *cs_ptr_out = cs_ptr;
@@ -3649,6 +3645,7 @@ pvr_isp_primitive_block_size(const struct pvr_device_info *dev_info,
    uint32_t num_tsp_vertices_per_isp_vertex;
    uint32_t isp_vertex_data_size_dw;
    bool color_fill = (src == NULL);
+   uint32_t trailing_pad_dw;
    uint32_t tsp_comp_format_dw;
    uint32_t isp_state_size_dw;
    uint32_t pds_state_size_dw;
@@ -3673,7 +3670,23 @@ pvr_isp_primitive_block_size(const struct pvr_device_info *dev_info,
       /* Round to even for 64 bit boundary. */
       idx_data_size_dw = ALIGN_POT(num_mappings, 2U);
       tsp_comp_format_dw = 0U;
-      isp_state_size_dw = 4U;
+
+      /* SIPF v1 writes ISPCTL, ISPA, the compression size word and the two
+       * ISP compression words (five dwords). SIPF v2 writes the vertex format
+       * word followed by ISPCTL and ISPA (four dwords).
+       */
+      if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2)) {
+         isp_state_size_dw = 4U;
+         trailing_pad_dw = 0U;
+      } else {
+         isp_state_size_dw = 5U;
+         /* Keep every block an even number of dwords so the next primitive
+          * block stays 8-byte aligned. The pad is structural, so the size
+          * function is independent of the stream address.
+          */
+         trailing_pad_dw = 1U;
+      }
+
       pds_state_size_dw = 8U;
    } else {
       tsp_comp_format_dw = color_fill ? 0U : PVR_TRANSFER_NUM_LAYERS;
@@ -3691,13 +3704,15 @@ pvr_isp_primitive_block_size(const struct pvr_device_info *dev_info,
       /* 4 triangles fit in 3 dw: t0t0t0t1_t1t1t2t2_t2t3t3t3. */
       idx_data_size_dw = num_mappings + DIV_ROUND_UP(num_mappings, 2U);
       isp_state_size_dw = 5U;
+      trailing_pad_dw = 0U;
       pds_state_size_dw = 7U;
    }
 
    stream_size =
       tsp_data_size + PVR_DW_TO_BYTES(idx_data_size_dw + tsp_comp_format_dw +
                                       isp_vertex_data_size_dw +
-                                      isp_state_size_dw + pds_state_size_dw);
+                                      isp_state_size_dw + pds_state_size_dw +
+                                      trailing_pad_dw);
 
    return stream_size;
 }
@@ -3839,6 +3854,13 @@ pvr_isp_primitive_block(const struct pvr_device_info *dev_info,
       if (result != VK_SUCCESS)
          return result;
    }
+
+   /* Structural trailing pad keeps every v1 block an even number of dwords and
+    * is part of pvr_isp_primitive_block_size().
+    */
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+       !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2))
+      *(*cs_ptr_out)++ = 0U;
 
    assert((*cs_ptr_out - cs_ptr_start) * sizeof(cs_ptr_start[0]) ==
           stream_size_in_bytes);
@@ -4394,7 +4416,15 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
    }
 
    pvr_csb_pack (&regs->isp_render, CR_ISP_RENDER, reg) {
-      reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_2D;
+      /* SIPF v1 fast-2D primitives complete but trip the fragment watchdog on
+       * this firmware generation; fast-scale mode handles the same IPF stream
+       * correctly and keeps the transfer queue quiet.
+       */
+      if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+          !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2))
+         reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_SCALE;
+      else
+         reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_2D;
    }
 
    if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2) &&
