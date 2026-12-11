@@ -1004,6 +1004,21 @@ static void pvr_pbe_setup_swizzle(const struct pvr_transfer_cmd *transfer_cmd,
    }
 }
 
+static bool pvr_is_ge8320(const struct pvr_device_info *dev_info);
+
+static bool
+pvr_can_fetch_merge_destination(const struct pvr_device_info *dev_info,
+                                const struct pvr_transfer_cmd *transfer_cmd)
+{
+   return pvr_is_ge8320(dev_info) &&
+          !PVR_HAS_ENHANCEMENT(dev_info, 42064) &&
+          transfer_cmd->source_count == 1U &&
+          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U &&
+          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) == 0U &&
+          transfer_cmd->sources[0].surface.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED &&
+          transfer_cmd->dst.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED;
+}
+
 /**
  * Calculates the required PBE byte mask based on the incoming transfer command.
  *
@@ -1672,7 +1687,8 @@ pvr_sampler_image_state(struct pvr_transfer_ctx *ctx,
       for (uint32_t source = 0; source < transfer_cmd->source_count; source++) {
          struct pvr_tq_layer_properties *layer =
             &state->shader_props.layer_props;
-         uint32_t max_load = pvr_pbe_pixel_num_loads(layer->pbe_format);
+         uint32_t max_load = pvr_pbe_pixel_num_loads(layer->pbe_format) +
+                             (state->shader_props.fetch_dst_texture ? 1U : 0U);
 
          for (uint32_t load = 0U; load < max_load; load++) {
             const struct pvr_transfer_cmd_surface *surface;
@@ -1712,11 +1728,18 @@ pvr_sampler_image_state(struct pvr_transfer_ctx *ctx,
             }
 
             if (load < pvr_int_pbe_pixel_num_sampler_and_image_states(
-                          layer->pbe_format)) {
+                          layer->pbe_format) +
+                          (state->shader_props.fetch_dst_texture ? 1U : 0U)) {
                const struct pvr_device_info *dev_info =
                   &transfer_cmd->cmd_buffer->device->pdevice->dev_info;
                const bool nn_coords = state->shader_props.layer_props.linear ||
                                       !state->shader_props.iterated;
+
+               /* The destination read is a raw texel fetch at the same
+                * coordinates, never filtered.
+                */
+               if (load > 0U && state->shader_props.fetch_dst_texture)
+                  filter = PVR_FILTER_POINT;
 
                result = pvr_sampler_state_for_surface(dev_info,
                                                       surface,
@@ -2758,6 +2781,15 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
       state->shader_props.layer_props.sample =
          transfer_cmd->sources[0].surface.mem_layout ==
          PVR_MEMLAYOUT_3DTWIDDLED;
+
+      /* GE8320 FastScale drops the IPF foreground, so the DSMERGE shader is
+       * the background object and cannot rely on framebuffer fetch to read
+       * the untouched aspect. Sample it from the destination instead. 3D
+       * destinations would need a third coordinate, so keep the old path
+       * there.
+       */
+      state->shader_props.fetch_dst_texture =
+         pvr_can_fetch_merge_destination(dev_info, transfer_cmd);
 
       result = pvr_msaa_state(dev_info, transfer_cmd, state, 0);
       if (result != VK_SUCCESS)
@@ -5668,9 +5700,15 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
    if ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U) {
       /* PBE byte mask could be used for DS merge with FastScale. Clearing the
        * other channel on a DS merge requires Clip blit.
+       *
+       * GE8320 FastScale only runs the background object, so the clip path's
+       * foreground merge never executes. There the transfer shader fetches the
+       * untouched aspect from the destination texture instead, which works
+       * without the byte mask.
        */
-      if (!PVR_HAS_ENHANCEMENT(dev_info, 42064) ||
-          ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U)) {
+      if ((!PVR_HAS_ENHANCEMENT(dev_info, 42064) &&
+           !pvr_can_fetch_merge_destination(dev_info, active_cmd)) ||
+          (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U) {
          return pvr_reroute_to_clip(ctx,
                                     active_cmd,
                                     &active_cmd->scissor,
