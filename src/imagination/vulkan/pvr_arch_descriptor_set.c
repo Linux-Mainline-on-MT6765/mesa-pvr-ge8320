@@ -207,7 +207,16 @@ write_storage_image(const struct pvr_descriptor_set *set,
       image_view->image_state[is_cube ? PVR_TEXTURE_STATE_STORAGE
                                       : PVR_TEXTURE_STATE_SAMPLE];
 
-   if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)) {
+   /* Devices without the extended integer lookup are driven with F32
+    * non-normalised coordinates for image load/store; pco's image lowering
+    * never enables the integer coordinate bit there. The legacy index-lookup
+    * bit selects integer coordinate lookup, so only set it for the linear
+    * stride layout, which relies on it, and leave it clear for twiddled
+    * images.
+    */
+   if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup) &&
+       pvr_image_view_get_image(image_view)->memlayout !=
+          PVR_MEMLAYOUT_TWIDDLED) {
       struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
       ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&storage_image_desc.words[1],
                                                &word1);
