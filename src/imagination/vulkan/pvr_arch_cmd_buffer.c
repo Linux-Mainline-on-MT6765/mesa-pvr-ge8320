@@ -10303,6 +10303,23 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
             break;
          }
 
+         /* On GE8320 the in-job IDFWDF + compute fence does not order back to
+          * back dispatches: the second dispatch can start before the first one
+          * has written memory and the context may lock up. Terminate the
+          * current job and let the queue barrier event wait for it, keeping
+          * the memory dependency through the completed job.
+          */
+         if (pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
+             PVR_BVNC_PACK(22, 87, 104, 18)) {
+            result = pvr_cmd_buffer_insert_barrier_event(
+               cmd_buffer,
+               PVR_PIPELINE_STAGE_COMPUTE_BIT,
+               PVR_PIPELINE_STAGE_COMPUTE_BIT);
+            if (result != VK_SUCCESS)
+               mesa_loge("Failed to insert pipeline barrier event.");
+            break;
+         }
+
          /* Multiple dispatches can be merged into a single job. When back to
           * back dispatches have a sequential dependency (Compute -> compute
           * pipeline barrier) we need to do the following.
