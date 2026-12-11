@@ -33,6 +33,11 @@ VkResult PVR_PER_ARCH(ppp_state_create)(struct pvr_device *device,
                                         struct pvr_suballoc_bo **const bo_out,
                                         size_t *const size_out)
 {
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const uint32_t tile_size_x =
+      PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 32U);
+   const uint32_t tile_size_y =
+      PVR_GET_FEATURE_VALUE(dev_info, tile_size_y, 32U);
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    uint32_t ppp_state[3];
@@ -42,17 +47,15 @@ VkResult PVR_PER_ARCH(ppp_state_create)(struct pvr_device *device,
       header.pres_terminate = true;
    }
 
+   /* The terminate clip region is expressed in tile units. The csbgen
+    * definition documents it in 32-pixel blocks because that is the tile size
+    * of the reference core, but Rogue cores can use 16x16 tiles (e.g. the
+    * Series8XE GE8320). Using the wrong block size clips the render target to
+    * a fraction of its real size.
+    */
    pvr_csb_pack (&ppp_state[1], TA_STATE_TERMINATE0, term0) {
-      term0.clip_right =
-         DIV_ROUND_UP(
-            width,
-            ROGUE_TA_STATE_TERMINATE0_CLIP_RIGHT_BLOCK_SIZE_IN_PIXELS) -
-         1;
-      term0.clip_bottom =
-         DIV_ROUND_UP(
-            height,
-            ROGUE_TA_STATE_TERMINATE0_CLIP_BOTTOM_BLOCK_SIZE_IN_PIXELS) -
-         1;
+      term0.clip_right = DIV_ROUND_UP(width, tile_size_x) - 1;
+      term0.clip_bottom = DIV_ROUND_UP(height, tile_size_y) - 1;
    }
 
    pvr_csb_pack (&ppp_state[2], TA_STATE_TERMINATE1, term1) {
