@@ -3548,8 +3548,15 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
     */
    /* If this is single-layer fullscreen, we already do the clears in
     * pvr_sub_cmd_gfx_job_init().
+    *
+    * GE8320 does not store the background object's depth value for empty
+    * tiles, so make the depth/stencil clear explicit there (same static clear
+    * draw used for non-tile-aligned render areas).
     */
-   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1) {
+   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1 &&
+       !(is_depth_stencil &&
+         pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
+            PVR_BVNC_PACK(22, 87, 104, 18))) {
       return;
    }
 
