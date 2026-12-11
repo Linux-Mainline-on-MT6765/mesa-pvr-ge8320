@@ -726,15 +726,17 @@ static VkResult pvr_setup_texture_state_words(
                  TEXSTATE_IMAGE_WORD1,
                  word1) {
       word1 = image_word1;
-      word1.texaddr =
-         PVR_DEV_ADDR_OFFSET(word1.texaddr,
-                             plane->layer_size * view_index);
+      if (image->vk.image_type != VK_IMAGE_TYPE_3D)
+         word1.texaddr =
+            PVR_DEV_ADDR_OFFSET(word1.texaddr,
+                                plane->layer_size * view_index);
    }
 
-   if (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
+   if ((image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D ||
+        image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
        image->vk.image_type == VK_IMAGE_TYPE_3D) {
       descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
-         fui(image_view->vk.base_array_layer);
+         fui(image_view->vk.base_array_layer + view_index);
    }
 
    pvr_csb_pack (&descriptor->sampler.words[0],
@@ -1155,18 +1157,21 @@ static void pvr_setup_pbe_state(
     */
    surface_params.addr = PVR_DEV_ADDR_OFFSET(
       image->vma->dev_addr,
-      plane->offset + plane->layer_size * view_index +
-         plane->mip_levels[iview->vk.base_mip_level].offset);
+      plane->offset + plane->mip_levels[iview->vk.base_mip_level].offset);
 
-   if (!iview->vk.storage.z_slice_offset) {
+   if (image->vk.image_type != VK_IMAGE_TYPE_3D) {
       surface_params.addr =
          PVR_DEV_ADDR_OFFSET(surface_params.addr,
-                             iview->vk.base_array_layer * plane->layer_size);
+                             (view_index + iview->vk.base_array_layer) *
+                                plane->layer_size);
    }
 
    surface_params.mem_layout = image->memlayout;
    surface_params.stride = pvr_stride_from_pitch(level_pitch, iview->vk.format);
-   surface_params.depth = iview->vk.extent.depth;
+   surface_params.depth = image->vk.image_type == VK_IMAGE_TYPE_3D
+                             ? u_minify(image->vk.extent.depth,
+                                        iview->vk.base_mip_level)
+                             : iview->vk.extent.depth;
    surface_params.width = iview->vk.extent.width;
    surface_params.height = iview->vk.extent.height;
    surface_params.z_only_render = false;
@@ -1220,7 +1225,11 @@ static void pvr_setup_pbe_state(
 
 #undef PVR_DEC_IF_NOT_ZERO
 
-   render_params.slice = iview->vk.storage.z_slice_offset;
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+       iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D)
+      render_params.slice = iview->vk.base_array_layer + view_index;
+   else
+      render_params.slice = iview->vk.storage.z_slice_offset;
 
    render_params.mrt_index = mrt_index;
 
@@ -3510,6 +3519,7 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_renderpass_hwsetup_render *hw_render =
       pvr_arch_pass_info_get_hw_render(info, hw_render_idx);
    VkImageAspectFlags image_aspect;
+   VkImageAspectFlags format_aspects;
    const struct pvr_image *image;
    struct pvr_image_view *iview;
    VkFormat vk_format;
@@ -3529,24 +3539,17 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
    image = pvr_image_view_get_image(iview);
    vk_format = image->vk.format;
 
+   format_aspects = vk_format_aspects(vk_format);
+   image_aspect = format_aspects;
+
    if (is_depth_stencil) {
-      bool stencil_clear;
-      bool depth_clear;
-      bool is_stencil;
-      bool is_depth;
-
       assert(index == 0);
-
-      depth_clear = hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR;
-      stencil_clear = hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR;
-      is_stencil = vk_format_has_stencil(vk_format);
-      is_depth = vk_format_has_depth(vk_format);
-
-      /* Attempt to clear the ds attachment. Do not erroneously discard an
-       * attachment that has no depth clear but has a stencil attachment.
-       */
-      /* if not (a ∧ c) ∨ (b ∧ d) */
-      if (!((is_depth && depth_clear) || (is_stencil && stencil_clear)))
+      image_aspect &= VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (hw_render->depth_init != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         image_aspect &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (hw_render->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         image_aspect &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (image_aspect == VK_IMAGE_ASPECT_NONE)
          return;
    } else if (hw_render->color_init[index].op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
       return;
@@ -3558,23 +3561,19 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
     */
    /* If this is single-layer fullscreen, we already do the clears in
     * pvr_sub_cmd_gfx_job_init().
+    *
+    * GE8320 does not store the background object's depth value for empty
+    * tiles, so make the depth/stencil clear explicit there (same static clear
+    * draw used for non-tile-aligned render areas).
     */
-   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1) {
+   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1 &&
+       !(is_depth_stencil &&
+         pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
+            PVR_BVNC_PACK(22, 87, 104, 18))) {
       return;
    }
 
-   image_aspect = vk_format_aspects(vk_format);
-   assert((image_aspect & ~dsc_aspect_flags) == 0);
-
-   if (image_aspect & VK_IMAGE_ASPECT_DEPTH_BIT &&
-       hw_render->depth_init != VK_ATTACHMENT_LOAD_OP_CLEAR) {
-      image_aspect &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
-   }
-
-   if (image_aspect & VK_IMAGE_ASPECT_STENCIL_BIT &&
-       hw_render->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR) {
-      image_aspect &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
-   }
+   assert((format_aspects & ~dsc_aspect_flags) == 0);
 
    if (image_aspect != VK_IMAGE_ASPECT_NONE && !resume_render) {
       VkClearAttachment clear_attachment = {
@@ -3979,6 +3978,17 @@ pvr_resolve_image_copy_region_init(const struct pvr_image_view *const src_view,
    pvr_resolve_offset_init(info, &region->srcOffset);
    pvr_resolve_offset_init(info, &region->dstOffset);
 
+   if (src_view->vk.image->image_type == VK_IMAGE_TYPE_3D) {
+      region->srcOffset.z = src_view->vk.base_array_layer;
+      region->srcSubresource.baseArrayLayer = 0;
+      region->srcSubresource.layerCount = 1;
+   }
+   if (dst_view->vk.image->image_type == VK_IMAGE_TYPE_3D) {
+      region->dstOffset.z = dst_view->vk.base_array_layer;
+      region->dstSubresource.baseArrayLayer = 0;
+      region->dstSubresource.layerCount = 1;
+   }
+
    region->extent = (VkExtent3D){
       .width = info->render_area.extent.width,
       .height = info->render_area.extent.height,
@@ -4057,7 +4067,7 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
                               vk_format_has_depth(src_view->vk.format);
       struct pvr_render_pass_attachment resolve_attachment;
       bool clear_depth = false, clear_stencil = false;
-      VkClearDepthStencilValue clear_values;
+      VkClearDepthStencilValue clear_values = { 0 };
       VkImageCopy2 region;
 
       pvr_resolve_image_copy_region_init(src_view, dst_view, info, &region);
@@ -4083,7 +4093,7 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
          }
       }
 
-      /* Resolve depth and if it can clear stencil */
+      /* Resolve each aspect, preserving the other aspect in the destination. */
       if (both_depth && hw_render->depth_resolve_mode) {
          region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
          region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -4093,15 +4103,13 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
             vk_to_pvr_image(src_view->vk.image),
             vk_to_pvr_image(dst_view->vk.image),
             pvr_resolve_mode_to_op(hw_render->depth_resolve_mode),
-            clear_stencil,
+            false,
             &clear_values,
             &region);
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
-         clear_stencil = false;
       }
 
-      /* Resolve stencil and if it can clear depth */
       if (both_stencil && hw_render->stencil_resolve_mode) {
          region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
          region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -4111,15 +4119,14 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
             vk_to_pvr_image(src_view->vk.image),
             vk_to_pvr_image(dst_view->vk.image),
             pvr_resolve_mode_to_op(hw_render->stencil_resolve_mode),
-            clear_depth,
+            false,
             &clear_values,
             &region);
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
-         clear_depth = false;
       }
 
-      /* Clear what it couldn't be cleared yet */
+      /* Clear any unresolved aspect only within the render area. */
       if (clear_stencil || clear_depth) {
          const VkImageAspectFlagBits aspect =
             (clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
@@ -4136,7 +4143,8 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                        vk_to_pvr_image(dst_view->vk.image),
                                        &clear_values,
                                        1,
-                                       &range);
+                                       &range,
+                                       &info->render_area);
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
       }
@@ -4787,7 +4795,10 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
 
       image = pvr_image_view_get_image(iview);
 
-      ds_attach->vk_format = iview->vk.view_format;
+      /* Attachment operations use the image view's format, regardless of
+       * the aspect mask used when the view was created.
+       */
+      ds_attach->vk_format = iview->vk.format;
       ds_attach->sample_count = image->vk.samples;
       ds_attach->resolve_target = VK_ATTACHMENT_UNUSED;
 
@@ -4800,12 +4811,16 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
       dr_info->hw_render.ds_attach_idx = attach_idx;
       dr_info->hw_render.depth_init = ds_attach->load_op;
       dr_info->hw_render.depth_store = ds_attach->store_op ==
-                                       VK_ATTACHMENT_STORE_OP_STORE;
+                                          VK_ATTACHMENT_STORE_OP_STORE ||
+                                       ds_attach->resolve_mode !=
+                                          VK_RESOLVE_MODE_NONE;
       dr_info->hw_render.depth_resolve_mode = ds_attach->resolve_mode;
 
       dr_info->hw_render.stencil_init = ds_attach->stencil_load_op;
       dr_info->hw_render.stencil_store = ds_attach->stencil_store_op ==
-                                         VK_ATTACHMENT_STORE_OP_STORE;
+                                            VK_ATTACHMENT_STORE_OP_STORE ||
+                                         ds_attach->stencil_resolve_mode !=
+                                            VK_RESOLVE_MODE_NONE;
       dr_info->hw_render.sample_count =
          MAX2(dr_info->hw_render.sample_count, ds_attach->sample_count);
       dr_info->hw_render.stencil_resolve_mode = ds_attach->stencil_resolve_mode;
@@ -4851,7 +4866,7 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          dr_info->hw_render.ds_attach_resolve_idx = attach_idx;
          dr_info->hw_render.has_side_effects = true;
 
-         assert(iview->vk.view_format == resolve_iview->vk.view_format);
+         assert(iview->vk.format == resolve_iview->vk.format);
 
          resolve_ds_attach->vk_format = ds_attach->vk_format;
          resolve_ds_attach->sample_count = 1;
@@ -10222,6 +10237,22 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       pass->subpasses[rp_info->subpass_idx].pipeline_bind_point;
 
    pvr_stash_depth_format(state, &state->current_sub_cmd->gfx);
+
+   /* GE8320 needs the explicit DS clear draw at every hardware render start,
+    * including those introduced when a render pass is split across subpasses.
+    */
+   if (current_map->render != next_map->render &&
+       next_hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
+       pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
+          PVR_BVNC_PACK(22, 87, 104, 18)) {
+      uint32_t ds_clear_mask = 0;
+      pvr_perform_start_of_render_attachment_clear(cmd_buffer,
+                                                   rp_info->rstate->layers,
+                                                   0,
+                                                   true,
+                                                   &ds_clear_mask,
+                                                   false);
+   }
 }
 
 static bool

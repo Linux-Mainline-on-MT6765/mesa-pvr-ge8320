@@ -277,7 +277,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 
          if (iview_type == VK_IMAGE_VIEW_TYPE_3D ||
              /* 2d view of 3d */
-             (iview_type == VK_IMAGE_VIEW_TYPE_2D &&
+             ((iview_type == VK_IMAGE_VIEW_TYPE_2D ||
+               iview_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
               mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)) {
             if (info->extent.depth > 0)
                word1.depth = info->extent.depth - 1;
