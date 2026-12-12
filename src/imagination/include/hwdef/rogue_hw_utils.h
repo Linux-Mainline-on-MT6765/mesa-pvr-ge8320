@@ -186,6 +186,16 @@ rogue_get_zls_tile_size_xy(const struct pvr_device_info *dev_info,
       *x_out *= 2;
       *y_out *= 2;
    }
+
+   /* The ZLS unit addresses depth/stencil in 32x32-pixel tiles. On GE8320
+    * (SIPF v1, 16x16 ISP tiles) the 16x16 value only works for images with
+    * two or more ZLS tile rows; a single tile row stores every other
+    * 16-pixel tile column. Address ZLS with its real tile size there.
+    */
+   if (pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18)) {
+      *x_out *= 2;
+      *y_out *= 2;
+   }
 }
 
 static inline uint32_t
