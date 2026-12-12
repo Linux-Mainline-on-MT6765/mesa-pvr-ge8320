@@ -376,7 +376,7 @@ VkResult pvr_srv_heap_alloc_carveout(struct pvr_winsys_heap *heap,
    srv_vma = vk_alloc(ws->alloc,
                       sizeof(*srv_vma),
                       8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+                      ws->alloc_scope);
    if (!srv_vma) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_out;

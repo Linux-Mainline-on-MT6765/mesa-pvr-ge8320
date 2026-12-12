@@ -712,6 +712,7 @@ static bool pvr_is_driver_compatible(int render_fd)
 VkResult pvr_srv_winsys_create(const int render_fd,
                                const int display_fd,
                                const VkAllocationCallbacks *alloc,
+                               VkSystemAllocationScope alloc_scope,
                                struct pvr_winsys **const ws_out)
 {
    struct pvr_srv_winsys *srv_ws;
@@ -729,8 +730,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    if (result != VK_SUCCESS)
       goto err_out;
 
-   srv_ws =
-      vk_zalloc(alloc, sizeof(*srv_ws), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   srv_ws = vk_zalloc(alloc, sizeof(*srv_ws), 8, alloc_scope);
    if (!srv_ws) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_pvr_srv_connection_destroy;
@@ -762,6 +762,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    srv_ws->base.render_fd = render_fd;
    srv_ws->base.display_fd = display_fd;
    srv_ws->base.alloc = alloc;
+   srv_ws->base.alloc_scope = alloc_scope;
 
    srv_ws->base.syncobj_type = pvr_srv_sync_type;
    srv_ws->base.sync_types[0] = &srv_ws->base.syncobj_type;

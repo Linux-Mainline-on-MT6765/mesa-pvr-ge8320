@@ -782,6 +782,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                                const int display_fd,
                                drmVersionPtr version,
                                const VkAllocationCallbacks *alloc,
+                               VkSystemAllocationScope alloc_scope,
                                struct pvr_winsys **const ws_out)
 {
    struct drm_pvr_ioctl_create_vm_context_args create_vm_context_args = { 0 };
@@ -792,8 +793,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    VkResult result;
    int err;
 
-   drm_ws =
-      vk_zalloc(alloc, sizeof(*drm_ws), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   drm_ws = vk_zalloc(alloc, sizeof(*drm_ws), 8, alloc_scope);
    if (!drm_ws) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_out;
@@ -811,6 +811,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.render_fd = render_fd;
    drm_ws->base.display_fd = display_fd;
    drm_ws->base.alloc = alloc;
+   drm_ws->base.alloc_scope = alloc_scope;
 
    os_get_page_size(&drm_ws->base.page_size);
    drm_ws->base.log2_page_size = util_logbase2(drm_ws->base.page_size);
