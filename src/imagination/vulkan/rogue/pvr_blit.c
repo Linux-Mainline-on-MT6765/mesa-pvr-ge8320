@@ -1154,12 +1154,13 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
     * command: a single-row destination takes the 1D path, where the stride can
     * be padded and the unwind is a plain rectangle shift.
     */
-   const bool split_rows =
+   const bool odd_byte_pitch_workaround =
+      pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
+         PVR_BVNC_PACK(22, 87, 104, 18) &&
       !util_format_is_compressed(pformat) &&
       vk_format_get_blocksize(dst_format) == 1U &&
       region->imageExtent.height > 1U &&
-      (buffer_row_length & 1U) != 0U &&
-      ((buffer_dev_addr.addr + region->bufferOffset) & 3U) != 0U;
+      (buffer_row_length & 1U) != 0U;
 
    sub_resource = (VkImageSubresource){
       .aspectMask = region->imageSubresource.aspectMask,
@@ -1192,9 +1193,9 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                  region->imageSubresource.aspectMask);
 
       for (uint32_t j = region->imageOffset.z; j < max_depth_slice; j++) {
-         if (split_rows) {
-            const uint32_t row_bytes = buffer_row_length *
-                                       vk_format_get_blocksize(dst_format);
+         if (odd_byte_pitch_workaround &&
+             (dst_surface.dev_addr.addr & 3U) != 0U) {
+            const uint32_t row_bytes = buffer_row_length;
 
             for (uint32_t row = 0; row < dst_rect.extent.height; row++) {
                struct pvr_transfer_cmd *transfer_cmd;
