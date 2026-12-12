@@ -1152,19 +1152,23 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
          MAX2(1U, DIV_ROUND_UP(dst_rect.extent.height, block_height));
    }
 
-   /* An odd destination row pitch of a byte-sized format needs the
-    * double-stride workaround, which cannot carry the texel unwind that an
-    * unaligned buffer address requires. Read those copies one row per transfer
-    * command: a single-row destination takes the 1D path, where the stride can
-    * be padded and the unwind is a plain rectangle shift.
+   /* GE8320's PBE store cannot walk a linear destination whose row bytes are
+    * not 4-byte aligned. For byte-sized formats the limit is an odd row
+    * pitch; wider formats need the full 4-byte alignment. A single-row
+    * transfer takes the 1D path, where the stride can be padded and the
+    * unwind is a plain rectangle shift. The double-stride path already
+    * handles byte formats with an aligned buffer address.
     */
-   const bool odd_byte_pitch_workaround =
+   const uint32_t dst_blocksize = vk_format_get_blocksize(dst_format);
+   const bool unaligned_row_pitch =
+      dst_blocksize == 1U ? (buffer_row_length & 1U) != 0U
+                          : (((uint64_t)buffer_row_length * dst_blocksize) &
+                             3U) != 0U;
+   const bool row_pitch_workaround =
       pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
          PVR_BVNC_PACK(22, 87, 104, 18) &&
       !util_format_is_compressed(pformat) &&
-      vk_format_get_blocksize(dst_format) == 1U &&
-      region->imageExtent.height > 1U &&
-      (buffer_row_length & 1U) != 0U;
+      region->imageExtent.height > 1U && unaligned_row_pitch;
 
    sub_resource = (VkImageSubresource){
       .aspectMask = region->imageSubresource.aspectMask,
@@ -1197,9 +1201,10 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                  region->imageSubresource.aspectMask);
 
       for (uint32_t j = region->imageOffset.z; j < max_depth_slice; j++) {
-         if (odd_byte_pitch_workaround &&
-             (dst_surface.dev_addr.addr & 3U) != 0U) {
-            const uint32_t row_bytes = buffer_row_length;
+         if (row_pitch_workaround &&
+             (dst_blocksize != 1U ||
+              (dst_surface.dev_addr.addr & 3U) != 0U)) {
+            const uint32_t row_bytes = buffer_row_length * dst_blocksize;
 
             for (uint32_t row = 0; row < dst_rect.extent.height; row++) {
                struct pvr_transfer_cmd *transfer_cmd;
