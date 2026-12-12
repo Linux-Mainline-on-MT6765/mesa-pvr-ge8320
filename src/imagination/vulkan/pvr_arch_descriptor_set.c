@@ -211,12 +211,12 @@ write_storage_image(const struct pvr_descriptor_set *set,
     * non-normalised coordinates for image load/store; pco's image lowering
     * never enables the integer coordinate bit there. The legacy index-lookup
     * bit selects integer coordinate lookup, so only set it for the linear
-    * stride layout, which relies on it, and leave it clear for twiddled
-    * images.
+    * stride layout, which relies on it, and leave it clear for all twiddled
+    * layouts (including 3D twiddled), which use the image word layout.
     */
    if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup) &&
-       pvr_image_view_get_image(image_view)->memlayout !=
-          PVR_MEMLAYOUT_TWIDDLED) {
+       pvr_image_view_get_image(image_view)->memlayout ==
+          PVR_MEMLAYOUT_LINEAR) {
       struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
       ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&storage_image_desc.words[1],
                                                &word1);
