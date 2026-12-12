@@ -486,6 +486,7 @@ pvr_rt_rgn_headers_data_init(struct pvr_device *device,
                              uint32_t layers)
 {
    const uint32_t num_rt_datas = ARRAY_SIZE(rt_dataset->rt_datas);
+   uint64_t allocation_size;
    uint64_t rgn_headers_size;
    pvr_dev_addr_t dev_addr;
    VkResult result;
@@ -496,9 +497,20 @@ pvr_rt_rgn_headers_data_init(struct pvr_device *device,
                                          &rt_dataset->rgn_headers_stride,
                                          &rgn_headers_size);
 
+   allocation_size = rgn_headers_size * num_rt_datas;
+
+   /* On GE8320 the ISP can fetch region headers beyond the last array.
+    * A 2048x2048 render target faults at the first page beyond the two
+    * arrays when that page is unmapped. Pad the allocation without changing
+    * the per-target addresses or stride.
+    */
+   if (pvr_get_packed_bvnc(&device->pdevice->dev_info) ==
+       PVR_BVNC_PACK(22, 87, 104, 18))
+      allocation_size += device->heaps.rgn_hdr_heap->page_size;
+
    result = pvr_bo_alloc(device,
                          device->heaps.rgn_hdr_heap,
-                         rgn_headers_size * num_rt_datas,
+                         allocation_size,
                          ROGUE_CR_TE_PSGREGION_ADDR_BASE_ALIGNMENT,
                          PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
                          &rt_dataset->rgn_headers_bo);
