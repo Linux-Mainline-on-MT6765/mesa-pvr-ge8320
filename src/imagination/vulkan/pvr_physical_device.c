@@ -224,6 +224,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_memory_budget = true,
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
+      .EXT_pipeline_creation_cache_control = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
@@ -492,6 +493,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
+
+      /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
+      .pipelineCreationCacheControl = true,
 
       /* Vulkan 1.3 / VK_EXT_private_data */
       .privateData = true,

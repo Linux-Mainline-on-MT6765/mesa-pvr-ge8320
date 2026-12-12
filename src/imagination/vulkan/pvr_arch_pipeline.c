@@ -684,17 +684,32 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
    VK_FROM_HANDLE(pvr_device, device, _device);
    VkResult result = VK_SUCCESS;
 
+   /* Failed and unattempted entries must return null handles. */
+   memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+
    for (uint32_t i = 0; i < createInfoCount; i++) {
-      const VkResult local_result =
-         pvr_compute_pipeline_create(device,
-                                     cache,
-                                     &pCreateInfos[i],
-                                     pAllocator,
-                                     &pPipelines[i]);
-      if (local_result != VK_SUCCESS) {
-         result = local_result;
-         pPipelines[i] = VK_NULL_HANDLE;
+      const VkPipelineCreateFlags2KHR flags =
+         vk_compute_pipeline_create_flags(&pCreateInfos[i]);
+      VkResult local_result = VK_PIPELINE_COMPILE_REQUIRED;
+
+      /* Every create requires compilation until compiled state is cached. */
+      if (!(flags &
+            VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+         local_result = pvr_compute_pipeline_create(device,
+                                                    cache,
+                                                    &pCreateInfos[i],
+                                                    pAllocator,
+                                                    &pPipelines[i]);
       }
+
+      if (local_result == VK_SUCCESS)
+         continue;
+
+      if (result == VK_SUCCESS || local_result != VK_PIPELINE_COMPILE_REQUIRED)
+         result = local_result;
+
+      if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR)
+         break;
    }
 
    return result;
@@ -3047,17 +3062,33 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
    VK_FROM_HANDLE(pvr_device, device, _device);
    VkResult result = VK_SUCCESS;
 
+   /* Failed and unattempted entries must return null handles. */
+   memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+
    for (uint32_t i = 0; i < createInfoCount; i++) {
-      const VkResult local_result =
-         pvr_graphics_pipeline_create(device,
-                                      cache,
-                                      &pCreateInfos[i],
-                                      pAllocator,
-                                      &pPipelines[i]);
-      if (local_result != VK_SUCCESS) {
-         result = local_result;
-         pPipelines[i] = VK_NULL_HANDLE;
+      const VkPipelineCreateFlags2KHR flags =
+         vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
+      VkResult local_result = VK_PIPELINE_COMPILE_REQUIRED;
+
+      /* Every create requires compilation until compiled state is cached. */
+      if (!(flags &
+            VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+         local_result =
+            pvr_graphics_pipeline_create(device,
+                                         cache,
+                                         &pCreateInfos[i],
+                                         pAllocator,
+                                         &pPipelines[i]);
       }
+
+      if (local_result == VK_SUCCESS)
+         continue;
+
+      if (result == VK_SUCCESS || local_result != VK_PIPELINE_COMPILE_REQUIRED)
+         result = local_result;
+
+      if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR)
+         break;
    }
 
    return result;
