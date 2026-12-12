@@ -135,6 +135,15 @@ static const struct pvr_device_quirks pvr_device_quirks_22_87_104_18 = {
    /* FW also reports 63553; the Mesa quirk table does not model it. */
    .has_brn49927 = true,
    .has_brn66011 = true,
+   /* The firmware does not report 74056, but textureQueryLod on this core
+    * returns the mip level in resource space (image view base level included)
+    * instead of view space. Measured with the CTS
+    * dEQP-VK.glsl.texture_functions.query.texturequerylod.* group: every
+    * non-zero-base-level case reported level=base_level+l, while the
+    * zero-base cases passed. The same cases fail on the M19 build. Enable the
+    * existing usclib resource-to-view-space conversion, which subtracts the
+    * texture state baselevel. */
+   .has_brn74056 = true,
 };
 
 static const struct pvr_device_info pvr_device_info_22_87_104_18 = {
