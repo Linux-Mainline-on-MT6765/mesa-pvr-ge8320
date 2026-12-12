@@ -31,6 +31,14 @@ struct state {
    pco_ctx *ctx;
 };
 
+static bool
+pco_ge8320_texel_buffer(const struct pvr_device_info *dev_info,
+                       enum glsl_sampler_dim dim)
+{
+   return dim == GLSL_SAMPLER_DIM_BUF &&
+          pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
+}
+
 static inline nir_def *get_src_def(nir_tex_instr *tex,
                                    nir_tex_src_type src_type)
 {
@@ -466,10 +474,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
 
    bool hw_array_support = false;
+   const bool ge8320_buffer = pco_ge8320_texel_buffer(dev_info, tex->sampler_dim);
    bool hw_int_support =
-      PCO_DEBUG(INT_SMP)
-         ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
-         : false;
+      ge8320_buffer ||
+      (PCO_DEBUG(INT_SMP) &&
+       PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup));
 
    b->cursor = nir_before_instr(&tex->instr);
 
@@ -605,9 +614,10 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    }
 
    /* Disable integer coordinate support if LOD is present due to lack of
-    * clamping in this scenario.
+    * clamping in this scenario. GE8320 buffer views require integer lookup
+    * even with an implicit LOD because they have no mip levels.
     */
-   if (lod_set)
+   if (lod_set && !ge8320_buffer)
       hw_int_support = false;
 
    nir_def *float_coords;
@@ -1024,9 +1034,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    bool hw_array_support = false;
    bool hw_int_support =
-      PCO_DEBUG(INT_SMP)
-         ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
-         : false;
+      pco_ge8320_texel_buffer(dev_info, image_dim) ||
+      (PCO_DEBUG(INT_SMP) &&
+       PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup));
 
     if (data->common.image_sliced_view_of_3d &&
               image_dim == GLSL_SAMPLER_DIM_3D) {
