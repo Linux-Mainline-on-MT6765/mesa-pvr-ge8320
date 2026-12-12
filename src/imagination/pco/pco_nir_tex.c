@@ -423,8 +423,63 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    return nir_def_as_intrinsic(def);
 }
 
+static void
+adjust_ge8320_gather(nir_builder *b,
+                     pco_smp_params *params,
+                     pco_data *data,
+                     nir_def *swap[2])
+{
+   /* SAMPLER_WORD0 high dword: U/V address mode and unnormalized flag.
+    * The sampler encoding for MIRRORED_REPEAT is ADDRMODE_FLIP (1).
+    */
+   const unsigned addrmode_shift[2] = { 9, 12 };
+   nir_def *sampler_hi = nir_channel(b, params->smp_state, 1);
+   nir_def *normalized = nir_ieq_imm(
+      b, nir_ubitfield_extract_imm(b, sampler_hi, 17, 1), 0);
+   nir_def *size = usclib_tex_state_size(b, params->tex_state,
+                                        nir_imm_int(b, 2),
+                                        nir_imm_int(b, params->sampler_dim),
+                                        nir_imm_bool(b, false),
+                                        nir_imm_bool(b, false),
+                                        nir_imm_int(b, 0));
+   data->common.uses.usclib = true;
+
+   for (unsigned axis = 0; axis < 2; axis++) {
+      nir_def *mode = nir_ubitfield_extract_imm(b, sampler_hi,
+                                                addrmode_shift[axis], 3);
+      nir_def *extent = nir_channel(b, size, axis);
+      nir_def *npot = nir_ine_imm(
+         b, nir_iand(b, extent, nir_iadd_imm(b, extent, -1)), 0);
+      nir_def *adjust = nir_iand(b, normalized,
+                                 nir_iand(b, nir_ieq_imm(b, mode, 1), npot));
+      nir_def *coord = nir_channel(b, params->coords, axis);
+
+      /* On affected axes the TPU applies lookup offsets after reflection.
+       * Shift the coordinate before reflection and send zero for that offset.
+       * Keep the original hardware offset on every other axis.
+       */
+      if (params->offset && axis < params->offset->num_components) {
+         nir_def *offset = nir_channel(b, params->offset, axis);
+         nir_def *delta = nir_fdiv(b, nir_i2f32(b, offset),
+                                    nir_u2f32(b, extent));
+         coord = nir_bcsel(b, adjust, nir_fadd(b, coord, delta), coord);
+         params->coords = nir_vector_insert_imm(b, params->coords, coord, axis);
+         offset = nir_bcsel(b, adjust, nir_imm_int(b, 0), offset);
+         params->offset = nir_vector_insert_imm(b, params->offset, offset, axis);
+      }
+
+      /* The raw footprint is reversed along the affected axis in odd periods. */
+      nir_def *period = nir_f2i32(b, nir_ffloor(b, coord));
+      nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, period, 1), 0);
+      swap[axis] = nir_iand(b, adjust, odd);
+   }
+}
+
 static nir_def *
-lower_tex_gather(nir_builder *b, nir_tex_instr *tex, nir_def *raw_data)
+lower_tex_gather(nir_builder *b,
+                 nir_tex_instr *tex,
+                 nir_def *raw_data,
+                 nir_def *swap[2])
 {
    assert(!nir_tex_instr_has_explicit_tg4_offsets(tex));
 
@@ -432,7 +487,14 @@ lower_tex_gather(nir_builder *b, nir_tex_instr *tex, nir_def *raw_data)
    unsigned swiz[] = { TG4_SEL(2), TG4_SEL(3), TG4_SEL(1), TG4_SEL(0) };
 #undef TG4_SEL
 
-   return nir_swizzle(b, raw_data, swiz, ARRAY_SIZE(swiz));
+   nir_def *result = nir_swizzle(b, raw_data, swiz, ARRAY_SIZE(swiz));
+   if (swap[0]) {
+      nir_def *flipped_u = nir_swizzle(b, result, (unsigned[]){ 1, 0, 3, 2 }, 4);
+      result = nir_bcsel(b, swap[0], flipped_u, result);
+      nir_def *flipped_v = nir_swizzle(b, result, (unsigned[]){ 3, 2, 1, 0 }, 4);
+      result = nir_bcsel(b, swap[1], flipped_v, result);
+   }
+   return result;
 }
 
 static nir_def *lower_tex_shadow(nir_builder *b,
@@ -748,12 +810,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       result = &smp->def;
       break;
 
-   case nir_texop_tg4:
+   case nir_texop_tg4: {
+      nir_def *swap[2] = { NULL, NULL };
+      if (pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18) &&
+          (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d))
+         adjust_ge8320_gather(b, &params, data, swap);
+
       params.sample_raw = true;
       params.sample_components = tex->component + 1;
       smp = pco_emit_nir_smp(b, &params);
-      result = lower_tex_gather(b, tex, &smp->def);
+      result = lower_tex_gather(b, tex, &smp->def, swap);
       break;
+   }
 
    default:
       UNREACHABLE("");
