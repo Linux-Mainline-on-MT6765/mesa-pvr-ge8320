@@ -7150,6 +7150,29 @@ pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
       }
    }
 
+   /* GE8320 has a working integer depth-bias mode but does not report
+    * ERN42307. In that mode the depth bias table entry holds the offset as a
+    * fraction of the fixed-point depth range and the hardware adds it as a
+    * signed number of format ULPs. 1.0 is therefore one full-scale range, so
+    * a Vulkan constant factor (which is a multiple of the minimum resolvable
+    * difference, 2^-bits) is divided by the format width. The result is a
+    * constant offset across the whole depth range, unlike the
+    * floating-point equation which scales by the depth exponent.
+    */
+   if (PVR_HAS_FEATURE(dev_info, dbias_int)) {
+      switch (format) {
+      case VK_FORMAT_D16_UNORM:
+         return depth_bias / (1 << 16);
+
+      case VK_FORMAT_D24_UNORM_S8_UINT:
+      case VK_FORMAT_X8_D24_UNORM_PACK32:
+         return depth_bias / (1 << 24);
+
+      default:
+         return depth_bias;
+      }
+   }
+
    /* The reasoning behind clamping/nudging the value here is because UNORM
     * depth formats can have higher precision over our underlying D32F
     * representation for some depth ranges.
