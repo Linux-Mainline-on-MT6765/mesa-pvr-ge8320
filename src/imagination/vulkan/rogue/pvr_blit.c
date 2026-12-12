@@ -242,7 +242,11 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
 
       surface->width = MAX2(1U, DIV_ROUND_UP(surface->width, block_width));
       surface->height = MAX2(1U, DIV_ROUND_UP(surface->height, block_height));
-      surface->stride = MAX2(1U, DIV_ROUND_UP(surface->stride, block_width));
+      /* surface->stride was derived from the row pitch in bytes and the
+       * blocksize of the uncompressed transfer format, so it is already in
+       * transfer elements, where one element is one compressed block. Only
+       * the texel extent and rectangle need converting to block units.
+       */
 
       rect->offset.x /= block_width;
       rect->offset.y /= block_height;

@@ -296,6 +296,11 @@ struct pvr_device_features {
    bool has_tile_size_y : 1;
    bool has_tpu_array_textures : 1;
    bool has_tpu_border_colour_enhanced : 1;
+   /* IMAGE_WORD1 has the TPU image compression mode field even when the
+    * firmware does not advertise XE_TPU2. Block-compressed textures are
+    * sampled as raw data unless the field selects COMPRESSION_MODE_TPU.
+    */
+   bool has_tpu_compression_mode : 1;
    bool has_tpu_dm_global_registers : 1;
    bool has_tpu_extended_integer_lookup : 1;
    bool has_tpu_image_state_v2 : 1;
