@@ -351,6 +351,7 @@ struct pvr_device_features {
    uint32_t xpu_max_slaves;
 
    /* Derived features. */
+   bool has_dbias_int : 1;
    bool has_requires_fb_cdc_zls_setup : 1;
    bool has_s8xe : 1;
 };

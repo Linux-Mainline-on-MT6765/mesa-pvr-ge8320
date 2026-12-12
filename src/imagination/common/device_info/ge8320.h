@@ -113,6 +113,15 @@ static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
    .vdm_cam_size = 64U,
 
    .has_s8xe = true,
+   /* The ISP's integer depth-bias mode works on this core even though the
+    * firmware and the stock DDK core header do not report ERN42307. The
+    * register bit is the only part of that enhancement this core needs, so
+    * keep it separate from has_ern42307 (which also selects the ISP merge
+    * limit registers and the PDS triangle-merge workaround). Measured with
+    * the M19 probe: dbias_is_int produces a constant format-ULP offset for
+    * D16_UNORM and D24_UNORM_S8_UINT at every depth exponent, while the
+    * floating-point equation shortens the offset below 0.25. */
+   .has_dbias_int = true,
 };
 
 static const struct pvr_device_enhancements

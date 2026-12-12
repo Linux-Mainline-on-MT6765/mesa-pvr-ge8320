@@ -414,6 +414,7 @@ pvr_cmd_buffer_upload_tables(struct pvr_device *device,
    }
 
    util_dynarray_clear(&cmd_buffer->depth_bias_array);
+   cmd_buffer->depth_bias_valid = false;
    util_dynarray_clear(&cmd_buffer->scissor_array);
 
    return VK_SUCCESS;
@@ -2500,9 +2501,12 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
       }
 
       if (secondary_cont) {
-         result = pvr_arch_csb_emit_return(&gfx_sub_cmd->control_stream);
-         if (result != VK_SUCCESS)
-            return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         if (gfx_sub_cmd->control_stream.stream_type !=
+             PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+            result = pvr_arch_csb_emit_return(&gfx_sub_cmd->control_stream);
+            if (result != VK_SUCCESS)
+               return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         }
 
          break;
       }
@@ -2660,6 +2664,9 @@ void pvr_arch_reset_graphics_dirty_state(struct pvr_cmd_buffer *const cmd_buffer
 {
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
+
+   cmd_buffer->depth_bias_valid = false;
+   cmd_buffer->pds_coeff_depth_bias_valid = false;
 
    if (start_geom) {
       /*
@@ -6896,9 +6903,20 @@ pvr_needs_fs_passthrough(const struct vk_dynamic_graphics_state *dynamic_state)
    return partial_sample_mask;
 }
 
+static bool
+pvr_depth_bias_is_active(const struct vk_dynamic_graphics_state *state,
+                         enum ROGUE_TA_OBJTYPE obj_type)
+{
+   return !state->rs.rasterizer_discard_enable &&
+          state->rs.depth_bias.enable && obj_type == ROGUE_TA_OBJTYPE_TRIANGLE &&
+          (state->rs.depth_bias.constant_factor != 0.0f ||
+           state->rs.depth_bias.slope_factor != 0.0f);
+}
+
 static void
 pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
-                                struct ROGUE_TA_STATE_ISPA *const ispa_out)
+                                struct ROGUE_TA_STATE_ISPA *const ispa_out,
+                                bool depth_bias_active)
 {
    struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
    const struct pvr_fragment_shader_state *const fragment_shader_state =
@@ -7115,9 +7133,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
       ispctl.two_sided = is_two_sided;
       ispctl.bpres = header->pres_ispctl_fb || header->pres_ispctl_bb;
 
-      ispctl.dbenable = !rasterizer_discard &&
-                        dynamic_state->rs.depth_bias.enable &&
-                        obj_type == ROGUE_TA_OBJTYPE_TRIANGLE;
+      ispctl.dbenable = depth_bias_active;
       if (!rasterizer_discard && cmd_buffer->state.vis_test_enabled) {
          ispctl.vistest = true;
          ispctl.visreg = cmd_buffer->state.vis_reg;
@@ -7138,7 +7154,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
 }
 
 static float
-pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
+pvr_calculate_final_depth_bias_constant_factor(struct pvr_device_info *dev_info,
                                               VkFormat format,
                                               float depth_bias)
 {
@@ -7184,6 +7200,29 @@ pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
       case VK_FORMAT_D24_UNORM_S8_UINT:
       case VK_FORMAT_X8_D24_UNORM_PACK32:
          return depth_bias / (1 << 23);
+
+      default:
+         return depth_bias;
+      }
+   }
+
+   /* GE8320 has a working integer depth-bias mode but does not report
+    * ERN42307. In that mode the depth bias table entry holds the offset as a
+    * fraction of the fixed-point depth range and the hardware adds it as a
+    * signed number of format ULPs. 1.0 is therefore one full-scale range, so
+    * a Vulkan constant factor (which is a multiple of the minimum resolvable
+    * difference, 2^-bits) is divided by the format width. The result is a
+    * constant offset across the whole depth range, unlike the
+    * floating-point equation which scales by the depth exponent.
+    */
+   if (PVR_HAS_FEATURE(dev_info, dbias_int)) {
+      switch (format) {
+      case VK_FORMAT_D16_UNORM:
+         return depth_bias / (1 << 16);
+
+      case VK_FORMAT_D24_UNORM_S8_UINT:
+      case VK_FORMAT_X8_D24_UNORM_PACK32:
+         return depth_bias / (1 << 24);
 
       default:
          return depth_bias;
@@ -7294,7 +7333,7 @@ pvr_get_geom_region_clip_align_size(struct pvr_device_info *const dev_info)
    return 16U + 16U * (!PVR_HAS_FEATURE(dev_info, tile_size_16x16));
 }
 
-static void
+static VkResult
 pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
 {
    struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
@@ -7306,27 +7345,58 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
    struct pvr_device_info *const dev_info =
       &cmd_buffer->device->pdevice->dev_info;
 
-   if (ispctl->dbenable &&
-       (BITSET_TEST(dynamic_state->dirty,
-                    MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS) ||
-        cmd_buffer->depth_bias_array.size == 0)) {
-      struct pvr_depth_bias_state depth_bias = {
-         .constant_factor = pvr_calculate_final_depth_bias_contant_factor(
-            dev_info,
-            cmd_buffer->state.depth_format,
-            dynamic_state->rs.depth_bias.constant_factor),
-         .slope_factor = dynamic_state->rs.depth_bias.slope_factor,
-         .clamp = dynamic_state->rs.depth_bias.clamp,
-      };
+   if (ispctl->dbenable) {
+      const bool cache_hit =
+         cmd_buffer->depth_bias_array.size > 0 &&
+         cmd_buffer->depth_bias_valid &&
+         cmd_buffer->depth_bias_format == cmd_buffer->state.depth_format &&
+         fui(cmd_buffer->depth_bias_cached.constant_factor) ==
+            fui(dynamic_state->rs.depth_bias.constant_factor) &&
+         fui(cmd_buffer->depth_bias_cached.slope_factor) ==
+            fui(dynamic_state->rs.depth_bias.slope_factor) &&
+         fui(cmd_buffer->depth_bias_cached.clamp) ==
+            fui(dynamic_state->rs.depth_bias.clamp);
 
-      ppp_state->depthbias_scissor_indices.depthbias_index =
-         util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
-                                    __typeof__(depth_bias));
+      uint32_t db_idx;
 
-      util_dynarray_append(&cmd_buffer->depth_bias_array, depth_bias);
+      if (cache_hit) {
+         db_idx = cmd_buffer->depth_bias_cached_index;
+      } else {
+         struct pvr_depth_bias_state depth_bias = {
+            .constant_factor = dynamic_state->rs.depth_bias.constant_factor,
+            .slope_factor = dynamic_state->rs.depth_bias.slope_factor,
+            .clamp = dynamic_state->rs.depth_bias.clamp,
+         };
 
-      header->pres_ispctl_dbsc = true;
+         db_idx = util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
+                                            struct pvr_depth_bias_state);
+         if (db_idx > UINT16_MAX) {
+            return pvr_cmd_buffer_set_error_unwarned(
+               cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+
+         cmd_buffer->depth_bias_cached = depth_bias;
+         depth_bias.constant_factor =
+            pvr_calculate_final_depth_bias_constant_factor(
+               dev_info,
+               cmd_buffer->state.depth_format,
+               depth_bias.constant_factor);
+         util_dynarray_append(&cmd_buffer->depth_bias_array, depth_bias);
+         cmd_buffer->depth_bias_cached_index = db_idx;
+         cmd_buffer->depth_bias_format = cmd_buffer->state.depth_format;
+         cmd_buffer->depth_bias_valid = true;
+      }
+
+      if (!cache_hit ||
+          !ppp_state->depthbias_scissor_indices.depth_bias_active ||
+          ppp_state->depthbias_scissor_indices.depthbias_index != db_idx) {
+         ppp_state->depthbias_scissor_indices.depthbias_index = db_idx;
+         header->pres_ispctl_dbsc = true;
+      }
+   } else {
+      ppp_state->depthbias_scissor_indices.depthbias_index = 0;
    }
+   ppp_state->depthbias_scissor_indices.depth_bias_active = ispctl->dbenable;
 
    if (ispctl->scenable) {
       const uint32_t region_clip_align_size =
@@ -7371,7 +7441,7 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
       if (cmd_buffer->scissor_array.size &&
           cmd_buffer->scissor_words.w0 == scissor_words.w0 &&
           cmd_buffer->scissor_words.w1 == scissor_words.w1) {
-         return;
+         return VK_SUCCESS;
       }
 
       cmd_buffer->scissor_words = scissor_words;
@@ -7407,9 +7477,16 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
          word1.top = top;
       }
 
-      ppp_state->depthbias_scissor_indices.scissor_index =
+      const uint32_t scissor_idx =
          util_dynarray_num_elements(&cmd_buffer->scissor_array,
                                     struct pvr_scissor_words);
+      if (scissor_idx > UINT16_MAX) {
+         return pvr_cmd_buffer_set_error_unwarned(
+            cmd_buffer,
+            VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      ppp_state->depthbias_scissor_indices.scissor_index = scissor_idx;
 
       util_dynarray_append(&cmd_buffer->scissor_array,
                            cmd_buffer->scissor_words);
@@ -7417,6 +7494,8 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
       header->pres_ispctl_dbsc = true;
       header->pres_region_clip = true;
    }
+
+   return VK_SUCCESS;
 }
 
 static void
@@ -7572,7 +7651,8 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
 
 static VkResult
 setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
-                        struct pvr_pds_upload *pds_coeff_program)
+                        struct pvr_pds_upload *pds_coeff_program,
+                        bool depth_bias_active)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const struct pvr_fragment_shader_state *const fragment_shader_state =
@@ -7602,7 +7682,7 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
          else
             douti->shademodel = PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX0;
       } else if (i == 0 && varying_state->has_z) {
-         douti->depth_bias = dynamic_state->rs.depth_bias.enable;
+         douti->depth_bias = depth_bias_active;
       }
    }
 
@@ -7624,13 +7704,18 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
                             data,
                             varying_state->num_iterations,
                             doutis);
+   if (varying_state->has_z) {
+      cmd_buffer->pds_coeff_depth_bias = depth_bias_active;
+      cmd_buffer->pds_coeff_depth_bias_valid = true;
+   }
 
    return VK_SUCCESS;
 }
 
 static VkResult
 pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
-                                  struct pvr_sub_cmd_gfx *const sub_cmd)
+                                  struct pvr_sub_cmd_gfx *const sub_cmd,
+                                  bool depth_bias_active)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const pco_data *const fs_data = &state->gfx_pipeline->fs_data;
@@ -7643,7 +7728,9 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
    if (result != VK_SUCCESS)
       return result;
 
-   result = setup_pds_coeff_program(cmd_buffer, &pds_coeff_program);
+   result = setup_pds_coeff_program(cmd_buffer,
+                                    &pds_coeff_program,
+                                    depth_bias_active);
    if (result != VK_SUCCESS)
       return result;
 
@@ -7941,14 +8028,18 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
     * which gets patched in vkCmdExecuteCommands().
     */
    header->pres_ispctl_dbsc &= !deferred_secondary;
+   EMIT_MASK_SET(pres_ispctl_dbsc, header->pres_ispctl_dbsc);
 
    pvr_csb_write_struct(buffer_ptr, TA_STATE_HEADER, header);
 
    static_assert(pvr_cmd_length(TA_STATE_HEADER) == 1,
                  "Following header check assumes 1 dword sized header.");
    /* If the header is empty we exit early and prevent a bo alloc of 0 size. */
-   if (ppp_state_words[0] == 0)
+   if (ppp_state_words[0] == 0) {
+      if (deferred_secondary && emit_dbsc)
+         goto emit_deferred_dbsc;
       return VK_SUCCESS;
+   }
 
    if (header->pres_ispctl) {
       pvr_csb_write_value(buffer_ptr, TA_STATE_ISPCTL, ppp_state->isp.control);
@@ -8164,6 +8255,7 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
 
    pvr_csb_clear_relocation_mark(control_stream);
 
+emit_deferred_dbsc:
    if (emit_dbsc && cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       struct pvr_deferred_cs_command cmd;
 
@@ -8182,18 +8274,23 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
 
          pvr_csb_clear_relocation_mark(control_stream);
 
+         const size_t vdm_state_offset =
+            (uintptr_t)vdm_state -
+            (uintptr_t)util_dynarray_begin(&control_stream->deferred_cs_mem);
+
          cmd = (struct pvr_deferred_cs_command){
             .type = PVR_DEFERRED_CS_COMMAND_TYPE_DBSC,
+            .state = ppp_state->depthbias_scissor_indices,
             .dbsc = {
-               .state = ppp_state->depthbias_scissor_indices,
-               .vdm_state = vdm_state,
+               .control_stream = control_stream,
+               .vdm_state_offset = vdm_state_offset,
             },
          };
       } else {
          cmd = (struct pvr_deferred_cs_command){
             .type = PVR_DEFERRED_CS_COMMAND_TYPE_DBSC2,
+            .state = ppp_state->depthbias_scissor_indices,
             .dbsc2 = {
-               .state = ppp_state->depthbias_scissor_indices,
                .ppp_cs_bo = pvr_bo,
                .patch_offset = dbsc_patching_offset,
             },
@@ -8350,33 +8447,43 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
     * set a flag in there and check it here instead of checking the header.
     * Check if this is true and implement the flag.
     */
-   if (!pvr_ppp_state_update_required(cmd_buffer))
+   const bool active = pvr_depth_bias_is_active(
+      dynamic_state, pvr_ta_objtype(dynamic_state->ia.primitive_topology));
+   const bool bias_changed = state->ppp_state.isp.control_struct.dbenable != active;
+   if (state->dirty.gfx_pipeline_binding)
+      cmd_buffer->pds_coeff_depth_bias_valid = false;
+   const bool coeff_changed = fragment_state->varyings.has_z &&
+      (!cmd_buffer->pds_coeff_depth_bias_valid ||
+       cmd_buffer->pds_coeff_depth_bias != active);
+   if (!pvr_ppp_state_update_required(cmd_buffer) && !bias_changed && !coeff_changed)
       return VK_SUCCESS;
 
    if (state->dirty.gfx_pipeline_binding) {
       struct ROGUE_TA_STATE_ISPA ispa;
 
       pvr_setup_output_select(cmd_buffer);
-      pvr_setup_isp_faces_and_control(cmd_buffer, &ispa);
+      pvr_setup_isp_faces_and_control(cmd_buffer, &ispa, active);
       pvr_setup_triangle_merging_flag(cmd_buffer, &ispa);
    } else if (pvr_ppp_dynamic_state_isp_faces_and_control_dirty(
                  dynamic_state->dirty) ||
-              state->dirty.isp_userpass || state->dirty.vis_test) {
-      pvr_setup_isp_faces_and_control(cmd_buffer, NULL);
+              state->dirty.isp_userpass || state->dirty.vis_test || bias_changed) {
+      pvr_setup_isp_faces_and_control(cmd_buffer, NULL, active);
    }
 
    bool skip_fs = fragment_state->is_passthrough &&
                   !pvr_needs_fs_passthrough(dynamic_state);
    if (!dynamic_state->rs.rasterizer_discard_enable &&
-       state->dirty.fragment_descriptors &&
+       (state->dirty.fragment_descriptors || coeff_changed) &&
        state->gfx_pipeline->shader_state.fragment.shader_bo &&
        !state->gfx_pipeline->fs_data.common.uses.empty && !skip_fs) {
-      result = pvr_setup_fragment_state_pointers(cmd_buffer, sub_cmd);
+      result = pvr_setup_fragment_state_pointers(cmd_buffer, sub_cmd, active);
       if (result != VK_SUCCESS)
          return result;
    }
 
-   pvr_setup_isp_depth_bias_scissor_state(cmd_buffer);
+   result = pvr_setup_isp_depth_bias_scissor_state(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
 
    /* Viewports are also abused to implement FRONT_AND_BACK culling */
    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
@@ -8814,7 +8921,9 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
                                pds_vertex_descriptor_data_offset);
    }
 
-   pvr_emit_dirty_ppp_state(cmd_buffer, sub_cmd);
+   result = pvr_emit_dirty_ppp_state(cmd_buffer, sub_cmd);
+   if (result != VK_SUCCESS)
+      return result;
    pvr_emit_dirty_vdm_state(cmd_buffer, sub_cmd);
 
    vk_dynamic_graphics_state_clear_dirty(dynamic_state);
@@ -9570,12 +9679,20 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    util_dynarray_foreach (&sec_cmd_buffer->deferred_csb_commands,
                           struct pvr_deferred_cs_command,
                           cmd) {
+      const uint64_t scissor_rebased =
+         (uint64_t)prim_scissor_elems + cmd->state.scissor_index;
+      const uint64_t db_rebased = cmd->state.depth_bias_active ?
+         (uint64_t)prim_db_elems + cmd->state.depthbias_index : 0;
+      if (scissor_rebased > UINT16_MAX || db_rebased > UINT16_MAX) {
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer,
+                                                  VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      const uint32_t scissor_idx = scissor_rebased;
+      const uint32_t db_idx = db_rebased;
+
       switch (cmd->type) {
       case PVR_DEFERRED_CS_COMMAND_TYPE_DBSC: {
-         const uint32_t scissor_idx =
-            prim_scissor_elems + cmd->dbsc.state.scissor_index;
-         const uint32_t db_idx =
-            prim_db_elems + cmd->dbsc.state.depthbias_index;
          const uint32_t num_dwords =
             pvr_cmd_length(TA_STATE_HEADER) + pvr_cmd_length(TA_STATE_ISPDBSC);
          struct pvr_suballoc_bo *suballoc_bo;
@@ -9598,12 +9715,17 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          if (result != VK_SUCCESS)
             return result;
 
-         pvr_csb_pack (&cmd->dbsc.vdm_state[0], VDMCTRL_PPP_STATE0, state) {
+         uint32_t *const vdm_state =
+            (uint32_t *)((uint8_t *)util_dynarray_begin(
+                            &cmd->dbsc.control_stream->deferred_cs_mem) +
+                         cmd->dbsc.vdm_state_offset);
+
+         pvr_csb_pack (&vdm_state[0], VDMCTRL_PPP_STATE0, state) {
             state.word_count = num_dwords;
             state.addrmsb = suballoc_bo->dev_addr;
          }
 
-         pvr_csb_pack (&cmd->dbsc.vdm_state[1], VDMCTRL_PPP_STATE1, state) {
+         pvr_csb_pack (&vdm_state[1], VDMCTRL_PPP_STATE1, state) {
             state.addrlsb = suballoc_bo->dev_addr;
          }
 
@@ -9611,11 +9733,6 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       }
 
       case PVR_DEFERRED_CS_COMMAND_TYPE_DBSC2: {
-         const uint32_t scissor_idx =
-            prim_scissor_elems + cmd->dbsc2.state.scissor_index;
-         const uint32_t db_idx =
-            prim_db_elems + cmd->dbsc2.state.depthbias_index;
-
          uint32_t *const addr =
             (uint32_t *)pvr_bo_suballoc_get_map_addr(cmd->dbsc2.ppp_cs_bo) +
             cmd->dbsc2.patch_offset;
@@ -9632,7 +9749,6 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       default:
          UNREACHABLE("Invalid deferred control stream command type.");
-         break;
       }
    }
 
@@ -9643,6 +9759,8 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                                  &sec_cmd_buffer->scissor_array);
 
    BITSET_SET(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+   cmd_buffer->depth_bias_valid = false;
+   cmd_buffer->pds_coeff_depth_bias_valid = false;
    cmd_buffer->scissor_words = (struct pvr_scissor_words){ 0 };
 
    return VK_SUCCESS;

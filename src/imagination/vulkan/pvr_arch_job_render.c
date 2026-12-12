@@ -930,6 +930,7 @@ static inline uint32_t pvr_frag_km_stream_pds_eot_data_addr_offset(
 
 static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
                                        struct pvr_render_job *job,
+                                       pvr_dev_addr_t depth_bias_table_addr,
                                        struct pvr_winsys_fragment_state *state)
 {
    const struct pvr_device *const device = ctx->device;
@@ -969,7 +970,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
    stream_ptr += pvr_cmd_length(CR_ISP_SCISSOR_BASE);
 
    pvr_csb_pack ((uint64_t *)stream_ptr, CR_ISP_DBIAS_BASE, value) {
-      value.addr = job->depth_bias_table_addr;
+      value.addr = depth_bias_table_addr;
    }
    stream_ptr += pvr_cmd_length(CR_ISP_DBIAS_BASE);
 
@@ -1174,11 +1175,12 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       value.sample_pos = true;
       value.process_empty_tiles = job->process_empty_tiles;
 
-      /* For integer depth formats we'll convert the specified floating point
-       * depth bias values and specify them as integers. In this mode a depth
-       * bias factor of 1.0 equates to 1 ULP of increase to the depth value.
-       */
-      value.dbias_is_int = PVR_HAS_ENHANCEMENT(dev_info, 42307) &&
+      /* For integer depth formats the ISP can add the bias as a signed
+       * number of format ULPs instead of applying the floating-point
+       * equation. The table entry is scaled for this mode in
+       * pvr_calculate_final_depth_bias_constant_factor(). */
+      value.dbias_is_int = (PVR_HAS_ENHANCEMENT(dev_info, 42307) ||
+                            PVR_HAS_FEATURE(dev_info, dbias_int)) &&
                            pvr_zls_format_type_is_int(job->ds.zls_format);
 
       if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support) &&
@@ -1371,10 +1373,14 @@ pvr_frag_state_flags_init(const struct pvr_render_job *const job,
 static void
 pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
                                       struct pvr_render_job *job,
+                                      pvr_dev_addr_t depth_bias_table_addr,
                                       struct vk_sync *wait,
                                       struct pvr_winsys_fragment_state *state)
 {
-   pvr_frag_state_stream_init(ctx, job, state);
+   pvr_frag_state_stream_init(ctx,
+                              job,
+                              depth_bias_table_addr,
+                              state);
    pvr_frag_state_stream_ext_init(ctx, job, state);
 
    state->wait = wait;
@@ -1440,6 +1446,7 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
 static void pvr_render_job_ws_submit_info_init(
    struct pvr_render_ctx *ctx,
    struct pvr_render_job *job,
+   pvr_dev_addr_t depth_bias_table_addr,
    struct vk_sync *wait_geom,
    struct vk_sync *wait_frag,
    struct pvr_winsys_render_submit_info *submit_info)
@@ -1468,6 +1475,7 @@ static void pvr_render_job_ws_submit_info_init(
     */
    pvr_render_job_ws_fragment_state_init(ctx,
                                          job,
+                                         depth_bias_table_addr,
                                          wait_frag,
                                          &submit_info->fragment);
 
@@ -1485,6 +1493,7 @@ static void pvr_render_job_ws_submit_info_init(
 
 VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct pvr_render_job *job,
+                                    pvr_dev_addr_t depth_bias_table_addr,
                                     struct vk_sync *wait_geom,
                                     struct vk_sync *wait_frag,
                                     struct vk_sync *signal_sync_geom,
@@ -1498,6 +1507,7 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
 
    pvr_render_job_ws_submit_info_init(ctx,
                                       job,
+                                      depth_bias_table_addr,
                                       wait_geom,
                                       wait_frag,
                                       &submit_info);
