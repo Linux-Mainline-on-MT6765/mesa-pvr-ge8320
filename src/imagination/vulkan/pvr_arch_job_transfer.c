@@ -4915,6 +4915,53 @@ pvr_is_ge8320(const struct pvr_device_info *dev_info)
    return pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
 }
 
+/* GE8320 SIPF v1 FAST_SCALE only executes the background object, so a clip
+ * pass cannot carry more than one rectangle mapping. The texel-unwind split
+ * produces a second mapping whenever a multi-row surface is not 4-byte
+ * aligned. Move every mapping into its own background pass, keeping the
+ * source rectangle the unwind split assigned to it.
+ */
+static bool
+pvr_split_unwind_mapping_passes(struct pvr_transfer_custom_mapping *custom_mapping)
+{
+   uint32_t new_pass_count = 0U;
+
+   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
+      const struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
+
+      /* The unwind split creates pieces of one source mapping. Leave a
+       * multi-source pass alone; it uses the clip path for a different reason.
+       */
+      if (pass->source_count != 1U)
+         return false;
+
+      if (pass->sources[0U].mapping_count > 1U)
+         new_pass_count += pass->sources[0U].mapping_count - 1U;
+   }
+
+   if (new_pass_count == 0U ||
+       custom_mapping->pass_count + new_pass_count > PVR_TRANSFER_MAX_PASSES)
+      return false;
+
+   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
+      struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
+      struct pvr_transfer_wa_source *src = &pass->sources[0U];
+
+      for (uint32_t i = 1U; i < src->mapping_count; i++) {
+         struct pvr_transfer_pass *new_pass =
+            pvr_create_pass(custom_mapping, pass->dst_offset);
+         struct pvr_transfer_wa_source *new_src =
+            pvr_create_source(new_pass, src->src_offset, src->extend_height);
+
+         *pvr_create_mapping(new_src) = src->mappings[i];
+      }
+
+      src->mapping_count = 1U;
+   }
+
+   return true;
+}
+
 static bool
 pvr_use_double_stride_background(
    const struct pvr_device_info *dev_info,
@@ -5409,9 +5456,8 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
 
    /* GE8320 SIPF v1 FAST_SCALE does not execute the IPF foreground, so the
     * clip path cannot carry the per-mapping texture coordinates of the
-    * double-stride workaround. Split those mappings into one background-only
-    * copy pass each. Unwind and texel-extend paths keep the existing clip
-    * behaviour until they have their own hardware-verified replacement.
+    * double-stride workaround or the second mapping of an unwind split. Split
+    * those mappings into one background-only copy pass each.
     */
    if (pvr_use_double_stride_background(dev_info, transfer_cmd, custom_mapping)) {
       pvr_split_mapping_passes(custom_mapping);
@@ -5420,6 +5466,13 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
        * pass now that each pass carries a single mapping.
        */
       pvr_map_clip_rects(custom_mapping);
+   } else if (pvr_is_ge8320(dev_info) &&
+              !custom_mapping->double_stride &&
+              (custom_mapping->texel_unwind_src > 0U ||
+               custom_mapping->texel_unwind_dst > 0U)) {
+      if (pvr_split_unwind_mapping_passes(custom_mapping)) {
+         pvr_map_clip_rects(custom_mapping);
+      }
    }
 
    return true;

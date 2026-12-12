@@ -1148,6 +1148,19 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
          MAX2(1U, DIV_ROUND_UP(dst_rect.extent.height, block_height));
    }
 
+   /* An odd destination row pitch of a byte-sized format needs the
+    * double-stride workaround, which cannot carry the texel unwind that an
+    * unaligned buffer address requires. Read those copies one row per transfer
+    * command: a single-row destination takes the 1D path, where the stride can
+    * be padded and the unwind is a plain rectangle shift.
+    */
+   const bool split_rows =
+      !util_format_is_compressed(pformat) &&
+      vk_format_get_blocksize(dst_format) == 1U &&
+      region->imageExtent.height > 1U &&
+      (buffer_row_length & 1U) != 0U &&
+      ((buffer_dev_addr.addr + region->bufferOffset) & 3U) != 0U;
+
    sub_resource = (VkImageSubresource){
       .aspectMask = region->imageSubresource.aspectMask,
       .mipLevel = region->imageSubresource.mipLevel,
@@ -1179,29 +1192,75 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                  region->imageSubresource.aspectMask);
 
       for (uint32_t j = region->imageOffset.z; j < max_depth_slice; j++) {
-         struct pvr_transfer_cmd *transfer_cmd;
-         VkResult result;
+         if (split_rows) {
+            const uint32_t row_bytes = buffer_row_length *
+                                       vk_format_get_blocksize(dst_format);
 
-         /* TODO: See if we can allocate all the transfer cmds in one go. */
-         transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
-         if (!transfer_cmd)
-            return vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            for (uint32_t row = 0; row < dst_rect.extent.height; row++) {
+               struct pvr_transfer_cmd *transfer_cmd;
+               VkResult result;
 
-         transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
-         transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
-         transfer_cmd->sources[0].mapping_count++;
+               transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+               if (!transfer_cmd)
+                  return vk_error(cmd_buffer->device,
+                                  VK_ERROR_OUT_OF_HOST_MEMORY);
 
-         transfer_cmd->sources[0].surface = src_surface;
-         transfer_cmd->source_count = 1;
+               transfer_cmd->sources[0].mappings[0].src_rect = (VkRect2D){
+                  .offset = { src_rect.offset.x,
+                              src_rect.offset.y + (int32_t)row },
+                  .extent = { dst_rect.extent.width, 1U },
+               };
+               transfer_cmd->sources[0].mappings[0].dst_rect = (VkRect2D){
+                  .offset = { 0, 0 },
+                  .extent = { dst_rect.extent.width, 1U },
+               };
+               transfer_cmd->sources[0].mapping_count++;
 
-         transfer_cmd->dst = dst_surface;
-         transfer_cmd->scissor = dst_rect;
+               transfer_cmd->sources[0].surface = src_surface;
+               transfer_cmd->source_count = 1;
 
-         result =
-            pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
-         if (result != VK_SUCCESS) {
-            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
-            return result;
+               transfer_cmd->dst = dst_surface;
+               transfer_cmd->dst.dev_addr.addr += (uint64_t)row * row_bytes;
+               transfer_cmd->dst.height = 1U;
+               if ((transfer_cmd->dst.stride & 1U) != 0U)
+                  transfer_cmd->dst.stride++;
+
+               transfer_cmd->scissor =
+                  transfer_cmd->sources[0].mappings[0].dst_rect;
+
+               result = pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer,
+                                                             transfer_cmd);
+               if (result != VK_SUCCESS) {
+                  vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+                  return result;
+               }
+            }
+         } else {
+            struct pvr_transfer_cmd *transfer_cmd;
+            VkResult result;
+
+            /* TODO: See if we can allocate all the transfer cmds in one go. */
+            transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+            if (!transfer_cmd)
+               return vk_error(cmd_buffer->device,
+                               VK_ERROR_OUT_OF_HOST_MEMORY);
+
+            transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
+            transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
+            transfer_cmd->sources[0].mapping_count++;
+
+            transfer_cmd->sources[0].surface = src_surface;
+            transfer_cmd->source_count = 1;
+
+            transfer_cmd->dst = dst_surface;
+            transfer_cmd->scissor = dst_rect;
+
+            result =
+               pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+            if (result != VK_SUCCESS) {
+               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+               return result;
+            }
          }
 
          dst_surface.dev_addr.addr += buffer_slice_size;
@@ -1455,7 +1514,7 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
       const VkDeviceSize remaining_size = size - offset;
       struct pvr_transfer_cmd *transfer_cmd;
       uint32_t src_align = (src_addr.addr + offset + src_offset) & 0xF;
-      uint32_t dst_align = (dst_addr.addr + offset + src_offset) & 0xF;
+      uint32_t dst_align = (dst_addr.addr + offset + dst_offset) & 0xF;
       uint32_t texel_width;
       VkDeviceSize texels;
       VkFormat vk_format;
@@ -1463,6 +1522,10 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
       uint32_t height;
       uint32_t width;
 
+      /* A transfer texel must not straddle either side of the copy, so pick
+       * the widest format whose source and destination addresses are both
+       * naturally aligned.
+       */
       if (is_fill) {
          vk_format = VK_FORMAT_R32_UINT;
          texel_width = 4U;
@@ -1471,7 +1534,8 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
          /* Only if address is 128bpp aligned */
          vk_format = VK_FORMAT_R32G32B32A32_UINT;
          texel_width = 16U;
-      } else if (remaining_size >= 4U) {
+      } else if (remaining_size >= 4U && (src_align % 4U) == 0 &&
+                 (dst_align % 4U) == 0) {
          vk_format = VK_FORMAT_R32_UINT;
          texel_width = 4U;
       } else {
@@ -1491,6 +1555,14 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
       } else {
          width = texels;
          height = 1;
+
+         /* An 8-bit surface with an odd stride needs the double-stride
+          * workaround, which cannot carry the texel unwind that an unaligned
+          * buffer address requires. Copy an even prefix and leave the odd
+          * byte to its own single-texel command.
+          */
+         if (texel_width == 1U && width > 1U && (width & 1U))
+            width--;
       }
 
       transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
