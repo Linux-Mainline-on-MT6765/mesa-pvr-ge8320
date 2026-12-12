@@ -1240,7 +1240,8 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
 
    result =
       pvr_winsys_create(render_path, display_path, true,
-                        &instance->vk.alloc, &ws);
+                        &instance->vk.alloc, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE,
+                        &ws);
    if (result != VK_SUCCESS)
       goto err_vk_free_display_path;
 

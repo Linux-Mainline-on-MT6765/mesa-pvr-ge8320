@@ -705,6 +705,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    result = pvr_winsys_create(pdevice->render_path,
                               pdevice->display_path, false,
                               pAllocator ? pAllocator : &instance->vk.alloc,
+                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
                               &ws);
    if (result != VK_SUCCESS)
       goto err_out;

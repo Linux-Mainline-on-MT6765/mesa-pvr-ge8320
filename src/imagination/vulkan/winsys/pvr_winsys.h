@@ -466,6 +466,12 @@ struct pvr_winsys {
 
    const VkAllocationCallbacks *alloc;
 
+   /* Scope used for allocations whose lifetime is the winsys itself. The
+    * physical device winsys outlives vkCreateDevice(), so it is allocated with
+    * the instance scope; the per-logical-device winsys uses the device scope.
+    */
+   VkSystemAllocationScope alloc_scope;
+
    struct {
       bool supports_threaded_submit : 1;
    } features;
@@ -478,6 +484,7 @@ VkResult pvr_winsys_create(const char *render_path,
                            const char *display_path,
                            bool keep_display_master,
                            const VkAllocationCallbacks *alloc,
+                           VkSystemAllocationScope alloc_scope,
                            struct pvr_winsys **ws_out);
 
 #endif /* PVR_WINSYS_H */
