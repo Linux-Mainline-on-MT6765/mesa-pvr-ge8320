@@ -207,9 +207,15 @@ static void pvr_occlusion_query_begin(struct pvr_cmd_buffer *cmd_buffer,
    state->vis_reg = query;
    state->dirty.vis_test = true;
 
-   /* Add the index to the list for this render. */
+   /* A multiview occlusion query occupies one consecutive query slot per view
+    * in the view mask, starting at the index passed to vkCmdBeginQuery(). The
+    * hardware accumulates every view of this draw into the first slot
+    * (state->vis_reg), which the result read sums across slots, but each slot
+    * in the range must be reported as available. Otherwise a host read with
+    * VK_QUERY_RESULT_WAIT_BIT stops at the first slot that was never written.
+    */
    for (uint32_t i = 0; i < view_count; i++) {
-      util_dynarray_append(&state->query_indices, query);
+      util_dynarray_append(&state->query_indices, query + i);
    }
 }
 
