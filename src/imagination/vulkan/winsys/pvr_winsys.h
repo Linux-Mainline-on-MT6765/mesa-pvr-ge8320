@@ -474,6 +474,7 @@ struct pvr_winsys {
 
    struct {
       bool supports_threaded_submit : 1;
+      bool supports_batched_transfer_submit : 1;
    } features;
 
    const struct pvr_winsys_ops *ops;

@@ -185,11 +185,21 @@ static inline unsigned vk_format_depth_width(VkFormat vk_format)
    return desc->channel[depth_channel].size;
 }
 
+/* Which aspect the transfer writes; the other aspect must survive. */
+enum pvr_ds_write { PVR_DS_BOTH, PVR_DS_DEPTH, PVR_DS_STENCIL };
+
+static enum pvr_ds_write pvr_ds_write_aspect(uint32_t flags)
+{
+   if (!(flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE))
+      return PVR_DS_BOTH;
+   return flags & PVR_TRANSFER_CMD_FLAGS_PICKD ? PVR_DS_DEPTH : PVR_DS_STENCIL;
+}
+
 static VkResult
 pvr_pbe_src_format_ds(const struct pvr_transfer_cmd_surface *src,
                       const enum pvr_filter filter,
                       const VkFormat dst_format,
-                      const uint32_t flags,
+                      enum pvr_ds_write write,
                       const bool down_scale,
                       enum pvr_transfer_pbe_pixel_src *src_format_out)
 {
@@ -202,20 +212,14 @@ pvr_pbe_src_format_ds(const struct pvr_transfer_cmd_surface *src,
    const unsigned src_depth_width = vk_format_depth_width(src_format);
    const unsigned dst_depth_width = vk_format_depth_width(dst_format);
 
-   if (flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) {
+   if (write != PVR_DS_BOTH) {
       /* Merging, so destination should always have both. */
       if (!dst_depth || !dst_stencil)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-      if (flags & PVR_TRANSFER_CMD_FLAGS_PICKD) {
-         return pvr_pbe_src_format_pick_depth(src_format,
-                                              dst_format,
-                                              src_format_out);
-      } else {
-         return pvr_pbe_src_format_pick_stencil(src_format,
-                                                dst_format,
-                                                src_format_out);
-      }
+      return write == PVR_DS_DEPTH
+                ? pvr_pbe_src_format_pick_depth(src_format, dst_format, src_format_out)
+                : pvr_pbe_src_format_pick_stencil(src_format, dst_format, src_format_out);
    }
 
    /* We can't invent channels out of nowhere. */
@@ -496,6 +500,21 @@ pvr_get_blit_flags(const struct pvr_transfer_cmd *transfer_cmd)
              : transfer_cmd->flags;
 }
 
+static VkResult
+pvr_pbe_transfer_format(const struct pvr_transfer_cmd_surface *src,
+                        enum pvr_filter filter, VkFormat dst_format,
+                        enum pvr_ds_write write, bool down_scale, bool dont_force_pbe,
+                        enum pvr_transfer_pbe_pixel_src *pixel_format)
+{
+   /* S8 is integer, so handle depth/stencil before color signedness. */
+   if (write != PVR_DS_BOTH || vk_format_is_depth_or_stencil(src->vk_format) ||
+       vk_format_is_depth_or_stencil(dst_format))
+      return pvr_pbe_src_format_ds(src, filter, dst_format, write, down_scale, pixel_format);
+
+   return pvr_pbe_src_format_normal(src->vk_format, dst_format, down_scale,
+                                    dont_force_pbe, pixel_format);
+}
+
 static VkResult pvr_pbe_src_format(struct pvr_transfer_cmd *transfer_cmd,
                                    struct pvr_transfer_3d_state *state,
                                    struct pvr_tq_shader_properties *prop)
@@ -504,10 +523,8 @@ static VkResult pvr_pbe_src_format(struct pvr_transfer_cmd *transfer_cmd,
    const enum pvr_filter filter = transfer_cmd->source_count
                                      ? transfer_cmd->sources[0].filter
                                      : PVR_FILTER_POINT;
-   const uint32_t flags = transfer_cmd->flags;
    VkFormat dst_format = transfer_cmd->dst.vk_format;
    const struct pvr_transfer_cmd_surface *src;
-   VkFormat src_format;
    bool down_scale;
 
    if (transfer_cmd->source_count > 0) {
@@ -520,27 +537,9 @@ static VkResult pvr_pbe_src_format(struct pvr_transfer_cmd *transfer_cmd,
       down_scale = false;
    }
 
-   src_format = src->vk_format;
-
-   /* This has to come before the rest as S8 for instance is integer and
-    * signedness check fails on D24S8.
-    */
-   if (vk_format_is_depth_or_stencil(src_format) ||
-       vk_format_is_depth_or_stencil(dst_format) ||
-       flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) {
-      return pvr_pbe_src_format_ds(src,
-                                   filter,
-                                   dst_format,
-                                   flags,
-                                   down_scale,
-                                   &layer->pbe_format);
-   }
-
-   return pvr_pbe_src_format_normal(src_format,
-                                    dst_format,
-                                    down_scale,
-                                    state->dont_force_pbe,
-                                    &layer->pbe_format);
+   return pvr_pbe_transfer_format(src, filter, dst_format,
+                                  pvr_ds_write_aspect(transfer_cmd->flags),
+                                  down_scale, state->dont_force_pbe, &layer->pbe_format);
 }
 
 static inline void pvr_setup_hwbg_object(const struct pvr_device_info *dev_info,
@@ -1004,8 +1003,6 @@ static void pvr_pbe_setup_swizzle(const struct pvr_transfer_cmd *transfer_cmd,
    }
 }
 
-static bool pvr_is_ge8320(const struct pvr_device_info *dev_info);
-
 static bool
 pvr_can_fetch_merge_destination(const struct pvr_device_info *dev_info,
                                 const struct pvr_transfer_cmd *transfer_cmd)
@@ -1013,7 +1010,7 @@ pvr_can_fetch_merge_destination(const struct pvr_device_info *dev_info,
    const bool fill =
       (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U;
 
-   return pvr_is_ge8320(dev_info) &&
+   return PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background) &&
           !PVR_HAS_ENHANCEMENT(dev_info, 42064) &&
           (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U &&
           (fill ? transfer_cmd->source_count == 0U
@@ -1034,11 +1031,11 @@ pvr_can_fetch_merge_destination(const struct pvr_device_info *dev_info,
 static uint64_t pvr_pbe_byte_mask(const struct pvr_device_info *dev_info,
                                   const struct pvr_transfer_cmd *transfer_cmd)
 {
-   uint32_t flags = pvr_get_blit_flags(transfer_cmd);
+   const enum pvr_ds_write write = pvr_ds_write_aspect(pvr_get_blit_flags(transfer_cmd));
 
    assert(PVR_HAS_ENHANCEMENT(dev_info, 42064));
 
-   if (flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) {
+   if (write != PVR_DS_BOTH) {
       uint32_t mask = 0U;
 
       switch (transfer_cmd->dst.vk_format) {
@@ -1052,7 +1049,7 @@ static uint64_t pvr_pbe_byte_mask(const struct pvr_device_info *dev_info,
          break;
       }
 
-      if ((flags & PVR_TRANSFER_CMD_FLAGS_PICKD) == 0U)
+      if (write == PVR_DS_STENCIL)
          mask = ~mask;
 
       return mask;
@@ -3004,37 +3001,6 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
    return VK_SUCCESS;
 }
 
-static VkResult
-pvr_pbe_src_format_f2d(uint32_t merge_flags,
-                       struct pvr_transfer_cmd_source *src,
-                       VkFormat dst_format,
-                       bool down_scale,
-                       bool dont_force_pbe,
-                       enum pvr_transfer_pbe_pixel_src *pixel_format_out)
-{
-   VkFormat src_format = src->surface.vk_format;
-
-   /* This has to come before the rest as S8 for instance is integer and
-    * signedsess check fails on D24S8.
-    */
-   if (vk_format_is_depth_or_stencil(src_format) ||
-       vk_format_is_depth_or_stencil(dst_format) ||
-       merge_flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) {
-      return pvr_pbe_src_format_ds(&src->surface,
-                                   src->filter,
-                                   dst_format,
-                                   merge_flags,
-                                   down_scale,
-                                   pixel_format_out);
-   }
-
-   return pvr_pbe_src_format_normal(src_format,
-                                    dst_format,
-                                    down_scale,
-                                    dont_force_pbe,
-                                    pixel_format_out);
-}
-
 /** Writes the coefficient loading PDS task. */
 static inline VkResult
 pvr_pds_coeff_task(struct pvr_transfer_ctx *ctx,
@@ -4202,12 +4168,10 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
             if (flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE)
                read_bgnd = true;
 
-            result = pvr_pbe_src_format_f2d(flags,
-                                            src,
-                                            transfer_cmd->dst.vk_format,
-                                            down_scale,
-                                            state->dont_force_pbe,
-                                            &pbe_src_format);
+            result = pvr_pbe_transfer_format(&src->surface, src->filter,
+                                             transfer_cmd->dst.vk_format,
+                                             pvr_ds_write_aspect(flags), down_scale,
+                                             state->dont_force_pbe, &pbe_src_format);
             if (result != VK_SUCCESS)
                return result;
 
@@ -4516,11 +4480,11 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
 
    pvr_csb_pack (&regs->isp_render, CR_ISP_RENDER, reg) {
       /* SIPF v1 fast-2D primitives complete but trip the fragment watchdog on
-       * this firmware generation; fast-scale mode handles the same IPF stream
-       * correctly and keeps the transfer queue quiet.
+       * GE8320; fast-scale mode handles the same IPF stream correctly and
+       * keeps the transfer queue quiet. Keep other SIPF v1 cores on the
+       * standard mode until they have equivalent hardware evidence.
        */
-      if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
-          !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2))
+      if (PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background))
          reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_SCALE;
       else
          reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_2D;
@@ -4914,56 +4878,65 @@ static void pvr_split_rect(uint32_t stride,
    rect_b->extent.height = height;
 }
 
-static bool
-pvr_is_ge8320(const struct pvr_device_info *dev_info)
+/* Callers reserve all required passes before emitting any of them. A NULL
+ * mapping moves a source and its live mappings in the unwind's first phase.
+ */
+static void
+emit_background_mapping(struct pvr_transfer_custom_mapping *plan,
+                        uint32_t dst_offset,
+                        const struct pvr_transfer_wa_source *src,
+                        const struct pvr_rect_mapping *mapping,
+                        int y_adjust)
 {
-   return pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
+   struct pvr_transfer_pass *pass = pvr_create_pass(plan, dst_offset);
+   struct pvr_transfer_wa_source *out =
+      pvr_create_source(pass, src->src_offset, src->extend_height);
+
+   if (mapping) {
+      *pvr_create_mapping(out) = *mapping;
+      out->mappings[0].src_rect.offset.y += y_adjust;
+   } else {
+      out->src_offset = src->src_offset;
+      out->mapping_count = src->mapping_count;
+      memcpy(out->mappings, src->mappings,
+             out->mapping_count * sizeof(*out->mappings));
+   }
 }
 
-/* GE8320 SIPF v1 FAST_SCALE only executes the background object, so a clip
- * pass cannot carry more than one rectangle mapping. The texel-unwind split
- * produces a second mapping whenever a multi-row surface is not 4-byte
- * aligned. Move every mapping into its own background pass, keeping the
- * source rectangle the unwind split assigned to it.
- */
 static bool
-pvr_split_unwind_mapping_passes(struct pvr_transfer_custom_mapping *custom_mapping)
+pvr_split_unwind_passes(struct pvr_transfer_custom_mapping *plan)
 {
-   uint32_t new_pass_count = 0U;
-
-   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
-      const struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
-
-      /* The unwind split creates pieces of one source mapping. Leave a
-       * multi-source pass alone; it uses the clip path for a different reason.
-       */
-      if (pass->source_count != 1U)
-         return false;
-
-      if (pass->sources[0U].mapping_count > 1U)
-         new_pass_count += pass->sources[0U].mapping_count - 1U;
-   }
-
-   if (new_pass_count == 0U ||
-       custom_mapping->pass_count + new_pass_count > PVR_TRANSFER_MAX_PASSES)
+   const uint32_t initial_count = plan->pass_count;
+   if (initial_count >= PVR_TRANSFER_MAX_PASSES)
       return false;
 
-   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
-      struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
-      struct pvr_transfer_wa_source *src = &pass->sources[0U];
+   uint32_t extra = 0;
+   for (uint32_t p = 0; p < initial_count; p++) {
+      const struct pvr_transfer_pass *pass = &plan->passes[p];
+      for (uint32_t j = 0; j < pass->source_count; j++)
+         extra += (j != 0) + MAX2(pass->sources[j].mapping_count, 1) - 1;
+   }
+   if (!extra || extra > PVR_TRANSFER_MAX_PASSES - initial_count)
+      return false;
 
-      for (uint32_t i = 1U; i < src->mapping_count; i++) {
-         struct pvr_transfer_pass *new_pass =
-            pvr_create_pass(custom_mapping, pass->dst_offset);
-         struct pvr_transfer_wa_source *new_src =
-            pvr_create_source(new_pass, src->src_offset, src->extend_height);
-
-         *pvr_create_mapping(new_src) = src->mappings[i];
-      }
-
-      src->mapping_count = 1U;
+   /* A height extension can introduce another source. Keep all original
+    * passes first, then append extra sources, then split extra mappings.
+    */
+   for (uint32_t p = 0; p < initial_count; p++) {
+      struct pvr_transfer_pass *pass = &plan->passes[p];
+      for (uint32_t j = 1; j < pass->source_count; j++)
+         emit_background_mapping(plan, pass->dst_offset, &pass->sources[j], NULL, 0);
+      pass->source_count = 1;
    }
 
+   const uint32_t source_pass_count = plan->pass_count;
+   for (uint32_t p = 0; p < source_pass_count; p++) {
+      struct pvr_transfer_pass *pass = &plan->passes[p];
+      struct pvr_transfer_wa_source *src = &pass->sources[0];
+      for (uint32_t i = 1; i < src->mapping_count; i++)
+         emit_background_mapping(plan, pass->dst_offset, src, &src->mappings[i], 0);
+      src->mapping_count = 1;
+   }
    return true;
 }
 
@@ -4978,10 +4951,18 @@ pvr_use_double_stride_background(
       (mapping->src_rect.extent.width == mapping->dst_rect.extent.width &&
        mapping->src_rect.extent.height == mapping->dst_rect.extent.height);
 
-   return pvr_is_ge8320(dev_info) && custom_mapping->double_stride &&
+   /* A one-row destination cannot double any stride: pvr_double_stride()
+    * keeps a single mapping for it and pvr_modify_command() turns it into a
+    * one-row twiddled surface, so the background object can carry the unwound
+    * destination address without the clip stream's texture coordinates.
+    */
+   const bool single_row = transfer_cmd->dst.height == 1U;
+
+   return PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background) &&
+          custom_mapping->double_stride &&
           unscaled &&
           custom_mapping->texel_unwind_src == 0U &&
-          custom_mapping->texel_unwind_dst == 0U &&
+          (custom_mapping->texel_unwind_dst == 0U || single_row) &&
           custom_mapping->texel_extend_src == 1U &&
           custom_mapping->texel_extend_dst == 1U &&
           custom_mapping->passes[0U].source_count == 1U &&
@@ -5000,28 +4981,26 @@ pvr_use_double_stride_background(
  * Shift both halves up by one source row to select the even/odd rows the
  * double-stride layout expects.
  */
-static void
+static bool
 pvr_split_mapping_passes(struct pvr_transfer_custom_mapping *custom_mapping)
 {
-   struct pvr_transfer_pass *pass = &custom_mapping->passes[0U];
-   struct pvr_transfer_wa_source *src = &pass->sources[0U];
-   uint32_t mapping_count = src->mapping_count;
+   if (!custom_mapping->pass_count ||
+       custom_mapping->pass_count >= PVR_TRANSFER_MAX_PASSES)
+      return false;
 
-   if (mapping_count <= 1U)
-      return;
+   struct pvr_transfer_pass *pass = &custom_mapping->passes[0];
+   struct pvr_transfer_wa_source *src = &pass->sources[0];
+   const uint32_t count = src->mapping_count;
+   if (count <= 1 || count - 1 > PVR_TRANSFER_MAX_PASSES - custom_mapping->pass_count)
+      return false;
 
-   for (uint32_t i = 1U; i < mapping_count; i++) {
-      struct pvr_transfer_pass *new_pass =
-         pvr_create_pass(custom_mapping, pass->dst_offset);
-      struct pvr_transfer_wa_source *new_src =
-         pvr_create_source(new_pass, src->src_offset, src->extend_height);
-
-      *pvr_create_mapping(new_src) = src->mappings[i];
-      new_src->mappings[0U].src_rect.offset.y--;
-   }
+   for (uint32_t i = 1; i < count; i++)
+      emit_background_mapping(custom_mapping, pass->dst_offset, src, &src->mappings[i], -1);
 
    src->mappings[0U].src_rect.offset.y--;
    src->mapping_count = 1U;
+
+   return true;
 }
 
 static bool pvr_rect_width_covered_by(const VkRect2D *rect_a,
@@ -5464,20 +5443,21 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
     * double-stride workaround or the second mapping of an unwind split. Split
     * those mappings into one background-only copy pass each.
     */
+   bool mapping_split = false;
    if (pvr_use_double_stride_background(dev_info, transfer_cmd, custom_mapping)) {
-      pvr_split_mapping_passes(custom_mapping);
-
-      /* Clip rects were merged across the original mappings; rebuild them per
-       * pass now that each pass carries a single mapping.
-       */
-      pvr_map_clip_rects(custom_mapping);
-   } else if (pvr_is_ge8320(dev_info) &&
+      mapping_split = pvr_split_mapping_passes(custom_mapping);
+   } else if (PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background) &&
               !custom_mapping->double_stride &&
               (custom_mapping->texel_unwind_src > 0U ||
                custom_mapping->texel_unwind_dst > 0U)) {
-      if (pvr_split_unwind_mapping_passes(custom_mapping)) {
-         pvr_map_clip_rects(custom_mapping);
-      }
+      mapping_split = pvr_split_unwind_passes(custom_mapping);
+   }
+
+   if (mapping_split) {
+      /* Clip rects were merged across the original mappings; rebuild them
+       * per pass now that each carries a single mapping.
+       */
+      pvr_map_clip_rects(custom_mapping);
    }
 
    return true;
@@ -5622,7 +5602,11 @@ pvr_modify_command(struct pvr_transfer_custom_mapping *custom_mapping,
          MIN2(PVR_MAX_WIDTH, transfer_cmd->sources[i].surface.stride);
    }
 
-   if (transfer_cmd->dst.height == 1U) {
+   if (transfer_cmd->dst.height == 1U &&
+       transfer_cmd->dst.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED) {
+      /* A 3D twiddled destination addresses its depth slice through
+       * z_position and the image depth, so downgrading a one-row slice to a
+       * 2D twiddled surface would drop the slice and overwrite slice zero. */
       transfer_cmd->dst.width =
          transfer_cmd->dst.stride + custom_mapping->texel_unwind_dst;
       transfer_cmd->dst.mem_layout = PVR_MEMLAYOUT_TWIDDLED;
@@ -6061,7 +6045,8 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
                                    struct vk_sync *wait,
                                    struct vk_sync *signal_sync)
 {
-   const bool submit_each_pass = pvr_is_ge8320(&ctx->device->pdevice->dev_info);
+   const bool submit_each_pass =
+      !ctx->device->ws->features.supports_batched_transfer_submit;
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
    struct pvr_transfer_submit *submit = &ctx->submit;
@@ -6069,9 +6054,10 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
    uint32_t pass = 0U;
    VkResult result;
 
-   /* The GE8320 DRM path takes one command stream per submit. Alternate prep
-    * slots so each pass can inherit the previous state. The transfer context
-    * orders the kicks, with the first waiting and the last signalling.
+   /* Some winsys implementations (currently DRM) accept one command stream per
+    * submit. Alternate prep slots so each pass can inherit the previous state.
+    * The transfer context orders the kicks, with the first waiting and the
+    * last signalling.
     */
 
    submit->prep_count = 0U;

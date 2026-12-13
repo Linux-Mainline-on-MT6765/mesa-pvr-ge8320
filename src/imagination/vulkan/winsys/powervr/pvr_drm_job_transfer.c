@@ -147,7 +147,10 @@ VkResult pvr_drm_winsys_transfer_submit(
       .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
    };
 
-   assert(submit_info->cmd_count == 1);
+   if (submit_info->cmd_count != 1) {
+      assert(submit_info->cmd_count == 1);
+      return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
 
    if (submit_info->wait) {
       struct vk_sync *sync = submit_info->wait;
