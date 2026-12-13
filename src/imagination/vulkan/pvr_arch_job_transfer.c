@@ -4963,6 +4963,48 @@ pvr_split_unwind_mapping_passes(struct pvr_transfer_custom_mapping *custom_mappi
 }
 
 static bool
+pvr_split_unwind_source_passes(struct pvr_transfer_custom_mapping *custom_mapping)
+{
+   uint32_t new_pass_count = 0U;
+
+   /* A pass with several sources carries their rectangle coordinates in the
+    * IPF foreground. GE8320 SIPF v1 FAST_SCALE only executes the background
+    * object, so such a pass leaves the destination unwritten. The source
+    * texel-unwind path creates a second source whenever the unwound last row
+    * extends past the surface height; move every source into its own pass so
+    * each one takes the background-object copy path.
+    */
+   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
+      const struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
+
+      if (pass->source_count > 1U)
+         new_pass_count += pass->source_count - 1U;
+   }
+
+   if (new_pass_count == 0U ||
+       custom_mapping->pass_count + new_pass_count > PVR_TRANSFER_MAX_PASSES)
+      return false;
+
+   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
+      struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
+
+      for (uint32_t s = 1U; s < pass->source_count; s++) {
+         struct pvr_transfer_pass *new_pass =
+            pvr_create_pass(custom_mapping, pass->dst_offset);
+         struct pvr_transfer_wa_source *new_src =
+            pvr_create_source(new_pass, pass->sources[s].src_offset,
+                              pass->sources[s].extend_height);
+
+         *new_src = pass->sources[s];
+      }
+
+      pass->source_count = 1U;
+   }
+
+   return true;
+}
+
+static bool
 pvr_use_double_stride_background(
    const struct pvr_device_info *dev_info,
    const struct pvr_transfer_cmd *transfer_cmd,
@@ -5470,9 +5512,16 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
               !custom_mapping->double_stride &&
               (custom_mapping->texel_unwind_src > 0U ||
                custom_mapping->texel_unwind_dst > 0U)) {
-      if (pvr_split_unwind_mapping_passes(custom_mapping)) {
+      bool changed = false;
+
+      if (pvr_split_unwind_source_passes(custom_mapping))
+         changed = true;
+
+      if (pvr_split_unwind_mapping_passes(custom_mapping))
+         changed = true;
+
+      if (changed)
          pvr_map_clip_rects(custom_mapping);
-      }
    }
 
    return true;
@@ -5617,7 +5666,11 @@ pvr_modify_command(struct pvr_transfer_custom_mapping *custom_mapping,
          MIN2(PVR_MAX_WIDTH, transfer_cmd->sources[i].surface.stride);
    }
 
-   if (transfer_cmd->dst.height == 1U) {
+   if (transfer_cmd->dst.height == 1U &&
+       transfer_cmd->dst.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED) {
+      /* A 3D twiddled destination addresses its depth slice through
+       * z_position and the image depth, so downgrading a one-row slice to a
+       * 2D twiddled surface would drop the slice and overwrite slice zero. */
       transfer_cmd->dst.width =
          transfer_cmd->dst.stride + custom_mapping->texel_unwind_dst;
       transfer_cmd->dst.mem_layout = PVR_MEMLAYOUT_TWIDDLED;
