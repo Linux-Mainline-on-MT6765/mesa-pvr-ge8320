@@ -5015,10 +5015,17 @@ pvr_use_double_stride_background(
       (mapping->src_rect.extent.width == mapping->dst_rect.extent.width &&
        mapping->src_rect.extent.height == mapping->dst_rect.extent.height);
 
+   /* A one-row destination cannot double any stride: pvr_double_stride()
+    * keeps a single mapping for it and pvr_modify_command() turns it into a
+    * one-row twiddled surface, so the background object can carry the unwound
+    * destination address without the clip stream's texture coordinates.
+    */
+   const bool single_row = transfer_cmd->dst.height == 1U;
+
    return pvr_is_ge8320(dev_info) && custom_mapping->double_stride &&
           unscaled &&
           custom_mapping->texel_unwind_src == 0U &&
-          custom_mapping->texel_unwind_dst == 0U &&
+          (custom_mapping->texel_unwind_dst == 0U || single_row) &&
           custom_mapping->texel_extend_src == 1U &&
           custom_mapping->texel_extend_dst == 1U &&
           custom_mapping->passes[0U].source_count == 1U &&
