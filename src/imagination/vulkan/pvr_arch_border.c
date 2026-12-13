@@ -39,6 +39,7 @@
 #include "util/bitset.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
+#include "util/format_srgb.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "vk_format.h"
@@ -391,6 +392,20 @@ pvr_border_color_table_fill_entry(struct pvr_border_color_table *const table,
 {
    struct pvr_border_color_table_entry *const entries = table->table->bo->map;
    struct pvr_border_color_table_entry *const entry = &entries[index];
+   union pipe_color_union texel_color = *color;
+
+   /* A border color is converted to the sampled representation, and the
+    * hardware applies the texture format's gamma decode to the border texel
+    * when the image format is an sRGB format. Store the sRGB encoding of the
+    * linear color components so that sampling returns the color the
+    * application supplied. Alpha is never gamma-encoded.
+    */
+   if (vk_format != VK_FORMAT_UNDEFINED && !is_int &&
+       vk_format_is_srgb(vk_format)) {
+      texel_color.f[0] = util_format_linear_to_srgb_float(color->f[0]);
+      texel_color.f[1] = util_format_linear_to_srgb_float(color->f[1]);
+      texel_color.f[2] = util_format_linear_to_srgb_float(color->f[2]);
+   }
 
    for (enum ROGUE_TEXSTATE_FORMAT tex_format = 0;
         tex_format < PVR_TEX_FORMAT_COUNT;
@@ -398,7 +413,7 @@ pvr_border_color_table_fill_entry(struct pvr_border_color_table *const table,
       if (tex_format_is_supported(tex_format)) {
          const struct pvr_tex_format_description *const pvr_tex_fmt_desc =
             get_tex_format_description(tex_format);
-         union pipe_color_union swizzled_color = *color;
+         union pipe_color_union swizzled_color = texel_color;
 
          if (vk_format_is_color(vk_format)) {
             pvr_border_color_swizzle_to_tex_format(&swizzled_color,
@@ -422,7 +437,7 @@ pvr_border_color_table_fill_entry(struct pvr_border_color_table *const table,
       if (tex_format_compressed_is_supported(tex_format))
          pvr_border_color_table_pack_single_compressed(
             &entry->compressed_values[tex_format],
-            color,
+            &texel_color,
             get_tex_format_compressed_description(tex_format),
             is_int,
             dev_info);
