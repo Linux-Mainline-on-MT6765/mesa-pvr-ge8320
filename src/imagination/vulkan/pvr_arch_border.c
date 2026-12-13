@@ -22,6 +22,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -30,6 +31,7 @@
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_bo.h"
 #include "pvr_border.h"
+#include "pvr_border_compressed.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
@@ -221,6 +223,19 @@ static inline void pvr_border_color_table_pack_single(
    }
 }
 
+static inline int pvr_border_color_quantize_eac(
+   const union pipe_color_union *const color,
+   const unsigned channel,
+   const bool is_signed)
+{
+   const float value = color->f[channel];
+
+   if (is_signed)
+      return (int) lroundf(CLAMP(value, -1.0f, 1.0f) * 1023.0f);
+
+   return (int) lroundf(CLAMP(value, 0.0f, 1.0f) * 2047.0f);
+}
+
 static inline void pvr_border_color_table_pack_single_compressed(
    struct pvr_border_color_table_value *const dst,
    const union pipe_color_union *const color,
@@ -240,11 +255,65 @@ static inline void pvr_border_color_table_pack_single_compressed(
       return;
    }
 
-   memset(dst->value, 0, sizeof(dst->value));
+   /* Integer border colors never apply to a block-compressed texture, so the
+    * compressed half of an INT_* entry is unused. Leave it zeroed.
+    */
+   if (is_int) {
+      memset(dst->value, 0, sizeof(dst->value));
+      return;
+   }
 
-   pvr_finishme("Devices without tpu_border_colour_enhanced require entries "
-                "for compressed formats to be stored in the table "
-                "pre-compressed.");
+   /* Compressed entries are stored as the raw ETC2/EAC block in the format's
+    * in-memory layout. R8G8B8A8_UNORM reuses the ordinary color conversion so
+    * the quantized channels match the uncompressed border packing; the sRGB
+    * encoding of the border color was already applied by the caller.
+    */
+   uint8_t rgba[4];
+   uint8_t block[16] = { 0 };
+
+   util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, rgba, color, 1);
+
+   switch (pvr_tex_fmt_desc->tex_format) {
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_RGB:
+      pvr_border_compressed_pack_etc2_rgb8(block, rgba);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2A_RGBA:
+      pvr_border_compressed_pack_etc2_rgba8(block, rgba, rgba[3]);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA:
+      pvr_border_compressed_pack_etc2_rgb8a1(block, rgba, rgba[3]);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_UNSIGNED:
+      pvr_border_compressed_pack_eac_r11(
+         block,
+         pvr_border_color_quantize_eac(color, 0, false),
+         false);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED:
+      pvr_border_compressed_pack_eac_r11(
+         block,
+         pvr_border_color_quantize_eac(color, 0, true),
+         true);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_UNSIGNED:
+      pvr_border_compressed_pack_eac_rg11(
+         block,
+         pvr_border_color_quantize_eac(color, 0, false),
+         pvr_border_color_quantize_eac(color, 1, false),
+         false);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED:
+      pvr_border_compressed_pack_eac_rg11(
+         block,
+         pvr_border_color_quantize_eac(color, 0, true),
+         pvr_border_color_quantize_eac(color, 1, true),
+         true);
+      break;
+   default:
+      break;
+   }
+
+   memcpy(dst->value, block, sizeof(block));
 }
 
 static int32_t
