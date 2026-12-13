@@ -22,6 +22,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -30,6 +31,7 @@
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_bo.h"
 #include "pvr_border.h"
+#include "pvr_border_compressed.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
@@ -39,6 +41,7 @@
 #include "util/bitset.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
+#include "util/format_srgb.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "vk_format.h"
@@ -64,12 +67,6 @@ struct pvr_border_color_table_entry {
 struct pvr_tex_format_description {
    enum pipe_format pipe_format_int;
    enum pipe_format pipe_format_float;
-};
-
-struct pvr_tex_format_compressed_description {
-   uint32_t tex_format;
-   enum pipe_format pipe_format;
-   uint32_t tex_format_simple;
 };
 
 #define FORMAT(tex_fmt, pipe_fmt_int, pipe_fmt_float) \
@@ -131,29 +128,20 @@ static const struct pvr_tex_format_table_entry {
 
 #undef FORMAT
 
-#define FORMAT(tex_fmt, pipe_fmt, tex_fmt_simple) \
-   [ROGUE_TEXSTATE_FORMAT_COMPRESSED_##tex_fmt] = {                   \
-      .desc = {                                                       \
-         .tex_format = ROGUE_TEXSTATE_FORMAT_COMPRESSED_##tex_fmt,    \
-         .pipe_format = PIPE_FORMAT_##pipe_fmt,                       \
-         .tex_format_simple = ROGUE_TEXSTATE_FORMAT_##tex_fmt_simple, \
-      },                                                              \
-      .present = true,                                                \
-   }
-
-static const struct pvr_tex_format_compressed_table_entry {
-   struct pvr_tex_format_compressed_description desc;
-   bool present;
-} pvr_tex_format_compressed_table[PVR_TEX_FORMAT_COUNT] = {
-   /*  68 */ FORMAT(ETC2_RGB, ETC2_RGB8, U8U8U8U8),
-   /*  69 */ FORMAT(ETC2A_RGBA, ETC2_RGBA8, U8U8U8U8),
-   /*  70 */ FORMAT(ETC2_PUNCHTHROUGHA, ETC2_RGB8A1, U8U8U8U8),
-   /*  71 */ FORMAT(EAC_R11_UNSIGNED, ETC2_R11_UNORM, U16U16U16U16),
-   /*  72 */ FORMAT(EAC_R11_SIGNED, ETC2_R11_SNORM, S16S16S16S16),
-   /*  73 */ FORMAT(EAC_RG11_UNSIGNED, ETC2_RG11_UNORM, U16U16U16U16),
-   /*  74 */ FORMAT(EAC_RG11_SIGNED, ETC2_RG11_SNORM, S16S16S16S16),
+/* Enhanced TPU reads the ordinary representation for these formats. Zero
+ * marks an entry that is not populated in the compressed half of the table.
+ */
+#define FORMAT(compressed, simple) \
+   [ROGUE_TEXSTATE_FORMAT_COMPRESSED_##compressed] = ROGUE_TEXSTATE_FORMAT_##simple
+static const uint32_t compressed_to_simple[PVR_TEX_FORMAT_COUNT] = {
+   FORMAT(ETC2_RGB, U8U8U8U8),
+   FORMAT(ETC2A_RGBA, U8U8U8U8),
+   FORMAT(ETC2_PUNCHTHROUGHA, U8U8U8U8),
+   FORMAT(EAC_R11_UNSIGNED, U16U16U16U16),
+   FORMAT(EAC_R11_SIGNED, S16S16S16S16),
+   FORMAT(EAC_RG11_UNSIGNED, U16U16U16U16),
+   FORMAT(EAC_RG11_SIGNED, S16S16S16S16),
 };
-
 #undef FORMAT
 
 static inline bool tex_format_is_supported(const uint32_t tex_format)
@@ -167,19 +155,6 @@ get_tex_format_description(const uint32_t tex_format)
 {
    assert(tex_format_is_supported(tex_format));
    return &pvr_tex_format_table[tex_format].desc;
-}
-
-static inline bool tex_format_compressed_is_supported(const uint32_t tex_format)
-{
-   return tex_format < ARRAY_SIZE(pvr_tex_format_compressed_table) &&
-          pvr_tex_format_compressed_table[tex_format].present;
-}
-
-static inline const struct pvr_tex_format_compressed_description *
-get_tex_format_compressed_description(const uint32_t tex_format)
-{
-   assert(tex_format_compressed_is_supported(tex_format));
-   return &pvr_tex_format_compressed_table[tex_format].desc;
 }
 
 static inline void pvr_border_color_table_pack_single(
@@ -220,30 +195,84 @@ static inline void pvr_border_color_table_pack_single(
    }
 }
 
+static inline int pvr_border_color_quantize_eac(
+   const union pipe_color_union *const color,
+   const unsigned channel,
+   const bool is_signed)
+{
+   const float value = color->f[channel];
+
+   if (is_signed)
+      return (int) lroundf(CLAMP(value, -1.0f, 1.0f) * 1023.0f);
+
+   return (int) lroundf(CLAMP(value, 0.0f, 1.0f) * 2047.0f);
+}
+
 static inline void pvr_border_color_table_pack_single_compressed(
    struct pvr_border_color_table_value *const dst,
    const union pipe_color_union *const color,
-   const struct pvr_tex_format_compressed_description *const pvr_tex_fmt_desc,
+   const uint32_t format,
    const bool is_int,
    const struct pvr_device_info *const dev_info)
 {
    if (PVR_HAS_FEATURE(dev_info, tpu_border_colour_enhanced)) {
-      const struct pvr_tex_format_description *pvr_tex_fmt_desc_simple =
-         get_tex_format_description(pvr_tex_fmt_desc->tex_format_simple);
-
-      pvr_border_color_table_pack_single(dst,
-                                         color,
-                                         pvr_tex_fmt_desc_simple,
-                                         is_int,
-                                         dev_info);
+      pvr_border_color_table_pack_single(
+         dst, color, get_tex_format_description(compressed_to_simple[format]),
+         is_int, dev_info);
       return;
    }
 
-   memset(dst->value, 0, sizeof(dst->value));
+   /* Integer border colors never apply to a block-compressed texture, so the
+    * compressed half of an INT_* entry is unused. Leave it zeroed.
+    */
+   if (is_int) {
+      memset(dst->value, 0, sizeof(dst->value));
+      return;
+   }
 
-   pvr_finishme("Devices without tpu_border_colour_enhanced require entries "
-                "for compressed formats to be stored in the table "
-                "pre-compressed.");
+   /* Compressed entries are stored as the raw ETC2/EAC block in the format's
+    * in-memory layout. R8G8B8A8_UNORM reuses the ordinary color conversion so
+    * the quantized channels match the uncompressed border packing; the sRGB
+    * encoding of the border color was already applied by the caller.
+    */
+   uint8_t block[16] = { 0 };
+
+   switch (format) {
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_RGB:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2A_RGBA:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA: {
+      uint8_t rgba[4];
+      util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, rgba, color, 1);
+      /* RGBA8 prefixes RGB with a constant alpha block (multiplier 0). */
+      const bool has_alpha_block =
+         format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2A_RGBA;
+      if (has_alpha_block)
+         block[0] = rgba[3];
+      pvr_border_compressed_pack_etc2_rgb(
+         block + (has_alpha_block ? 8 : 0), rgba,
+         format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA,
+         rgba[3]);
+      break;
+   }
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED: {
+      const bool is_signed = format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED ||
+                             format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED;
+      const bool has_green = format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_UNSIGNED ||
+                             format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED;
+      for (unsigned c = 0; c < 1u + has_green; c++)
+         pvr_border_compressed_pack_eac11(
+            block + 8 * c, pvr_border_color_quantize_eac(color, c, is_signed),
+            is_signed);
+      break;
+   }
+   default:
+      break;
+   }
+
+   memcpy(dst->value, block, sizeof(block));
 }
 
 static int32_t
@@ -391,6 +420,20 @@ pvr_border_color_table_fill_entry(struct pvr_border_color_table *const table,
 {
    struct pvr_border_color_table_entry *const entries = table->table->bo->map;
    struct pvr_border_color_table_entry *const entry = &entries[index];
+   union pipe_color_union texel_color = *color;
+
+   /* A border color is converted to the sampled representation, and the
+    * hardware applies the texture format's gamma decode to the border texel
+    * when the image format is an sRGB format. Store the sRGB encoding of the
+    * linear color components so that sampling returns the color the
+    * application supplied. Alpha is never gamma-encoded.
+    */
+   if (vk_format != VK_FORMAT_UNDEFINED && !is_int &&
+       vk_format_is_srgb(vk_format)) {
+      texel_color.f[0] = util_format_linear_to_srgb_float(color->f[0]);
+      texel_color.f[1] = util_format_linear_to_srgb_float(color->f[1]);
+      texel_color.f[2] = util_format_linear_to_srgb_float(color->f[2]);
+   }
 
    for (enum ROGUE_TEXSTATE_FORMAT tex_format = 0;
         tex_format < PVR_TEX_FORMAT_COUNT;
@@ -398,7 +441,7 @@ pvr_border_color_table_fill_entry(struct pvr_border_color_table *const table,
       if (tex_format_is_supported(tex_format)) {
          const struct pvr_tex_format_description *const pvr_tex_fmt_desc =
             get_tex_format_description(tex_format);
-         union pipe_color_union swizzled_color = *color;
+         union pipe_color_union swizzled_color = texel_color;
 
          if (vk_format_is_color(vk_format)) {
             pvr_border_color_swizzle_to_tex_format(&swizzled_color,
@@ -419,11 +462,11 @@ pvr_border_color_table_fill_entry(struct pvr_border_color_table *const table,
    for (enum ROGUE_TEXSTATE_FORMAT_COMPRESSED tex_format = 0;
         tex_format < PVR_TEX_FORMAT_COUNT;
         tex_format++) {
-      if (tex_format_compressed_is_supported(tex_format))
+      if (compressed_to_simple[tex_format])
          pvr_border_color_table_pack_single_compressed(
             &entry->compressed_values[tex_format],
-            color,
-            get_tex_format_compressed_description(tex_format),
+            &texel_color,
+            tex_format,
             is_int,
             dev_info);
    }
