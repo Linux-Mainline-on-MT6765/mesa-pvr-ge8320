@@ -81,7 +81,8 @@ void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
                                    const struct pvr_image *image,
                                    const VkClearDepthStencilValue *pDepthStencil,
                                    uint32_t rangeCount,
-                                   const VkImageSubresourceRange *pRanges);
+                                   const VkImageSubresourceRange *pRanges,
+                                   const VkRect2D *rect);
 
 VkResult pvr_bind_unbound_deferred_clear(
    struct pvr_cmd_buffer *cmd_buffer,
