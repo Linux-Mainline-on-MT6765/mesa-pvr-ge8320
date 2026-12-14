@@ -1634,7 +1634,12 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
    if (result != VK_SUCCESS)
       return result;
 
-   memcpy(mem_ptr, &image_state, sizeof(image_state) - (4 * sizeof(uint32_t)));
+   /* Only the hardware image state words go into the caller's
+    * ROGUE_MAXIMUM_IMAGE_STATE_SIZE buffer; the descriptor metadata is not
+    * part of it.  Use the words array size rather than a descriptor size minus
+    * a metadata size so the copy stays correct if the descriptor grows.
+    */
+   memcpy(mem_ptr, &image_state, sizeof(image_state.words));
 
    return VK_SUCCESS;
 }
