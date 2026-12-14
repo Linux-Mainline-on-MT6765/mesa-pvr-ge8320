@@ -322,5 +322,25 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);
 
+   /* Cube sampling views also carry the 2D image state of a single face.
+    * The compiler uses it to emulate VK_EXT_non_seamless_cube_map on cores
+    * without a per-sampler cube edge filter.  Faces are stored layer-major
+    * with a full mip chain each, so the face is selected with the per-lookup
+    * address override and every other field is the cube image state's.
+    */
+   if (info->is_cube && info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE) {
+      struct ROGUE_TEXSTATE_IMAGE_WORD0 face_word0;
+      struct ROGUE_TEXSTATE_IMAGE_WORD1 face_word1;
+
+      ROGUE_TEXSTATE_IMAGE_WORD0_unpack(state->words, &face_word0);
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(&state->words[1], &face_word1);
+
+      face_word0.textype = ROGUE_TEXSTATE_TEXTYPE_2D;
+      face_word1.depth = 0;
+
+      ROGUE_TEXSTATE_IMAGE_WORD0_pack(&state->face_words[0], &face_word0);
+      ROGUE_TEXSTATE_IMAGE_WORD1_pack(&state->face_words[1], &face_word1);
+   }
+
    return VK_SUCCESS;
 }
