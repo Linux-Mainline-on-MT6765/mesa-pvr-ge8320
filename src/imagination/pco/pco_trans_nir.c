@@ -2048,6 +2048,8 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       if (smp && nir_intrinsic_flags(intr)) {
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
          state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
+         if (nir_intrinsic_flags(intr) == 2)
+            state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
       }
    }
 

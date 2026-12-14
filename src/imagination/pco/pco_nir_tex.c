@@ -850,6 +850,22 @@ ge8320_cube_project(nir_builder *b, nir_def *coords, nir_def **face_out,
       b, nir_fadd_imm(b, nir_fdiv(b, tc_value, ma_value), 1.0f), 0.5f);
 }
 
+/* Project a coordinate or derivative onto a previously chosen face. */
+static void
+ge8320_cube_axes(nir_builder *b, nir_def *face, nir_def *coords,
+                 nir_def **sc_out, nir_def **tc_out, nir_def **ma_out)
+{
+   nir_def *x = nir_channel(b, coords, 0), *y = nir_channel(b, coords, 1);
+   nir_def *z = nir_channel(b, coords, 2);
+   nir_def *nx = nir_fneg(b, x), *ny = nir_fneg(b, y), *nz = nir_fneg(b, z);
+   nir_def *const sc[] = { nz, z, x, x, x, nx };
+   nir_def *const tc[] = { ny, ny, z, nz, ny, ny };
+   nir_def *const ma[] = { x, nx, y, ny, z, nz };
+   *sc_out = ge8320_face_value(b, face, sc);
+   *tc_out = ge8320_face_value(b, face, tc);
+   *ma_out = ge8320_face_value(b, face, ma);
+}
+
 /* GE8320 (Series 8XE) ignores TEXSTATE_SAMPLER_WORD1.cemedge_dontfilter, so
  * VK_EXT_non_seamless_cube_map cannot be implemented by the sampler word.
  * Emulate it: pick the cube face and the face-local 2D coordinates in the
@@ -860,7 +876,9 @@ ge8320_cube_project(nir_builder *b, nir_def *coords, nir_def **face_out,
 static nir_def *
 ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
                               nir_def *tex_elem, unsigned tex_desc_set,
-                              unsigned tex_binding, pco_data *data,
+                              unsigned tex_binding, nir_def *smp_elem,
+                              unsigned smp_desc_set, unsigned smp_binding,
+                              pco_data *data,
                               pco_ctx *ctx UNUSED)
 {
    nir_def *face;
@@ -924,12 +942,23 @@ ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
                                             nir_imm_bool(b, false),
                                             nir_imm_bool(b, false),
                                             nir_imm_int(b, 0));
-      nir_def *u = nir_fmul(b, s, nir_u2f32(b, nir_channel(b, size, 0)));
-      nir_def *v = nir_fmul(b, t, nir_u2f32(b, nir_channel(b, size, 1)));
-      nir_def *dx_u = nir_ddx(b, u);
-      nir_def *dx_v = nir_ddx(b, v);
-      nir_def *dy_u = nir_ddy(b, u);
-      nir_def *dy_v = nir_ddy(b, v);
+      nir_def *sc, *tc, *ma, *dx_sc, *dx_tc, *dx_ma, *dy_sc, *dy_tc, *dy_ma;
+      ge8320_cube_axes(b, face, params->coords, &sc, &tc, &ma);
+      ge8320_cube_axes(b, face, nir_ddx(b, params->coords),
+                       &dx_sc, &dx_tc, &dx_ma);
+      ge8320_cube_axes(b, face, nir_ddy(b, params->coords),
+                       &dy_sc, &dy_tc, &dy_ma);
+      nir_def *inv_ma2 = nir_frcp(b, nir_fmul(b, ma, ma));
+      nir_def *sx = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 0)), 0.5f);
+      nir_def *sy = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 1)), 0.5f);
+      nir_def *dx_u = nir_fmul(b, sx, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dx_sc, ma), nir_fmul(b, sc, dx_ma))));
+      nir_def *dx_v = nir_fmul(b, sy, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dx_tc, ma), nir_fmul(b, tc, dx_ma))));
+      nir_def *dy_u = nir_fmul(b, sx, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dy_sc, ma), nir_fmul(b, sc, dy_ma))));
+      nir_def *dy_v = nir_fmul(b, sy, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dy_tc, ma), nir_fmul(b, tc, dy_ma))));
       nir_def *dx = nir_fadd(b, nir_fmul(b, dx_u, dx_u),
                              nir_fmul(b, dx_v, dx_v));
       nir_def *dy = nir_fadd(b, nir_fmul(b, dy_u, dy_u),
@@ -979,7 +1008,21 @@ ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
                    nir_bcsel(b, magnified,
                              nir_fadd_imm(b, level_value, -1.0f),
                              level_value));
+      /* With a base-level clamp the TPU selects magnification regardless of
+       * the replacement LOD. Use a sampler whose two filters are the original
+       * minification filter when the face derivatives require it. */
+      nir_if *min_if = nir_push_if(b, nir_iand(b, base_only,
+                                               nir_inot(b, magnified)));
+      face_params.smp_state = nir_load_smp_state_pco(
+         b, ROGUE_NUM_TEXSTATE_DWORDS, smp_elem, .desc_set = smp_desc_set,
+         .binding = smp_binding, .flags = 2);
+      nir_def *min_result = &pco_emit_nir_smp(b, &face_params)->def;
+      nir_push_else(b, min_if);
+      face_params.smp_state = params->smp_state;
+      nir_def *normal_result = &pco_emit_nir_smp(b, &face_params)->def;
+      nir_pop_if(b, min_if);
       data->common.uses.usclib = true;
+      return nir_if_phi(b, min_result, normal_result);
    }
 
    data->common.uses.usclib = true;
@@ -1381,7 +1424,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_if *nif = nir_push_if(b, ge8320_smp_nonseamless_cube(b, smp_state));
       nir_def *face_result =
          ge8320_lower_nonseamless_cube(b, &params, tex_elem, tex_desc_set,
-                                       tex_binding, data, ctx);
+                                       tex_binding, smp_elem, smp_desc_set,
+                                       smp_binding, data, ctx);
 
       nir_pop_if(b, nif);
       face_result =
