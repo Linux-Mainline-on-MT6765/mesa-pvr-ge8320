@@ -2024,22 +2024,32 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       if (smp && is_img_smp) {
          state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
+         state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
       }
    } else {
       assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
 
-      /* Sampler state comes after image state and metadata in combined image
-       * samplers.
+      /* The 2D cube face state comes after the image state and metadata. */
+      if (!smp && nir_intrinsic_flags(intr)) {
+         state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
+         state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
+      }
+
+      /* Sampler state comes after image state, metadata and the cube face
+       * state in combined image samplers.
        */
       if (smp && is_img_smp) {
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
          state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
+         state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
       }
 
       /* Gather sampler words come after standard sampler state and metadata. */
       if (smp && nir_intrinsic_flags(intr)) {
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
          state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
+         if (nir_intrinsic_flags(intr) == 2)
+            state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
       }
    }
 

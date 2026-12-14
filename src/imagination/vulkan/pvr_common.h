@@ -199,18 +199,20 @@ struct pvr_sampler_descriptor {
    uint64_t words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
    uint32_t meta[PCO_SAMPLER_META_COUNT];
    uint64_t gather_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+   uint64_t min_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
 } PACKED;
 static_assert(sizeof(struct pvr_sampler_descriptor) ==
-                 ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t) * 2 +
+                 ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t) * 3 +
                     PCO_SAMPLER_META_COUNT * sizeof(uint32_t),
               "pvr_sampler_descriptor size is invalid.");
 
 struct pvr_image_descriptor {
    uint64_t words[ROGUE_NUM_TEXSTATE_IMAGE_WORDS];
    uint32_t meta[PCO_IMAGE_META_COUNT];
+   uint64_t face_words[ROGUE_NUM_TEXSTATE_IMAGE_WORDS];
 } PACKED;
 static_assert(sizeof(struct pvr_image_descriptor) ==
-                 ROGUE_NUM_TEXSTATE_IMAGE_WORDS * sizeof(uint64_t) +
+                 ROGUE_NUM_TEXSTATE_IMAGE_WORDS * sizeof(uint64_t) * 2 +
                     PCO_IMAGE_META_COUNT * sizeof(uint32_t),
               "pvr_image_descriptor size is invalid.");
 
@@ -220,7 +222,8 @@ struct pvr_combined_image_sampler_descriptor {
 } PACKED;
 static_assert(
    sizeof(struct pvr_combined_image_sampler_descriptor) ==
-      (ROGUE_NUM_TEXSTATE_IMAGE_WORDS + ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * 2) *
+      (ROGUE_NUM_TEXSTATE_IMAGE_WORDS * 2 +
+       ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * 3) *
             sizeof(uint64_t) +
          (PCO_IMAGE_META_COUNT + PCO_SAMPLER_META_COUNT) * sizeof(uint32_t),
    "pvr_combined_image_sampler_descriptor size is invalid.");

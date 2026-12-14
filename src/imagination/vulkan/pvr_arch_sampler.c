@@ -231,6 +231,16 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
           &sampler->descriptor.words[1],
           sizeof(sampler->descriptor.words[1]));
 
+   /* Face-local non-seamless cube sampling needs the original minification
+    * filter even if the native sampler's LOD clamp selected magnification. */
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0], &word0);
+   word0.minfilter = pvr_sampler_get_hw_filter_from_vk(
+      &device->pdevice->dev_info, pCreateInfo->minFilter);
+   word0.magfilter = word0.minfilter;
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->descriptor.min_words[0], &word0);
+   memcpy(&sampler->descriptor.min_words[1], &sampler->descriptor.words[1],
+          sizeof(sampler->descriptor.words[1]));
+
    *pSampler = pvr_sampler_to_handle(sampler);
 
    return VK_SUCCESS;
