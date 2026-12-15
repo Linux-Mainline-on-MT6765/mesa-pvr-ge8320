@@ -1179,11 +1179,19 @@ zink_get_query_result(struct pipe_context *pctx,
       if (query->buffer_count == 1 && get_num_results(query) == 1 && query->type != PIPE_QUERY_TIME_ELAPSED) {
          struct zink_query_start *start = util_dynarray_top_ptr(&query->starts, struct zink_query_start);
          unsigned query_id = start->vkq[0]->query_id;
+         uint64_t raw_result = 0;
          VkResult ret = VKCTX(GetQueryPoolResults)(screen->dev, start->vkq[0]->pool->query_pool, query_id, 1,
-                                 sizeof(result->u64), &result->u64, 0, VK_QUERY_RESULT_64_BIT);
-         if (is_time_query(query))
-            timestamp_to_nanoseconds(screen, &result->u64);
-         return ret == VK_SUCCESS;
+                                 sizeof(raw_result), &raw_result, 0, VK_QUERY_RESULT_64_BIT);
+         if (ret != VK_SUCCESS)
+            return false;
+         if (is_bool_query(query)) {
+            result->b = raw_result != 0;
+         } else {
+            result->u64 = raw_result;
+            if (is_time_query(query))
+               timestamp_to_nanoseconds(screen, &result->u64);
+         }
+         return true;
       }
       /* other queries have to check the syncobj */
       if (!zink_screen_usage_check_completion(screen, query->batch_uses))
