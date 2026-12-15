@@ -351,7 +351,8 @@ static inline pco_instr *build_itr(pco_builder *b,
                                    pco_ref wcoeffs,
                                    unsigned _itr_count,
                                    enum pco_itr_mode itr_mode,
-                                   bool d)
+                                   bool d,
+                                   bool sched_wdf)
 {
    pco_func *func = pco_cursor_func(b->cursor);
    pco_ref itr_count = pco_ref_val16(_itr_count);
@@ -369,6 +370,14 @@ static inline pco_instr *build_itr(pco_builder *b,
       instr->src[3] = itr_count;
 
    pco_instr_set_itr_mode(instr, itr_mode);
+
+   /* The enhanced iterator writes its result asynchronously.  GE8320 needs
+    * schedwdf encoded on DITR/DITRP so the WDF inserted after the DRC0 source
+    * serializes with the iterator result; without it, centroid interpolation
+    * intermittently reads partially updated results under sample-rate-full
+    * execution. */
+   if (d && sched_wdf)
+      pco_instr_set_sched(instr, PCO_SCHED_WDF);
 
    pco_builder_insert_instr(b, instr);
 
@@ -574,8 +583,12 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    pco_ref coeffs =
       pco_ref_hwreg_vec(coeffs_index, PCO_REG_CLASS_COEFF, chans_size);
 
+   const struct pvr_device_info *dev_info = tctx->pco_ctx->dev_info;
    bool usc_itrsmp_enhanced =
-      PVR_HAS_FEATURE(tctx->pco_ctx->dev_info, usc_itrsmp_enhanced);
+      PVR_HAS_FEATURE(dev_info, usc_itrsmp_enhanced);
+   bool ge8320_ditr_sched_wdf =
+      usc_itrsmp_enhanced &&
+      pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
 
    switch (interp_mode) {
    case INTERP_MODE_SMOOTH: {
@@ -595,7 +608,8 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                        wcoeffs,
                        chans,
                        itr_mode,
-                       usc_itrsmp_enhanced);
+                       usc_itrsmp_enhanced,
+                       ge8320_ditr_sched_wdf);
    }
 
    case INTERP_MODE_FLAT: {
@@ -615,7 +629,8 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                        pco_ref_null(),
                        chans,
                        itr_mode,
-                       usc_itrsmp_enhanced);
+                       usc_itrsmp_enhanced,
+                       ge8320_ditr_sched_wdf);
 
    default:
       /* Should have been previously lowered. */
