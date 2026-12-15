@@ -80,12 +80,31 @@ static const uint16_t YCBCR_2020[] = {
    0x35b1, 0xeb32, 0x0000,
    0xe2d4, 0x0b12, 0xdb6c,
 };
+
+/* GE8320: matrix values are S3.9 and offsets are signed half-code values.
+ * For 8-bit inputs, full-range chroma is (C - 128) / 255; narrow-range
+ * luma and chroma are (Y - 16) / 219 and (C - 128) / 224.  Applying the
+ * BT.709, BT.601 and BT.2020 matrices and rounding respectively by 512 and
+ * 510 gives these values. Identity chroma includes the shader's +0.5 bias.
+ * The low 13 bits of each signed value are consumed by the hardware.
+ */
+static const int16_t ge8320_csc[PVR_YCBCR_SLOTS][12] = {
+   { 0, 512, 0, 0, 0, 512, 512, 0, 0, 0, 0, 0 },
+   { 0, 512, 0, 0, 0, 512, 512, 0, 0, -1, 0, -1 },
+   { 0, 596, 0, 0, 0, 583, 583, 0, 0, -36, -37, -36 },
+   { 512, 512, 512, 0, -96, 950, 806, -240, 0, -403, 168, -475 },
+   { 596, 596, 596, 0, -109, 1082, 918, -273, 0, -496, 154, -578 },
+   { 512, 512, 512, 0, -176, 907, 718, -366, 0, -359, 271, -454 },
+   { 596, 596, 596, 0, -201, 1033, 817, -416, 0, -446, 271, -554 },
+   { 512, 512, 512, 0, -84, 963, 755, -293, 0, -377, 188, -482 },
+   { 596, 596, 596, 0, -96, 1097, 859, -333, 0, -467, 177, -586 },
+};
 /* clang-format on */
 
 #define fill_slot(table, entry) \
    memcpy(&table->slots[PVR_YCBCR_SLOT_##entry].value, entry, sizeof(entry))
 
-void pvr_setup_static_yuv_csc_table(uint8_t *map, uint64_t offset)
+void pvr_setup_static_yuv_csc_table(uint8_t *map, uint64_t offset, bool csc_13bit)
 {
    struct pvr_ycbcr_csc_table *table =
       (struct pvr_ycbcr_csc_table *)(&map[offset]);
@@ -98,4 +117,10 @@ void pvr_setup_static_yuv_csc_table(uint8_t *map, uint64_t offset)
    fill_slot(table, YCBCR_601);
    fill_slot(table, YCBCR_2020_FULL);
    fill_slot(table, YCBCR_2020);
+   if (csc_13bit) {
+      for (unsigned s = 0; s < PVR_YCBCR_SLOTS; s++) {
+         for (unsigned i = 0; i < 12; i++)
+            table->slots[s].value[i] = ge8320_csc[s][i] & 0x1fff;
+      }
+   }
 }

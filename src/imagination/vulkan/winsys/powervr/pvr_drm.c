@@ -788,6 +788,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    struct drm_pvr_ioctl_create_vm_context_args create_vm_context_args = { 0 };
    struct drm_pvr_ioctl_destroy_vm_context_args destroy_vm_context_args = { 0 };
    struct drm_pvr_dev_query_gpu_info gpu_info = { 0 };
+   struct pvr_device_info dev_info;
 
    struct pvr_drm_winsys *drm_ws;
    VkResult result;
@@ -836,6 +837,11 @@ VkResult pvr_drm_winsys_create(const int render_fd,
 
    drm_ws->bvnc = gpu_info.gpu_id;
 
+   if (pvr_device_info_init(&dev_info, drm_ws->bvnc)) {
+      result = vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
+      goto err_util_sparse_array_finish_bo_map;
+   }
+
    result = pvr_ioctl(render_fd,
                       DRM_IOCTL_PVR_CREATE_VM_CONTEXT,
                       &create_vm_context_args,
@@ -862,6 +868,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
       goto err_pvr_heap_finish;
 
    result = pvr_winsys_helper_fill_static_memory(&drm_ws->base,
+                                                 &dev_info,
                                                  drm_ws->general_vma,
                                                  drm_ws->pds_vma,
                                                  drm_ws->usc_vma);

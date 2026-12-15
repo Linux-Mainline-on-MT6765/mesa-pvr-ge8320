@@ -304,6 +304,7 @@ struct pvr_device_features {
    bool has_tpu_dm_global_registers : 1;
    bool has_tpu_extended_integer_lookup : 1;
    bool has_tpu_image_state_v2 : 1;
+   bool has_tpu_yuv_csc_13bit : 1;
    bool has_tpu_parallel_instances : 1;
    bool has_transform_feedback_query_bits : 1;
    bool has_unified_store_depth : 1;
