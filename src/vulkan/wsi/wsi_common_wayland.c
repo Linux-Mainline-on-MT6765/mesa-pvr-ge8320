@@ -1810,13 +1810,11 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
        * can find it.  Some apps get confused if SRGB is first in the list.
        */
       prefer_format(display, VK_FORMAT_B8G8R8A8_UNORM);
-   } else {
-      /* Compositors may advertise high bit-depth formats (such as
-       * R16G16B16A16_SFLOAT) before standard 8-bit formats in their dma-buf
-       * feedback.  Clients that pick the first supported format from the
-       * surface format list then allocate much more expensive swapchain
-       * buffers.  Prefer standard 8-bit UNORM formats to keep presentation
-       * on the common, fast path.
+   } else if (wsi_wl->wsi->wayland.prefer_rgba8_unorm_first) {
+      /* Prefer standard 8-bit UNORM formats ahead of high-bit-depth formats
+       * (such as R16G16B16A16_SFLOAT) advertised by the compositor's dma-buf
+       * feedback, keeping HDR formats available but off the first-choice
+       * fast path.
        */
       if (!prefer_format(display, VK_FORMAT_R8G8B8A8_UNORM))
          prefer_format(display, VK_FORMAT_B8G8R8A8_UNORM);

@@ -91,6 +91,8 @@ wsi_device_init(struct wsi_device *wsi,
    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
+   wsi->wayland.prefer_rgba8_unorm_first =
+      device_options->wayland_prefer_rgba8_unorm_first;
    wsi->emulate_24as32 = device_options->emulate_24as32;
 #define WSI_GET_CB(func) \
    PFN_vk##func func = (PFN_vk##func)proc_addr(pdevice, "vk" #func)
@@ -2353,29 +2355,43 @@ wsi_common_acquire_next_image2(const struct wsi_device *wsi,
       return result;
    struct wsi_image *image =
       swapchain->get_wsi_image(swapchain, *pImageIndex);
+   VkResult signal_result = VK_SUCCESS;
 
    image->acquired = true;
 
    if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
-      VkResult signal_result =
+      signal_result =
          wsi_signal_semaphore_for_image(device, swapchain, image,
                                         pAcquireInfo->semaphore);
       if (signal_result != VK_SUCCESS)
-         return signal_result;
+         goto err_release_image;
    }
 
    if (pAcquireInfo->fence != VK_NULL_HANDLE) {
-      VkResult signal_result =
+      signal_result =
          wsi_signal_fence_for_image(device, swapchain, image,
                                     pAcquireInfo->fence);
       if (signal_result != VK_SUCCESS)
-         return signal_result;
+         goto err_release_image;
    }
 
    if (wsi->set_memory_ownership)
       wsi->set_memory_ownership(swapchain->device, image->memory, true);
 
    return result;
+
+err_release_image:
+   image->acquired = false;
+   if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(vk_semaphore, semaphore, pAcquireInfo->semaphore);
+      vk_semaphore_reset_temporary(device, semaphore);
+   }
+   if (pAcquireInfo->fence != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(vk_fence, fence, pAcquireInfo->fence);
+      vk_fence_reset_temporary(device, fence);
+   }
+   swapchain->release_images(swapchain, 1, pImageIndex);
+   return signal_result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
