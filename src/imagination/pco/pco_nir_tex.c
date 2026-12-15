@@ -897,7 +897,9 @@ ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
                                     .desc_set = tex_desc_set,
                                     .binding = tex_binding);
    layer_size = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
-   base_addr = usclib_tex_state_address(b, params->tex_state);
+   base_addr = params->addr_lo
+                  ? nir_vec2(b, params->addr_lo, params->addr_hi)
+                  : usclib_tex_state_address(b, params->tex_state);
    addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0),
                         nir_channel(b, base_addr, 1),
                         nir_imul(b, face, layer_size));
@@ -1412,8 +1414,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * fallback. */
    bool ge8320_nonseamless_cube =
       pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18) &&
-      tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && !tex->is_array &&
-      !tex->is_shadow &&
+      tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+      (!tex->is_array || tex->is_shadow) &&
       (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
        tex->op == nir_texop_txl) &&
       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
