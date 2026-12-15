@@ -94,6 +94,11 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       vk_format_get_ycbcr_info(iview->vk.format);
    if (ycbcr_image && !ycbcr_iview) {
       plane = pvr_plane_from_aspect_const(image, iview->vk.aspects);
+      unsigned plane_index = plane - image->planes;
+      iview->vk.extent.width = vk_format_get_plane_width(
+         image->vk.format, plane_index, iview->vk.extent.width);
+      iview->vk.extent.height = vk_format_get_plane_height(
+         image->vk.format, plane_index, iview->vk.extent.height);
    } else {
       plane = &image->planes[0];
    }
@@ -107,6 +112,10 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                    info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
    info.array_size = iview->vk.layer_count;
    info.offset = iview->vk.base_array_layer * plane->layer_size;
+   if (ycbcr_image && !ycbcr_iview) {
+      info.offset += plane->offset;
+      info.extent = iview->vk.extent;
+   }
    if (image->vk.image_type == VK_IMAGE_TYPE_3D)
       info.offset = 0;
    info.mipmaps_present = (image->vk.mip_levels > 1) ? true : false;
