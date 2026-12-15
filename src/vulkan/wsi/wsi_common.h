@@ -181,6 +181,10 @@ struct wsi_device {
    struct {
       /* Don't use the commit-timing protocol for pacing */
       bool disable_timestamps;
+
+      /* Prefer standard 8-bit UNORM formats ahead of high-bit-depth formats
+       * advertised by the compositor's dma-buf feedback. */
+      bool prefer_rgba8_unorm_first;
    } wayland;
 
    /*
@@ -271,6 +275,7 @@ struct wsi_device_options {
    bool sw_device;
    bool extra_xwayland_image;
    bool emulate_24as32;
+   bool wayland_prefer_rgba8_unorm_first;
 };
 
 VkResult
