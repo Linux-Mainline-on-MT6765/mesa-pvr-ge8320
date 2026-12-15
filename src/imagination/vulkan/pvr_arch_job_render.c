@@ -504,8 +504,7 @@ pvr_rt_rgn_headers_data_init(struct pvr_device *device,
     * arrays when that page is unmapped. Pad the allocation without changing
     * the per-target addresses or stride.
     */
-   if (pvr_get_packed_bvnc(&device->pdevice->dev_info) ==
-       PVR_BVNC_PACK(22, 87, 104, 18))
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, isp_region_header_pad))
       allocation_size += device->heaps.rgn_hdr_heap->page_size;
 
    result = pvr_bo_alloc(device,

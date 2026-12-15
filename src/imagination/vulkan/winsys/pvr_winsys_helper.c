@@ -249,7 +249,7 @@ VkResult pvr_winsys_helper_allocate_static_memory(
                                       heap_alloc_carveout,
                                       usc_heap,
                                       usc_heap->static_data_carveout_addr,
-                                      pds_heap->static_data_carveout_size,
+                                      usc_heap->static_data_carveout_size,
                                       usc_heap->page_size,
                                       &usc_vma);
    if (result != VK_SUCCESS)

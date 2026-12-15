@@ -124,6 +124,28 @@ static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
     * D16_UNORM and D24_UNORM_S8_UINT at every depth exponent, while the
     * floating-point equation shortens the offset below 0.25. */
    .has_dbias_int = true,
+
+   /* GE8320-specific workarounds validated by hardware probes and CTS:
+    * dependent compute job split, 32x32 ZLS tile geometry, explicit
+    * depth/stencil clear draws, extra region-header page, integer texel
+    * buffer lookup, SNORM raw filtering, gather offset/reflection order,
+    * non-seamless cube emulation, ETC2 border metadata, linear compressed
+    * transfer-only sampling, row-pitch readback split, SIPF FAST_SCALE
+    * background-only passes, and enhanced iterator schedwdf.
+    */
+   .has_compute_barrier_split = true,
+   .has_zls_32x32_tiles = true,
+   .has_explicit_ds_clear_draw = true,
+   .has_isp_region_header_pad = true,
+   .has_sampler_integer_texel_buffer = true,
+   .has_sampler_snorm_raw_filter = true,
+   .has_sampler_mirrored_gather_fix = true,
+   .has_sampler_nonseamless_cube_emu = true,
+   .has_sampler_etc2_border_meta = true,
+   .has_tpu_linear_compressed_transfer_only = true,
+   .has_pbe_row_pitch_readback_split = true,
+   .has_sipf_fast_scale_background = true,
+   .has_usc_iterator_sched_wdf = true,
 };
 
 static const struct pvr_device_enhancements

@@ -588,7 +588,7 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
       PVR_HAS_FEATURE(dev_info, usc_itrsmp_enhanced);
    bool ge8320_ditr_sched_wdf =
       usc_itrsmp_enhanced &&
-      pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
+      PVR_HAS_FEATURE(dev_info, usc_iterator_sched_wdf);
 
    switch (interp_mode) {
    case INTERP_MODE_SMOOTH: {

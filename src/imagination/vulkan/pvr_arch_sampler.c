@@ -124,9 +124,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
     * the linear clamped RGB bits through the three reserved metadata dwords
     * so the shader can add the missing out-of-bounds colour contribution.
     */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, s8xe) &&
-       !PVR_HAS_FEATURE(&device->pdevice->dev_info,
-                        tpu_border_colour_enhanced) &&
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, sampler_etc2_border_meta) &&
        pCreateInfo->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
       const float r = CLAMP(sampler->vk.border_color_value.float32[0], 0.0f, 1.0f);
       const float g = CLAMP(sampler->vk.border_color_value.float32[1], 0.0f, 1.0f);
