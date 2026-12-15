@@ -272,6 +272,7 @@ early_exit:
    return VK_SUCCESS;
 fail:
    vk_free(&device->vk.alloc, setup->mrt_resources);
+   memset(setup, 0, sizeof(*setup));
    return result;
 }
 
@@ -282,6 +283,7 @@ void pvr_arch_destroy_mrt_setup(const struct pvr_device *device,
       return;
 
    vk_free(&device->vk.alloc, setup->mrt_resources);
+   memset(setup, 0, sizeof(*setup));
 }
 
 static bool
