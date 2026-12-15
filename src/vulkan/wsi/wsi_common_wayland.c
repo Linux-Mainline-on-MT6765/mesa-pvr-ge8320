@@ -283,6 +283,25 @@ find_format(struct u_vector *formats, VkFormat format)
    return NULL;
 }
 
+static bool
+prefer_format(struct wsi_wl_display *display, VkFormat format)
+{
+   if (u_vector_length(&display->formats) == 0)
+      return false;
+
+   struct wsi_wl_format *first_fmt = u_vector_tail(&display->formats);
+   struct wsi_wl_format *f = find_format(&display->formats, format);
+   if (!f)
+      return false;
+
+   if (f != first_fmt) {
+      struct wsi_wl_format tmp_fmt = *f;
+      *f = *first_fmt;
+      *first_fmt = tmp_fmt;
+   }
+   return true;
+}
+
 static VkTimeDomainKHR
 clock_id_to_vk_time_domain(clockid_t id)
 {
@@ -1790,14 +1809,17 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
       /* Find BGRA8_UNORM in the list and swap it to the first position if we
        * can find it.  Some apps get confused if SRGB is first in the list.
        */
-      struct wsi_wl_format *first_fmt = u_vector_tail(&display->formats);
-      struct wsi_wl_format *f, tmp_fmt;
-      f = find_format(&display->formats, VK_FORMAT_B8G8R8A8_UNORM);
-      if (f) {
-         tmp_fmt = *f;
-         *f = *first_fmt;
-         *first_fmt = tmp_fmt;
-      }
+      prefer_format(display, VK_FORMAT_B8G8R8A8_UNORM);
+   } else {
+      /* Compositors may advertise high bit-depth formats (such as
+       * R16G16B16A16_SFLOAT) before standard 8-bit formats in their dma-buf
+       * feedback.  Clients that pick the first supported format from the
+       * surface format list then allocate much more expensive swapchain
+       * buffers.  Prefer standard 8-bit UNORM formats to keep presentation
+       * on the common, fast path.
+       */
+      if (!prefer_format(display, VK_FORMAT_R8G8B8A8_UNORM))
+         prefer_format(display, VK_FORMAT_B8G8R8A8_UNORM);
    }
 
 out:
