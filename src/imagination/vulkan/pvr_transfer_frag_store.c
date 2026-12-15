@@ -96,14 +96,29 @@ static uint32_t pvr_transfer_frag_shader_key(
 {
    const struct pvr_tq_layer_properties *layer = &shader_props->layer_props;
    uint32_t resolve_op_num = max_multisample + PVR_RESOLVE_SAMPLE0;
-
-   uint32_t num_layers_bits = util_logbase2_ceil(PVR_TRANSFER_MAX_LAYERS + 1U);
    uint32_t layer_float_bits = util_logbase2_ceil(PVR_INT_COORD_SET_FLOATS_NUM);
    uint32_t pixel_src_bits = util_logbase2_ceil(PVR_TRANSFER_PBE_PIXEL_SRC_NUM);
    uint32_t byte_unwind_bits = util_logbase2_ceil(PVR_TRANSFER_BYTE_UNWIND_MAX);
    uint32_t resolve_op_bits = util_logbase2_ceil(resolve_op_num);
    uint32_t sample_cnt_bits = util_last_bit(util_logbase2(max_multisample));
    uint32_t hash = 0U;
+
+   /* Every variable field must fit its key width. */
+   assert((uint32_t)layer->layer_floats < (1U << layer_float_bits));
+   assert((uint32_t)layer->sample <= 1U);
+   assert((uint32_t)layer->pbe_format < (1U << pixel_src_bits));
+   assert((uint32_t)layer->resolve_op < resolve_op_num);
+   assert(util_is_power_of_two_nonzero(layer->sample_count));
+   assert((uint32_t)util_logbase2(layer->sample_count) <
+          (1U << sample_cnt_bits));
+   assert((uint32_t)layer->msaa <= 1U);
+   assert(layer->byte_unwind < PVR_TRANSFER_BYTE_UNWIND_MAX);
+   assert((uint32_t)layer->linear <= 1U);
+   assert((uint32_t)shader_props->full_rate <= 1U);
+   assert((uint32_t)shader_props->iterated <= 1U);
+   assert((uint32_t)shader_props->pick_component <= 1U);
+   assert((uint32_t)shader_props->fetch_dst_texture <= 1U);
+   assert((uint32_t)shader_props->const_source <= 1U);
 
 #if MESA_DEBUG
    uint32_t max_shift = 0U;
@@ -118,63 +133,33 @@ static uint32_t pvr_transfer_frag_shader_key(
 #   define shift_hash(hash, num) hash <<= (num)
 #endif
 
-   /* Hash layer info. */
-
    shift_hash(hash, layer_float_bits);
-   hash |= (uint32_t)shader_props->layer_props.layer_floats;
-
+   hash |= (uint32_t)layer->layer_floats;
    shift_hash(hash, 1U);
-   hash |= layer->sample;
-
-   shift_hash(hash, 1U);
-   hash |= (uint32_t)false;
-
-   shift_hash(hash, 1U);
-   hash |= (uint32_t)false;
-
+   hash |= (uint32_t)layer->sample;
    shift_hash(hash, pixel_src_bits);
    hash |= (uint32_t)layer->pbe_format;
-
    shift_hash(hash, resolve_op_bits);
    hash |= (uint32_t)layer->resolve_op;
-
-   assert(util_is_power_of_two_nonzero(layer->sample_count));
    shift_hash(hash, sample_cnt_bits);
    hash |= (uint32_t)util_logbase2(layer->sample_count);
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)layer->msaa;
-
    shift_hash(hash, byte_unwind_bits);
    hash |= layer->byte_unwind;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)layer->linear;
 
-   /* End layer info. */
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->full_rate;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->iterated;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->pick_component;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->fetch_dst_texture;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->const_source;
-
-   shift_hash(hash, num_layers_bits);
-   /* Just 1 layer. */
-   hash |= 1;
-
-   shift_hash(hash, 3U);
-   /* alpha type none */
-   hash |= 0;
 
 #undef shift_hash
 

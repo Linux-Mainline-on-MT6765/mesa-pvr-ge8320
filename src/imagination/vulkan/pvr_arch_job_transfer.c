@@ -1004,8 +1004,6 @@ static void pvr_pbe_setup_swizzle(const struct pvr_transfer_cmd *transfer_cmd,
    }
 }
 
-static bool pvr_is_ge8320(const struct pvr_device_info *dev_info);
-
 static bool
 pvr_can_fetch_merge_destination(const struct pvr_device_info *dev_info,
                                 const struct pvr_transfer_cmd *transfer_cmd)
@@ -1013,7 +1011,7 @@ pvr_can_fetch_merge_destination(const struct pvr_device_info *dev_info,
    const bool fill =
       (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U;
 
-   return pvr_is_ge8320(dev_info) &&
+   return PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background) &&
           !PVR_HAS_ENHANCEMENT(dev_info, 42064) &&
           (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U &&
           (fill ? transfer_cmd->source_count == 0U
@@ -4516,11 +4514,11 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
 
    pvr_csb_pack (&regs->isp_render, CR_ISP_RENDER, reg) {
       /* SIPF v1 fast-2D primitives complete but trip the fragment watchdog on
-       * this firmware generation; fast-scale mode handles the same IPF stream
-       * correctly and keeps the transfer queue quiet.
+       * GE8320; fast-scale mode handles the same IPF stream correctly and
+       * keeps the transfer queue quiet. Keep other SIPF v1 cores on the
+       * standard mode until they have equivalent hardware evidence.
        */
-      if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
-          !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2))
+      if (PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background))
          reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_SCALE;
       else
          reg.mode_type = ROGUE_CR_ISP_RENDER_MODE_TYPE_FAST_2D;
@@ -4914,96 +4912,74 @@ static void pvr_split_rect(uint32_t stride,
    rect_b->extent.height = height;
 }
 
-static bool
-pvr_is_ge8320(const struct pvr_device_info *dev_info)
-{
-   return pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
-}
-
 /* GE8320 SIPF v1 FAST_SCALE only executes the background object, so a clip
- * pass cannot carry more than one rectangle mapping. The texel-unwind split
- * produces a second mapping whenever a multi-row surface is not 4-byte
- * aligned. Move every mapping into its own background pass, keeping the
- * source rectangle the unwind split assigned to it.
+ * pass cannot carry more than one rectangle mapping or source.  Move split
+ * sources and mappings into single-source background passes.
  */
-static bool
-pvr_split_unwind_mapping_passes(struct pvr_transfer_custom_mapping *custom_mapping)
+static struct pvr_transfer_wa_source *
+pvr_create_background_pass(struct pvr_transfer_custom_mapping *custom_mapping,
+                           const struct pvr_transfer_pass *pass,
+                           const struct pvr_transfer_wa_source *src)
 {
-   uint32_t new_pass_count = 0U;
+   struct pvr_transfer_pass *new_pass =
+      pvr_create_pass(custom_mapping, pass->dst_offset);
 
-   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
-      const struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
-
-      /* The unwind split creates pieces of one source mapping. Leave a
-       * multi-source pass alone; it uses the clip path for a different reason.
-       */
-      if (pass->source_count != 1U)
-         return false;
-
-      if (pass->sources[0U].mapping_count > 1U)
-         new_pass_count += pass->sources[0U].mapping_count - 1U;
-   }
-
-   if (new_pass_count == 0U ||
-       custom_mapping->pass_count + new_pass_count > PVR_TRANSFER_MAX_PASSES)
-      return false;
-
-   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
-      struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
-      struct pvr_transfer_wa_source *src = &pass->sources[0U];
-
-      for (uint32_t i = 1U; i < src->mapping_count; i++) {
-         struct pvr_transfer_pass *new_pass =
-            pvr_create_pass(custom_mapping, pass->dst_offset);
-         struct pvr_transfer_wa_source *new_src =
-            pvr_create_source(new_pass, src->src_offset, src->extend_height);
-
-         *pvr_create_mapping(new_src) = src->mappings[i];
-      }
-
-      src->mapping_count = 1U;
-   }
-
-   return true;
+   return pvr_create_source(new_pass, src->src_offset, src->extend_height);
 }
 
 static bool
-pvr_split_unwind_source_passes(struct pvr_transfer_custom_mapping *custom_mapping)
+pvr_split_unwind_passes(struct pvr_transfer_custom_mapping *custom_mapping)
 {
    uint32_t new_pass_count = 0U;
 
-   /* A pass with several sources carries their rectangle coordinates in the
-    * IPF foreground. GE8320 SIPF v1 FAST_SCALE only executes the background
-    * object, so such a pass leaves the destination unwritten. The source
-    * texel-unwind path creates a second source whenever the unwound last row
-    * extends past the surface height; move every source into its own pass so
-    * each one takes the background-object copy path.
-    */
+   /* Preflight both splits before mutating the pass list. */
    for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
       const struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
 
-      if (pass->source_count > 1U)
-         new_pass_count += pass->source_count - 1U;
+      for (uint32_t s = 0U; s < pass->source_count; s++) {
+         const struct pvr_transfer_wa_source *src = &pass->sources[s];
+
+         if (s > 0U)
+            new_pass_count++;
+         if (src->mapping_count > 1U)
+            new_pass_count += src->mapping_count - 1U;
+      }
    }
 
    if (new_pass_count == 0U ||
        custom_mapping->pass_count + new_pass_count > PVR_TRANSFER_MAX_PASSES)
       return false;
 
+   /* The source texel-unwind path creates a second source whenever the
+    * unwound last row extends past the surface height; move every source into
+    * its own pass first, keeping the original pass order. */
    for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
       struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
 
       for (uint32_t s = 1U; s < pass->source_count; s++) {
-         struct pvr_transfer_pass *new_pass =
-            pvr_create_pass(custom_mapping, pass->dst_offset);
          struct pvr_transfer_wa_source *new_src =
-            pvr_create_source(new_pass, pass->sources[s].src_offset,
-                              pass->sources[s].extend_height);
+            pvr_create_background_pass(custom_mapping, pass,
+                                       &pass->sources[s]);
 
          *new_src = pass->sources[s];
       }
 
       pass->source_count = 1U;
+   }
+
+   /* Every pass now has one source; split each pass's extra mappings. */
+   for (uint32_t p = 0U; p < custom_mapping->pass_count; p++) {
+      struct pvr_transfer_pass *pass = &custom_mapping->passes[p];
+      struct pvr_transfer_wa_source *src = &pass->sources[0U];
+
+      for (uint32_t i = 1U; i < src->mapping_count; i++) {
+         struct pvr_transfer_wa_source *new_src =
+            pvr_create_background_pass(custom_mapping, pass, src);
+
+         *pvr_create_mapping(new_src) = src->mappings[i];
+      }
+
+      src->mapping_count = 1U;
    }
 
    return true;
@@ -5027,7 +5003,8 @@ pvr_use_double_stride_background(
     */
    const bool single_row = transfer_cmd->dst.height == 1U;
 
-   return pvr_is_ge8320(dev_info) && custom_mapping->double_stride &&
+   return PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background) &&
+          custom_mapping->double_stride &&
           unscaled &&
           custom_mapping->texel_unwind_src == 0U &&
           (custom_mapping->texel_unwind_dst == 0U || single_row) &&
@@ -5049,21 +5026,21 @@ pvr_use_double_stride_background(
  * Shift both halves up by one source row to select the even/odd rows the
  * double-stride layout expects.
  */
-static void
+static bool
 pvr_split_mapping_passes(struct pvr_transfer_custom_mapping *custom_mapping)
 {
    struct pvr_transfer_pass *pass = &custom_mapping->passes[0U];
    struct pvr_transfer_wa_source *src = &pass->sources[0U];
    uint32_t mapping_count = src->mapping_count;
 
-   if (mapping_count <= 1U)
-      return;
+   if (mapping_count <= 1U ||
+       custom_mapping->pass_count + mapping_count - 1U >
+          PVR_TRANSFER_MAX_PASSES)
+      return false;
 
    for (uint32_t i = 1U; i < mapping_count; i++) {
-      struct pvr_transfer_pass *new_pass =
-         pvr_create_pass(custom_mapping, pass->dst_offset);
       struct pvr_transfer_wa_source *new_src =
-         pvr_create_source(new_pass, src->src_offset, src->extend_height);
+         pvr_create_background_pass(custom_mapping, pass, src);
 
       *pvr_create_mapping(new_src) = src->mappings[i];
       new_src->mappings[0U].src_rect.offset.y--;
@@ -5071,6 +5048,8 @@ pvr_split_mapping_passes(struct pvr_transfer_custom_mapping *custom_mapping)
 
    src->mappings[0U].src_rect.offset.y--;
    src->mapping_count = 1U;
+
+   return true;
 }
 
 static bool pvr_rect_width_covered_by(const VkRect2D *rect_a,
@@ -5514,25 +5493,16 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
     * those mappings into one background-only copy pass each.
     */
    if (pvr_use_double_stride_background(dev_info, transfer_cmd, custom_mapping)) {
-      pvr_split_mapping_passes(custom_mapping);
-
-      /* Clip rects were merged across the original mappings; rebuild them per
-       * pass now that each pass carries a single mapping.
-       */
-      pvr_map_clip_rects(custom_mapping);
-   } else if (pvr_is_ge8320(dev_info) &&
+      if (pvr_split_mapping_passes(custom_mapping)) {
+         /* Clip rects were merged across the original mappings; rebuild them
+          * per pass now that each carries a single mapping. */
+         pvr_map_clip_rects(custom_mapping);
+      }
+   } else if (PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background) &&
               !custom_mapping->double_stride &&
               (custom_mapping->texel_unwind_src > 0U ||
                custom_mapping->texel_unwind_dst > 0U)) {
-      bool changed = false;
-
-      if (pvr_split_unwind_source_passes(custom_mapping))
-         changed = true;
-
-      if (pvr_split_unwind_mapping_passes(custom_mapping))
-         changed = true;
-
-      if (changed)
+      if (pvr_split_unwind_passes(custom_mapping))
          pvr_map_clip_rects(custom_mapping);
    }
 
@@ -6121,7 +6091,8 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
                                    struct vk_sync *wait,
                                    struct vk_sync *signal_sync)
 {
-   const bool submit_each_pass = pvr_is_ge8320(&ctx->device->pdevice->dev_info);
+   const bool submit_each_pass =
+      !ctx->device->ws->features.supports_batched_transfer_submit;
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
    struct pvr_transfer_submit *submit = &ctx->submit;
@@ -6129,9 +6100,10 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
    uint32_t pass = 0U;
    VkResult result;
 
-   /* The GE8320 DRM path takes one command stream per submit. Alternate prep
-    * slots so each pass can inherit the previous state. The transfer context
-    * orders the kicks, with the first waiting and the last signalling.
+   /* Some winsys implementations (currently DRM) accept one command stream per
+    * submit. Alternate prep slots so each pass can inherit the previous state.
+    * The transfer context orders the kicks, with the first waiting and the
+    * last signalling.
     */
 
    submit->prep_count = 0U;
