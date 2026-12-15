@@ -152,9 +152,9 @@ enum pco_image_meta {
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
    PCO_SAMPLER_META_COMPARE_OP,
-   PCO_SAMPLER_META_RSVD0,
-   PCO_SAMPLER_META_RSVD1,
-   PCO_SAMPLER_META_RSVD2,
+   PCO_SAMPLER_META_BORDER_R,
+   PCO_SAMPLER_META_BORDER_G,
+   PCO_SAMPLER_META_BORDER_B,
 
    PCO_SAMPLER_META_COUNT,
 };

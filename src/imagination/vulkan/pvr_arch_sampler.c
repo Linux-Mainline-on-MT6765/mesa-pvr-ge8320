@@ -117,6 +117,36 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          VK_COMPARE_OP_NEVER;
    }
 
+   /* GE8320 has no enhanced TPU border colour table, so its compressed
+    * border entry stores a raw ETC2 block.  An ETC2 RGB8A1 punchthrough block
+    * can only decode transparent texels as (0, 0, 0, 0), which cannot
+    * represent a transparent custom border colour with non-black RGB.  Pass
+    * the linear clamped RGB bits through the three reserved metadata dwords
+    * so the shader can add the missing out-of-bounds colour contribution.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, s8xe) &&
+       !PVR_HAS_FEATURE(&device->pdevice->dev_info,
+                        tpu_border_colour_enhanced) &&
+       pCreateInfo->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+      const float r = CLAMP(sampler->vk.border_color_value.float32[0], 0.0f, 1.0f);
+      const float g = CLAMP(sampler->vk.border_color_value.float32[1], 0.0f, 1.0f);
+      const float b = CLAMP(sampler->vk.border_color_value.float32[2], 0.0f, 1.0f);
+
+      if (sampler->vk.border_color_value.float32[3] < 0.5f &&
+          (sampler->vk.border_color_value.float32[0] != 0.0f ||
+           sampler->vk.border_color_value.float32[1] != 0.0f ||
+           sampler->vk.border_color_value.float32[2] != 0.0f)) {
+         union {
+            float f;
+            uint32_t u;
+         } mr = { .f = r }, mg = { .f = g }, mb = { .f = b };
+
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_R] = mr.u;
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_G] = mg.u;
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_B] = mb.u;
+      }
+   }
+
    pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       const float lod_clamp_max = (float)ROGUE_TEXSTATE_CLAMP_MAX /

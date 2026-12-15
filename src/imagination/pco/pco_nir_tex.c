@@ -539,6 +539,7 @@ enum ge8320_tex_format {
    GE8320_TEX_FORMAT_S8S8S8S8 = 13,
    GE8320_TEX_FORMAT_S16S16 = 16,
    GE8320_TEX_FORMAT_S16S16S16S16 = 30,
+   GE8320_TEX_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA = 70,
 };
 
 enum ge8320_textype {
@@ -551,6 +552,7 @@ enum ge8320_addrmode {
    GE8320_ADDRMODE_REPEAT = 0,
    GE8320_ADDRMODE_FLIP = 1,
    GE8320_ADDRMODE_CLAMP_TO_EDGE = 2,
+   GE8320_ADDRMODE_CLAMP_TO_BORDER = 4,
 };
 
 /* ROGUE_TEXSTATE_FORMAT is 7 bits: bits 27..31 of IMAGE_WORD0 dword 0 and
@@ -759,6 +761,222 @@ ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
    }
 
    return nir_vec(b, comps, ARRAY_SIZE(comps));
+}
+
+/* ----------------------------------------------------------------------------
+ * GE8320 ETC2 RGB8A1 punchthrough transparent custom border reconstruction
+ *
+ * Without tpu_border_colour_enhanced, the compressed border color entry stores
+ * a raw ETC2 block.  For RGB8A1 a transparent border texel is a punchthrough
+ * block, which decodes to (0, 0, 0, 0) and cannot carry a non-black RGB custom
+ * border colour.  The driver passes the clamped linear custom RGB bits in
+ * PCO_SAMPLER_META_BORDER_R/G/B.  The native sample already contains every
+ * in-bounds tap (and the zero-valued border taps); this lowering estimates
+ * the out-of-bounds tap weight from the sampler footprint and adds the missing
+ * swizzled RGB contribution.
+ */
+
+static nir_def *
+ge8320_mip_count(nir_builder *b, nir_def *tex_state)
+{
+   nir_def *word0 = nir_channel(b, tex_state, 0);
+   nir_def *word2 = nir_channel(b, tex_state, 2);
+   nir_def *word3 = nir_channel(b, tex_state, 3);
+   nir_def *textype = nir_iand_imm(b, word0, 0x7);
+   /* TEXSTATE_IMAGE_WORD1 stores num_mip_levels at bits 0..3, while
+    * TEXSTATE_STRIDE_IMAGE_WORD1 (linear tiling) stores it at bits 60..63. */
+   nir_def *mipcnt_twiddled = nir_iand_imm(b, word2, 0xf);
+   nir_def *mipcnt_stride = nir_ubitfield_extract_imm(b, word3, 28, 4);
+
+   return nir_bcsel(b, nir_ieq_imm(b, textype, GE8320_TEXTYPE_STRIDE),
+                    mipcnt_stride, mipcnt_twiddled);
+}
+
+static nir_def *
+ge8320_max_lod(nir_builder *b, nir_def *smp_state)
+{
+   nir_def *word0 = nir_channel(b, smp_state, 0);
+   nir_def *word1 = nir_channel(b, smp_state, 1);
+
+   /* SAMPLER_WORD0.maxlod spans bits 23..32 (10 bits, 4.6 fixed point). */
+   return nir_ior(b, nir_ushr_imm(b, word0, 23),
+                  nir_ishl_imm(b, nir_iand_imm(b, word1, 0x1), 9));
+}
+
+static nir_def *
+ge8320_punchthrough_border_cond(nir_builder *b, nir_def *tex_state,
+                                nir_def *smp_state, bool has_explicit_lod)
+{
+   nir_def *addr_u = ge8320_smp_field(b, smp_state, 9, 3);
+   nir_def *addr_v = ge8320_smp_field(b, smp_state, 12, 3);
+   nir_def *magfilter = ge8320_smp_field(b, smp_state, 4, 2);
+   nir_def *minfilter = ge8320_smp_field(b, smp_state, 6, 2);
+   nir_def *anisoctl = ge8320_smp_field(b, smp_state, 1, 3);
+   nir_def *mipfilter = ge8320_smp_field(b, smp_state, 8, 1);
+   nir_def *mipcnt = ge8320_mip_count(b, tex_state);
+   nir_def *format = ge8320_tex_format(b, tex_state);
+   nir_def *cond =
+      nir_ieq_imm(b, format, GE8320_TEX_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA);
+
+   cond = nir_iand(
+      b, cond,
+      nir_ior(b,
+              nir_ieq_imm(b, addr_u, GE8320_ADDRMODE_CLAMP_TO_BORDER),
+              nir_ieq_imm(b, addr_v, GE8320_ADDRMODE_CLAMP_TO_BORDER)));
+   cond = nir_iand(b, cond, nir_ieq_imm(b, anisoctl, 0));
+   cond = nir_iand(b, cond, nir_ieq(b, magfilter, minfilter));
+   cond = nir_iand(
+      b, cond,
+      nir_ior(b, nir_ieq_imm(b, mipfilter, 0),
+              nir_ieq_imm(b, mipcnt, 1)));
+
+   if (!has_explicit_lod) {
+      nir_def *maxlod = ge8320_max_lod(b, smp_state);
+
+      /* The implicit-LOD path uses the base mip dimensions.  Restrict it to
+       * samplers whose clamped LOD can only select the base mip level. */
+      cond = nir_iand(
+         b, cond,
+         nir_ior(b, nir_ieq_imm(b, mipcnt, 1),
+                 nir_ilt_imm(b, maxlod, 32 /* 0.5 in 4.6 */)));
+   }
+
+   return cond;
+}
+
+static nir_def *
+ge8320_border_axis_weight(nir_builder *b, nir_def *coord, nir_def *extent,
+                          nir_def *normalized, nir_def *addr_mode,
+                          nir_def *filter_linear)
+{
+   nir_def *one = nir_imm_float(b, 1.0f);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *scale = nir_bcsel(b, normalized, nir_u2f32(b, extent), one);
+   nir_def *s = nir_fmul(b, coord, scale);
+   nir_def *is_border = nir_ieq_imm(b, addr_mode,
+                                    GE8320_ADDRMODE_CLAMP_TO_BORDER);
+
+   /* Nearest: tap index floor(s), in bounds when 0 <= i < extent. */
+   nir_def *ni =
+      nir_f2i32(b, nir_ffloor(b, s));
+   nir_def *ni_in =
+      nir_iand(b, nir_ige_imm(b, ni, 0), nir_ilt(b, ni, extent));
+   nir_def *w_nearest =
+      nir_bcsel(b, is_border, nir_bcsel(b, ni_in, one, zero), one);
+
+   /* Linear: x = s - 0.5, taps floor(x) and floor(x) + 1. */
+   nir_def *x = nir_fadd_imm(b, s, -0.5f);
+   nir_def *xfloor = nir_ffloor(b, x);
+   nir_def *frac = nir_ffract(b, x);
+   nir_def *i0 = nir_f2i32(b, xfloor);
+   nir_def *i1 = nir_iadd_imm(b, i0, 1);
+   nir_def *w0 = nir_fsub(b, one, frac);
+   nir_def *w1 = frac;
+   nir_def *i0_in =
+      nir_iand(b, nir_ige_imm(b, i0, 0), nir_ilt(b, i0, extent));
+   nir_def *i1_in =
+      nir_iand(b, nir_ige_imm(b, i1, 0), nir_ilt(b, i1, extent));
+   nir_def *w_linear = nir_fadd(b,
+                                nir_bcsel(b, i0_in, w0, zero),
+                                nir_bcsel(b, i1_in, w1, zero));
+   w_linear = nir_bcsel(b, is_border, w_linear, one);
+
+   return nir_bcsel(b, filter_linear, w_linear, w_nearest);
+}
+
+static nir_def *
+ge8320_lower_punchthrough_border(nir_builder *b, nir_def *result,
+                                 const pco_smp_params *params,
+                                 nir_def *coords,
+                                 nir_def *tex_state, nir_def *smp_state,
+                                 nir_def *meta, pco_data *data)
+{
+   nir_def *word0 = nir_channel(b, tex_state, 0);
+   nir_def *smp_word0 = nir_channel(b, smp_state, 0);
+   nir_def *one = nir_imm_float(b, 1.0f);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *normalized =
+      nir_ieq_imm(b, ge8320_smp_field(b, smp_state, 17, 1), 0);
+   nir_def *addr_u = ge8320_smp_field(b, smp_state, 9, 3);
+   nir_def *addr_v = ge8320_smp_field(b, smp_state, 12, 3);
+   nir_def *magfilter = ge8320_smp_field(b, smp_state, 4, 2);
+   nir_def *filter_linear = nir_ieq_imm(b, magfilter, 1);
+   nir_def *lod_int;
+
+   if (params->lod_replace) {
+      nir_def *minlod_i = nir_ubitfield_extract_imm(b, smp_word0, 13, 10);
+      nir_def *maxlod_i = ge8320_max_lod(b, smp_state);
+      nir_def *minlod_f = nir_fmul_imm(b, nir_u2f32(b, minlod_i),
+                                       1.0f / 64.0f);
+      nir_def *maxlod_f = nir_fmul_imm(b, nir_u2f32(b, maxlod_i),
+                                       1.0f / 64.0f);
+      nir_def *lod = nir_fmax(b, params->lod_replace, zero);
+      nir_def *mipcnt = ge8320_mip_count(b, tex_state);
+      nir_def *max_mip = nir_imax(b, nir_iadd_imm(b, mipcnt, -1),
+                                  nir_imm_int(b, 0));
+
+      lod = nir_fmin(b, nir_fmax(b, lod, minlod_f), maxlod_f);
+      lod_int = nir_f2i32(b, nir_ffloor(b, nir_fmax(b, lod, zero)));
+      lod_int = nir_iclamp(b, lod_int, nir_imm_int(b, 0), max_mip);
+   } else {
+      lod_int = nir_imm_int(b, 0);
+   }
+
+   nir_def *size = usclib_tex_state_size(b, tex_state, nir_imm_int(b, 2),
+                                         nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                         nir_imm_bool(b, false),
+                                         nir_imm_bool(b, false), lod_int);
+   nir_def *extent_u = nir_channel(b, size, 0);
+   nir_def *extent_v = nir_channel(b, size, 1);
+
+   data->common.uses.usclib = true;
+
+   nir_def *w_u = ge8320_border_axis_weight(
+      b, nir_channel(b, coords, 0), extent_u, normalized, addr_u,
+      filter_linear);
+   nir_def *w_v = ge8320_border_axis_weight(
+      b, nir_channel(b, coords, 1), extent_v, normalized, addr_v,
+      filter_linear);
+   nir_def *w_oob = nir_fsub(b, one, nir_fmul(b, w_u, w_v));
+
+   /* Apply IMAGE_WORD0.swiz0..3 to the custom border RGB.  The swizzle input
+    * alpha is the hardware-decoded transparent border alpha (0).  A constant
+    * SRC_ONE output is already 1 in the native sample and therefore needs no
+    * additive correction, so only SRCCHAN_0..2 contribute a delta. */
+   nir_def *meta_comps[3] = {
+      nir_channel(b, meta, 0),
+      nir_channel(b, meta, 1),
+      nir_channel(b, meta, 2),
+   };
+   const unsigned swiz_shift[4] = { 14, 11, 8, 5 };
+   nir_def *border_comps[4];
+
+   for (unsigned c = 0; c < 4; c++) {
+      nir_def *sel = nir_ubitfield_extract_imm(b, word0, swiz_shift[c], 3);
+      nir_def *value = zero;
+
+      for (unsigned k = 0; k < 3; k++) {
+         value = nir_bcsel(b, nir_ieq_imm(b, sel, k), meta_comps[k], value);
+      }
+
+      border_comps[c] = value;
+   }
+
+   unsigned num_comps = result->num_components;
+   nir_def *result_comps[4];
+
+   assert(num_comps >= 1 && num_comps <= 4);
+   for (unsigned c = 0; c < num_comps; c++) {
+      nir_def *orig = nir_channel(b, result, c);
+      nir_def *add = nir_fmul(b, w_oob, border_comps[c]);
+
+      result_comps[c] = nir_fadd(b, orig, add);
+   }
+
+   if (num_comps == 1)
+      return result_comps[0];
+
+   return nir_vec(b, result_comps, num_comps);
 }
 
 /* ROGUE_TEXSTATE_SAMPLER_WORD1.cemedge_dontfilter, i.e. bit 63 of the sampler
@@ -1139,6 +1357,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * reconstruction: the image_2d_view_of_3d path below rewrites a 2D lookup
     * into a 3D one, but the raw path is only valid for a true 2D image and
     * therefore samples with the original coordinate. */
+   const bool ge8320_2d_border_dim =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
    const bool ge8320_2d_sample = tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
                                  !tex->is_array;
    nir_def *ge8320_2d_coords =
@@ -1433,6 +1653,58 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       face_result =
          nir_trim_vector(b, face_result, tex->def.num_components);
       result = nir_if_phi(b, face_result, result);
+   }
+
+   /* GE8320 without tpu_border_colour_enhanced cannot encode a transparent
+    * non-black custom border colour for ETC2 RGB8A1.  The native sample stays
+    * outside the branch (implicit derivatives are unchanged) and only the
+    * matching RGB8A1 / CLAMP_TO_BORDER samplers run the correction.
+    *
+    * image2DViewOf3D rewrites plain 2D lookups to 3D before this point, so
+    * keep the original 2D coordinate vector for the footprint calculation. */
+   nir_def *ge8320_border_coords = NULL;
+   if (ge8320_2d_border_dim) {
+      if (ge8320_2d_sample) {
+         ge8320_border_coords = ge8320_2d_coords;
+      } else if (params.coords && params.coords->num_components == 2) {
+         ge8320_border_coords = params.coords;
+      }
+   }
+
+   bool ge8320_punchthrough_border =
+      pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18) &&
+      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+       tex->op == nir_texop_txd || tex->op == nir_texop_txl) &&
+      ge8320_border_coords != NULL && !tex->is_shadow &&
+      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+      !use_int_coords &&
+      !params.proj && !params.offset && !params.ms_index;
+
+   if (ge8320_punchthrough_border) {
+      nir_def *cond = ge8320_punchthrough_border_cond(
+         b, tex_state, smp_state, params.lod_replace != NULL);
+
+      nir_if *outer_if = nir_push_if(b, cond);
+      nir_def *meta =
+         nir_load_smp_meta_pco(b, 3, smp_elem,
+                               .desc_set = smp_desc_set,
+                               .binding = smp_binding,
+                               .component = PCO_SAMPLER_META_BORDER_R);
+      nir_def *meta_any =
+         nir_ior(b, nir_ior(b, nir_channel(b, meta, 0),
+                            nir_channel(b, meta, 1)),
+                 nir_channel(b, meta, 2));
+
+      nir_if *meta_if = nir_push_if(b, nir_ine_imm(b, meta_any, 0));
+      nir_def *corrected = ge8320_lower_punchthrough_border(
+         b, result, &params, ge8320_border_coords, tex_state, smp_state, meta,
+         data);
+
+      nir_pop_if(b, meta_if);
+      nir_def *inside_result = nir_if_phi(b, corrected, result);
+
+      nir_pop_if(b, outer_if);
+      result = nir_if_phi(b, inside_result, result);
    }
 
    if (tex->is_shadow) {
