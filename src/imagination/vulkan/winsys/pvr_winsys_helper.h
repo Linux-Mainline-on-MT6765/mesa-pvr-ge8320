@@ -78,6 +78,7 @@ void pvr_winsys_helper_free_static_memory(
 
 VkResult
 pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
+                                     const struct pvr_device_info *dev_info,
                                      struct pvr_winsys_vma *const general_vma,
                                      struct pvr_winsys_vma *const pds_vma,
                                      struct pvr_winsys_vma *const usc_vma);

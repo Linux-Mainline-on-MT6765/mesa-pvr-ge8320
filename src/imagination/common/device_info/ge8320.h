@@ -71,6 +71,8 @@ static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
    .has_tile_size_x = true,
    .has_tile_size_y = true,
    .has_tpu_parallel_instances = true,
+   /* GE8320 interprets the static YUV CSC entries as signed 13-bit values. */
+   .has_tpu_yuv_csc_13bit = true,
    /* The firmware does not report XE_TPU2, but IMAGE_WORD1 still carries the
     * TPU compression mode. Without it block-compressed formats (ETC2/EAC) are
     * sampled as raw data instead of being decompressed. */

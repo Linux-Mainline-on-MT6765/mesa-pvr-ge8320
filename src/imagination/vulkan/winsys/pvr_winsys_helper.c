@@ -326,6 +326,7 @@ pvr_setup_static_pixel_event_program(uint8_t *const pds_ptr,
 
 VkResult
 pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
+                                     const struct pvr_device_info *dev_info,
                                      struct pvr_winsys_vma *const general_vma,
                                      struct pvr_winsys_vma *const pds_vma,
                                      struct pvr_winsys_vma *const usc_vma)
@@ -354,7 +355,8 @@ pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
 
    pvr_setup_static_yuv_csc_table(
       general_vma->bo->map,
-      general_vma->heap->static_data_offsets.yuv_csc);
+      general_vma->heap->static_data_offsets.yuv_csc,
+      PVR_HAS_FEATURE(dev_info, tpu_yuv_csc_13bit));
 
    ws->ops->buffer_unmap(usc_vma->bo, false);
    ws->ops->buffer_unmap(pds_vma->bo, false);

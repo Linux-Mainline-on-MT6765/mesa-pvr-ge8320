@@ -6,9 +6,11 @@
 #define PVR_YCBCR_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 void pvr_setup_static_yuv_csc_table(uint8_t *const heap_ptr,
-                                    uint64_t yuv_table_offset_in_bytes);
+                                    uint64_t yuv_table_offset_in_bytes,
+                                    bool csc_13bit);
 
 #define PVR_YCBCR_SLOT_RGB_IDENTITY 0
 #define PVR_YCBCR_SLOT_YCBCR_IDENTITY_FULL 1
