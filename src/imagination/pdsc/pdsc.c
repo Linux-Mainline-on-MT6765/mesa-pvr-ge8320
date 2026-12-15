@@ -352,6 +352,10 @@ void pdsc_patch_program(pdsc_program *p,
                         const pdsc_patch patches[num_patches],
                         uint32_t *const_buffer)
 {
+   BITSET_DECLARE(patched, PDSC_MAX_CONSTS);
+
+   BITSET_ZERO(patched);
+
    for (unsigned u = 0; u < num_patches; ++u) {
       const pdsc_patch *patch = &patches[u];
       assert(patch->patch_id != PDSC_CONST_PATCH_ID_NONE);
@@ -360,11 +364,20 @@ void pdsc_patch_program(pdsc_program *p,
       assert(const_index != PDSC_CONST_INDEX_NOT_FOUND);
 
       bool is_64bit = pdsc_const_patch_id_is_64bit(p, patch->patch_id);
-      BITSET_SET(p->consts_assigned, const_index);
-      if (is_64bit)
-         BITSET_SET(p->consts_assigned, const_index + 1);
 
+      BITSET_SET(patched, const_index);
+      if (is_64bit)
+         BITSET_SET(patched, const_index + 1);
+
+      /* Patching an external buffer must not mutate the shared program: it
+       * can be patched concurrently into different command-buffer-local PDS
+       * uploads.  Only the in-place path owns and updates assigned state.
+       */
       if (!const_buffer) {
+         BITSET_SET(p->consts_assigned, const_index);
+         if (is_64bit)
+            BITSET_SET(p->consts_assigned, const_index + 1);
+
          pdsc_set_assigned_const(p, const_index, is_64bit, patch->value);
       } else {
          const_buffer[const_index] = patch->value & UINT32_MAX;
@@ -375,7 +388,18 @@ void pdsc_patch_program(pdsc_program *p,
 
    if (PDSC_DEBUG(PRINT)) {
       fputs("ir after pdsc_patch_program:\n", stdout);
-      pdsc_print_program(stdout, p, const_buffer);
+
+      if (!const_buffer) {
+         pdsc_print_program(stdout, p, NULL);
+      } else {
+         pdsc_program debug_program = *p;
+         uint8_t index;
+
+         BITSET_FOREACH_SET ((index), patched, PDSC_MAX_CONSTS)
+            BITSET_SET(debug_program.consts_assigned, index);
+
+         pdsc_print_program(stdout, &debug_program, const_buffer);
+      }
    }
 }
 

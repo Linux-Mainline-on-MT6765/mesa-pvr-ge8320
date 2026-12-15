@@ -3567,8 +3567,8 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
     */
    if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1 &&
        !(is_depth_stencil &&
-         pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
-            PVR_BVNC_PACK(22, 87, 104, 18))) {
+         PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
+                         explicit_ds_clear_draw))) {
       return;
    }
 
@@ -10119,8 +10119,8 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
     */
    if (current_map->render != next_map->render &&
        next_hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
-       pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
-          PVR_BVNC_PACK(22, 87, 104, 18)) {
+       PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
+                       explicit_ds_clear_draw)) {
       uint32_t ds_clear_mask = 0;
       pvr_perform_start_of_render_attachment_clear(cmd_buffer,
                                                    rp_info->rstate->layers,
@@ -10383,8 +10383,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           * current job and let the queue barrier event wait for it, keeping
           * the memory dependency through the completed job.
           */
-         if (pvr_get_packed_bvnc(&cmd_buffer->device->pdevice->dev_info) ==
-             PVR_BVNC_PACK(22, 87, 104, 18)) {
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
+                             compute_barrier_split)) {
             result = pvr_cmd_buffer_insert_barrier_event(
                cmd_buffer,
                PVR_PIPELINE_STAGE_COMPUTE_BIT,
