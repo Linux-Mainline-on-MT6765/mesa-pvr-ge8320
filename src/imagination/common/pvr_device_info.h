@@ -355,6 +355,21 @@ struct pvr_device_features {
    bool has_dbias_int : 1;
    bool has_requires_fb_cdc_zls_setup : 1;
    bool has_s8xe : 1;
+
+   /* Derived workaround/errata predicates for GE8320 behaviour. */
+   bool has_compute_barrier_split : 1;
+   bool has_zls_32x32_tiles : 1;
+   bool has_explicit_ds_clear_draw : 1;
+   bool has_isp_region_header_pad : 1;
+   bool has_sampler_integer_texel_buffer : 1;
+   bool has_sampler_snorm_raw_filter : 1;
+   bool has_sampler_mirrored_gather_fix : 1;
+   bool has_sampler_nonseamless_cube_emu : 1;
+   bool has_sampler_etc2_border_meta : 1;
+   bool has_tpu_linear_compressed_transfer_only : 1;
+   bool has_pbe_row_pitch_readback_split : 1;
+   bool has_sipf_fast_scale_background : 1;
+   bool has_usc_iterator_sched_wdf : 1;
 };
 
 struct pvr_device_enhancements {

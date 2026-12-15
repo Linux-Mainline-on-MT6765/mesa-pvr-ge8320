@@ -59,6 +59,7 @@ static const nir_shader_compiler_options nir_options = {
    .lower_fminmax_signed_zero = true,
    .lower_fmod = true,
    .lower_fpow = true,
+   .lower_fsign = true,
    .lower_fsqrt = true,
    .lower_iadd_sat = true,
    .lower_ifind_msb = true,
