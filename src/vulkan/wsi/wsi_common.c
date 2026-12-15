@@ -410,6 +410,8 @@ get_blit_type(const struct wsi_device *wsi,
               VkDevice device)
 {
    switch (params->image_type) {
+   case WSI_IMAGE_TYPE_HEADLESS:
+      return WSI_SWAPCHAIN_NO_BLIT;
    case WSI_IMAGE_TYPE_CPU: {
       const struct wsi_cpu_image_params *cpu_params =
          container_of(params, const struct wsi_cpu_image_params, base);
@@ -452,6 +454,28 @@ get_blit_type(const struct wsi_device *wsi,
 }
 
 static VkResult
+wsi_create_headless_image_mem(const struct wsi_swapchain *chain,
+                              const struct wsi_image_info *info,
+                              struct wsi_image *image)
+{
+   const struct wsi_device *wsi = chain->wsi;
+   VkMemoryRequirements reqs;
+   wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
+   const VkMemoryDedicatedAllocateInfo dedicated = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .image = image->image,
+   };
+   const VkMemoryAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &dedicated,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = wsi_select_device_memory_type(wsi, reqs.memoryTypeBits),
+   };
+   return wsi->AllocateMemory(chain->device, &alloc, &chain->alloc,
+                              &image->memory);
+}
+
+static VkResult
 configure_image(const struct wsi_swapchain *chain,
                 const VkSwapchainCreateInfoKHR *pCreateInfo,
                 const struct wsi_base_image_params *params,
@@ -461,6 +485,12 @@ configure_image(const struct wsi_swapchain *chain,
    info->image_type = params->image_type;
 
    switch (params->image_type) {
+   case WSI_IMAGE_TYPE_HEADLESS: {
+      VkResult result = wsi_configure_image(chain, pCreateInfo, 0, info);
+      if (result == VK_SUCCESS)
+         info->create_mem = wsi_create_headless_image_mem;
+      return result;
+   }
    case WSI_IMAGE_TYPE_CPU: {
       const struct wsi_cpu_image_params *cpu_params =
          container_of(params, const struct wsi_cpu_image_params, base);
@@ -581,9 +611,11 @@ wsi_swapchain_init(const struct wsi_device *wsi,
       goto fail;
 
 #ifdef HAVE_LIBDRM
-   result = wsi_drm_init_swapchain_implicit_sync(chain);
-   if (result != VK_SUCCESS)
-      goto fail;
+   if (image_params->image_type != WSI_IMAGE_TYPE_HEADLESS) {
+      result = wsi_drm_init_swapchain_implicit_sync(chain);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
 #endif
 
    if ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) ||
@@ -2251,6 +2283,10 @@ wsi_signal_semaphore_for_image(struct vk_device *device,
 
    vk_semaphore_reset_temporary(device, semaphore);
 
+   if (chain->image_info.image_type == WSI_IMAGE_TYPE_HEADLESS)
+      return vk_sync_create(device, semaphore->permanent.type,
+                            0, 1, &semaphore->temporary);
+
 #ifdef HAVE_LIBDRM
    VkResult result = chain->image_info.explicit_sync ?
       wsi_create_sync_for_image_syncobj(chain, image,
@@ -2280,6 +2316,10 @@ wsi_signal_fence_for_image(struct vk_device *device,
    VK_FROM_HANDLE(vk_fence, fence, _fence);
 
    vk_fence_reset_temporary(device, fence);
+
+   if (chain->image_info.image_type == WSI_IMAGE_TYPE_HEADLESS)
+      return vk_sync_create(device, fence->permanent.type,
+                            0, 1, &fence->temporary);
 
 #ifdef HAVE_LIBDRM
    VkResult result = chain->image_info.explicit_sync ?

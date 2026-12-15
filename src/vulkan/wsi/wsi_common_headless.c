@@ -31,8 +31,6 @@
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
 
-#include "drm-uapi/drm_fourcc.h"
-
 struct wsi_headless {
    struct wsi_interface base;
 };
@@ -440,6 +438,15 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 
    assert(image_index < chain->base.image_count);
 
+   /* No compositor waits for rendering, so finish the present before making
+    * the image available for acquisition again.
+    */
+   VkResult result = wsi_chain->wsi->WaitForFences(wsi_chain->device, 1,
+                                                  &wsi_chain->fences[image_index],
+                                                  true, UINT64_MAX);
+   if (result != VK_SUCCESS)
+      return result;
+
    chain->images[image_index].busy_on_host = false;
 
    return VK_SUCCESS;
@@ -493,56 +500,13 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    if (chain == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   VkDrmFormatModifierPropertiesListEXT mod_list = {
-      .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+   /* Headless images are never exported to a display or compositor. */
+   const struct wsi_base_image_params image_params = {
+      .image_type = WSI_IMAGE_TYPE_HEADLESS,
    };
-   VkFormatProperties2 props = {
-      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-      .pNext = &mod_list,
-   };
-   if (!wsi_device->sw && wsi_device->supports_modifiers) {
-      wsi_device->GetPhysicalDeviceFormatProperties2(
-         wsi_device->pdevice, pCreateInfo->imageFormat, &props);
-      assert(mod_list.drmFormatModifierCount > 0);
-   }
-
-   STACK_ARRAY(VkDrmFormatModifierPropertiesEXT, mod_props,
-               mod_list.drmFormatModifierCount);
-   STACK_ARRAY(uint64_t, mods, mod_list.drmFormatModifierCount);
-
-   if (mod_list.drmFormatModifierCount > 0) {
-      mod_list.pDrmFormatModifierProperties = mod_props;
-      wsi_device->GetPhysicalDeviceFormatProperties2(
-         wsi_device->pdevice, pCreateInfo->imageFormat, &props);
-
-      for (uint32_t i = 0; i < mod_list.drmFormatModifierCount; i++)
-         mods[i] = mod_props[i].drmFormatModifier;
-   }
-
-   struct wsi_base_image_params *image_params = NULL;
-   struct wsi_cpu_image_params cpu_params;
-   struct wsi_drm_image_params drm_params;
-   if (wsi_device->sw) {
-      cpu_params = (struct wsi_cpu_image_params) {
-         .base.image_type = WSI_IMAGE_TYPE_CPU,
-      };
-      image_params = &cpu_params.base;
-   } else {
-      drm_params = (struct wsi_drm_image_params) {
-         .base.image_type = WSI_IMAGE_TYPE_DRM,
-         .same_gpu = true,
-         .num_modifier_lists = mod_list.drmFormatModifierCount > 0 ? 1 : 0,
-         .num_modifiers = &mod_list.drmFormatModifierCount,
-         .modifiers = (const uint64_t **)&mods,
-      };
-      image_params = &drm_params.base;
-   }
 
    result = wsi_swapchain_init(wsi_device, &chain->base, device,
-                               pCreateInfo, image_params, pAllocator);
-
-   STACK_ARRAY_FINISH(mods);
-   STACK_ARRAY_FINISH(mod_props);
+                               pCreateInfo, &image_params, pAllocator);
 
    if (result != VK_SUCCESS)
       goto fail_free_chain;
