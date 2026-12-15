@@ -284,31 +284,28 @@ static inline void pvr_border_color_table_pack_single_compressed(
       pvr_border_compressed_pack_etc2_rgb8a1(block, rgba, rgba[3]);
       break;
    case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED: {
+      const bool is_signed =
+         pvr_tex_fmt_desc->tex_format ==
+         ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED;
+
       pvr_border_compressed_pack_eac_r11(
-         block,
-         pvr_border_color_quantize_eac(color, 0, false),
-         false);
+         block, pvr_border_color_quantize_eac(color, 0, is_signed), is_signed);
       break;
-   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED:
-      pvr_border_compressed_pack_eac_r11(
-         block,
-         pvr_border_color_quantize_eac(color, 0, true),
-         true);
-      break;
+   }
    case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED: {
+      const bool is_signed =
+         pvr_tex_fmt_desc->tex_format ==
+         ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED;
+
       pvr_border_compressed_pack_eac_rg11(
          block,
-         pvr_border_color_quantize_eac(color, 0, false),
-         pvr_border_color_quantize_eac(color, 1, false),
-         false);
+         pvr_border_color_quantize_eac(color, 0, is_signed),
+         pvr_border_color_quantize_eac(color, 1, is_signed),
+         is_signed);
       break;
-   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED:
-      pvr_border_compressed_pack_eac_rg11(
-         block,
-         pvr_border_color_quantize_eac(color, 0, true),
-         pvr_border_color_quantize_eac(color, 1, true),
-         true);
-      break;
+   }
    default:
       break;
    }

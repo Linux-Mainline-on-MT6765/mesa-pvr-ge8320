@@ -91,18 +91,16 @@ static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
                           &pool->result_buffer);
 }
 
-static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
-                                               struct pvr_query_pool *pool)
+static VkResult pvr_general_query_pool_setup(struct pvr_device *device,
+                                             struct pvr_query_pool *pool,
+                                             const uint32_t elem_stride)
 {
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    const uint64_t result_buffer_alloc_size =
-      (uint64_t)pool->query_count * sizeof(uint64_t);
+      (uint64_t)pool->query_count * elem_stride;
 
-   /* Reserve a single 64-bit result per query. With timestamp writes
-    * unsupported, only the availability field can be copied to the user.
-    */
-   pool->result_elem_stride = sizeof(uint64_t);
+   pool->result_elem_stride = elem_stride;
 
    if (result_buffer_alloc_size > UINT32_MAX)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -114,29 +112,25 @@ static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
                           &pool->result_buffer);
 }
 
+static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
+                                               struct pvr_query_pool *pool)
+{
+   /* Reserve a single 64-bit result per query. With timestamp writes
+    * unsupported, only the availability field can be copied to the user.
+    */
+   return pvr_general_query_pool_setup(device, pool, sizeof(uint64_t));
+}
+
 static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
                                          struct pvr_query_pool *pool)
 {
    const uint32_t counter_size =
       pvr_xfb_get_counter_bytes(&device->pdevice->dev_info);
-   const uint32_t cache_line_size =
-      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    const uint32_t elem_size =
       ALIGN_POT(pool->query_report_count * counter_size,
                 PVR_XFB_QUERY_RESULT_ALIGN);
-   const uint64_t result_buffer_alloc_size =
-      (uint64_t)pool->query_count * elem_size;
 
-   pool->result_elem_stride = elem_size;
-
-   if (result_buffer_alloc_size > UINT32_MAX)
-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-
-   return pvr_bo_suballoc(&device->suballoc_general,
-                          result_buffer_alloc_size,
-                          cache_line_size,
-                          true,
-                          &pool->result_buffer);
+   return pvr_general_query_pool_setup(device, pool, elem_size);
 }
 
 static VkResult pvr_query_pool_setup(struct pvr_device *device,
@@ -169,45 +163,12 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
    }
 }
 
-static inline void
-pvr_occlusion_query_pool_cleanup(const struct pvr_query_pool *pool)
-{
-   pvr_bo_suballoc_free(pool->result_buffer);
-}
-
-static inline void
-pvr_timestamp_query_pool_cleanup(const struct pvr_query_pool *pool)
-{
-   pvr_bo_suballoc_free(pool->result_buffer);
-}
-
-static inline void
-pvr_xfb_query_pool_cleanup(const struct pvr_query_pool *pool)
-{
-   pvr_bo_suballoc_free(pool->result_buffer);
-}
-
 static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
 {
    if (!pool)
       return;
 
-   switch (pool->query_type) {
-   case VK_QUERY_TYPE_OCCLUSION:
-      pvr_occlusion_query_pool_cleanup(pool);
-      break;
-
-   case VK_QUERY_TYPE_TIMESTAMP:
-      pvr_timestamp_query_pool_cleanup(pool);
-      break;
-
-   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-      pvr_xfb_query_pool_cleanup(pool);
-      break;
-
-   default:
-      break;
-   }
+   pvr_bo_suballoc_free(pool->result_buffer);
 }
 
 VkResult pvr_CreateQueryPool(VkDevice _device,
