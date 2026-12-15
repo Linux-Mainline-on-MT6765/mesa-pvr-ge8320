@@ -155,12 +155,20 @@ enum pco_image_meta {
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
    PCO_SAMPLER_META_COMPARE_OP,
-   PCO_SAMPLER_META_RSVD0,
-   PCO_SAMPLER_META_RSVD1,
-   PCO_SAMPLER_META_RSVD2,
+   PCO_SAMPLER_META_BORDER_R,
+   PCO_SAMPLER_META_BORDER_G,
+   PCO_SAMPLER_META_BORDER_B,
 
    PCO_SAMPLER_META_COUNT,
 };
+
+/* Compare op in bits 0..2, gather and filtered punchthrough flags in bits
+ * 3 and 4, and quantized border alpha in bits 8..15.
+ */
+#define PCO_SAMPLER_COMPARE_MASK 0x7u
+#define PCO_SAMPLER_BORDER_GATHER (1u << 3)
+#define PCO_SAMPLER_BORDER_PUNCHTHROUGH (1u << 4)
+#define PCO_SAMPLER_BORDER_ALPHA_SHIFT 8
 
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
