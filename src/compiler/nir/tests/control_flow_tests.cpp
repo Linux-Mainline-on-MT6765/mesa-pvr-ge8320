@@ -145,6 +145,10 @@ TEST_F(nir_cf_test, delete_break_in_loop)
    EXPECT_TRUE(nir_block_has_pred(block_3, block_2));
 
    nir_metadata_require(b->impl, nir_metadata_dominance);
+   EXPECT_EQ(UINT32_MAX, block_2->dom_pre_index);
+   EXPECT_EQ(0u, block_2->dom_post_index);
+   EXPECT_TRUE(nir_block_dominates(block_1, block_2));
+   EXPECT_FALSE(nir_block_dominates(block_2, block_1));
 }
 
 /* This tests a bug in nir_convert_loop_to_lcssa, two consecutive deref

@@ -155,15 +155,24 @@ calc_dom_children(nir_function_impl *impl)
 static void
 calc_dfs_indices(nir_block *block, uint32_t *index)
 {
-   /* UINT32_MAX has special meaning. See nir_block_dominates. */
-   assert(*index < UINT32_MAX - 2);
+   while (block) {
+      if (block->dom_pre_index == UINT32_MAX) {
+         /* UINT32_MAX has special meaning. See nir_block_dominates. */
+         assert(*index < UINT32_MAX - 2);
+         block->dom_pre_index = (*index)++;
+      }
 
-   block->dom_pre_index = (*index)++;
-
-   for (unsigned i = 0; i < block->num_dom_children; i++)
-      calc_dfs_indices(block->dom_children[i], index);
-
-   block->dom_post_index = (*index)++;
+      /* While active, the initially zero post-index is a child cursor.
+       * Advance it before descending so that it survives the return.
+       */
+      if (block->dom_post_index < block->num_dom_children) {
+         block = block->dom_children[block->dom_post_index++];
+      } else {
+         block->dom_post_index = (*index)++;
+         /* The root's immediate dominator is NULL, ending the walk. */
+         block = block->imm_dom;
+      }
+   }
 }
 
 void
