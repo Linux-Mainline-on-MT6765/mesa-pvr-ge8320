@@ -159,6 +159,12 @@ enum pco_sampler_meta {
    PCO_SAMPLER_META_COUNT,
 };
 
+/* PCO_SAMPLER_META_COMPARE_OP also carries GE8320 border metadata. */
+#define PCO_SAMPLER_COMPARE_MASK 0x7u
+#define PCO_SAMPLER_BORDER_GATHER (1u << 3)
+#define PCO_SAMPLER_BORDER_PUNCHTHROUGH (1u << 4)
+#define PCO_SAMPLER_BORDER_ALPHA_SHIFT 8
+
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
    pco_range range; /** Descriptor location range. */

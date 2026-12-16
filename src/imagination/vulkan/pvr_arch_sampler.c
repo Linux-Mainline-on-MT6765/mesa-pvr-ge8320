@@ -14,6 +14,7 @@
 #include "pvr_sampler.h"
 
 #include "vk_log.h"
+#include "util/u_math.h"
 
 #include "pvr_border.h"
 #include "pvr_csb.h"
@@ -130,10 +131,15 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       const float g = CLAMP(sampler->vk.border_color_value.float32[1], 0.0f, 1.0f);
       const float b = CLAMP(sampler->vk.border_color_value.float32[2], 0.0f, 1.0f);
 
-      if (sampler->vk.border_color_value.float32[3] < 0.5f &&
+      bool punchthrough = sampler->vk.border_color_value.float32[3] < 0.5f &&
           (sampler->vk.border_color_value.float32[0] != 0.0f ||
            sampler->vk.border_color_value.float32[1] != 0.0f ||
-           sampler->vk.border_color_value.float32[2] != 0.0f)) {
+           sampler->vk.border_color_value.float32[2] != 0.0f);
+      bool gather = sampler->vk.format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+                    sampler->vk.format == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK ||
+                    sampler->vk.format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+
+      if (punchthrough || gather) {
          union {
             float f;
             uint32_t u;
@@ -142,6 +148,15 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_R] = mr.u;
          sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_G] = mg.u;
          sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_B] = mb.u;
+         if (punchthrough)
+            sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] |=
+               PCO_SAMPLER_BORDER_PUNCHTHROUGH;
+         if (gather) {
+            unsigned alpha = float_to_ubyte(sampler->vk.border_color_value.float32[3]);
+            sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] |=
+               PCO_SAMPLER_BORDER_GATHER |
+               (alpha << PCO_SAMPLER_BORDER_ALPHA_SHIFT);
+         }
       }
    }
 

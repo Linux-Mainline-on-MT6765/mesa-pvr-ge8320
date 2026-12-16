@@ -588,6 +588,62 @@ adjust_ge8320_gather(nir_builder *b,
 }
 
 static nir_def *
+ge8320_gather_border(nir_builder *b, nir_def *result, nir_tex_instr *tex,
+                     nir_def *coords, nir_def *offset, nir_def *tex_state,
+                     nir_def *smp_state, nir_def *meta, pco_data *data)
+{
+   nir_def *flags = nir_channel(b, meta, PCO_SAMPLER_META_COMPARE_OP);
+   nir_def *size = ge8320_tex_size_2d(b, tex_state, nir_imm_int(b, 0));
+   nir_def *normalized = ge8320_smp_normalized(b, smp_state);
+   nir_def *word0 = nir_channel(b, tex_state, 0);
+   nir_def *format = ge8320_tex_format(b, tex_state);
+   nir_def *alpha = nir_u2f32(b, nir_ubitfield_extract_imm(
+      b, flags, PCO_SAMPLER_BORDER_ALPHA_SHIFT, 8));
+   alpha = nir_fmul_imm(b, alpha, 1.0f / 255.0f);
+   alpha = nir_bcsel(b, nir_ieq_imm(b, format,
+      ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA),
+      nir_bcsel(b, nir_fge_imm(b, alpha, 0.5f), nir_imm_float(b, 1.0f),
+                nir_imm_float(b, 0.0f)), alpha);
+   nir_def *values[4] = { nir_channel(b, meta, PCO_SAMPLER_META_BORDER_R),
+                          nir_channel(b, meta, PCO_SAMPLER_META_BORDER_G),
+                          nir_channel(b, meta, PCO_SAMPLER_META_BORDER_B), alpha };
+   const unsigned shifts[4] = { 14, 11, 8, 5 };
+   nir_def *swiz = nir_ubitfield_extract_imm(b, word0, shifts[tex->component], 3);
+   nir_def *border = nir_bcsel(b,
+      nir_ieq_imm(b, swiz, ROGUE_TEXSTATE_SWIZ_SRC_ONE),
+      nir_imm_float(b, 1.0f), nir_imm_float(b, 0.0f));
+   for (unsigned i = 0; i < 4; i++)
+      border = nir_bcsel(b, nir_ieq_imm(b, swiz, i), values[i], border);
+
+   nir_def *base[2], *extent[2], *is_border[2];
+   const unsigned addr_shift[2] = { GE8320_SMP_ADDRMODE_U, GE8320_SMP_ADDRMODE_V };
+   for (unsigned axis = 0; axis < 2; axis++) {
+      extent[axis] = nir_channel(b, size, axis);
+      nir_def *scale = nir_bcsel(b, normalized, nir_u2f32(b, extent[axis]),
+                                 nir_imm_float(b, 1.0f));
+      nir_def *pos = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coords, axis), scale), -0.5f);
+      base[axis] = nir_f2i32(b, nir_ffloor(b, pos));
+      if (offset && axis < offset->num_components)
+         base[axis] = nir_iadd(b, base[axis], nir_channel(b, offset, axis));
+      is_border[axis] = nir_ieq_imm(b, ge8320_smp_field(b, smp_state, addr_shift[axis], 3),
+                                    ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER);
+   }
+   const unsigned dx[4] = { 0, 1, 1, 0 }, dy[4] = { 1, 1, 0, 0 };
+   nir_def *lanes[4];
+   nir_def *enabled = nir_ine_imm(b, nir_iand_imm(b, flags, PCO_SAMPLER_BORDER_GATHER), 0);
+   for (unsigned i = 0; i < 4; i++) {
+      nir_def *u = nir_iadd_imm(b, base[0], dx[i]);
+      nir_def *v = nir_iadd_imm(b, base[1], dy[i]);
+      nir_def *bad_u = nir_iand(b, is_border[0], nir_ior(b, nir_ilt_imm(b, u, 0), nir_ige(b, u, extent[0])));
+      nir_def *bad_v = nir_iand(b, is_border[1], nir_ior(b, nir_ilt_imm(b, v, 0), nir_ige(b, v, extent[1])));
+      lanes[i] = nir_bcsel(b, nir_iand(b, enabled, nir_ior(b, bad_u, bad_v)), border,
+                           nir_channel(b, result, i));
+   }
+   data->common.uses.usclib = true;
+   return nir_vec(b, lanes, 4);
+}
+
+static nir_def *
 lower_tex_gather(nir_builder *b,
                  nir_tex_instr *tex,
                  nir_def *raw_data,
@@ -1585,6 +1641,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    case nir_texop_tg4: {
       nir_def *swap[2] = { NULL, NULL };
+      nir_def *original_coords = params.coords;
+      nir_def *original_offset = params.offset;
       if (PVR_HAS_FEATURE(dev_info, sampler_mirrored_gather_fix) &&
           (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d))
          adjust_ge8320_gather(b, &params, data, swap);
@@ -1593,6 +1651,17 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.sample_components = tex->component + 1;
       smp = pco_emit_nir_smp(b, &params);
       result = lower_tex_gather(b, tex, &smp->def, swap);
+      if (PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta) &&
+          ge8320_2d_border_dim && !tex->is_shadow && !use_int_coords &&
+          !params.proj && nir_alu_type_get_base_type(tex->dest_type) == nir_type_float) {
+         nir_def *meta = nir_load_smp_meta_pco(b, PCO_SAMPLER_META_COUNT, smp_elem,
+                                               .desc_set = smp_desc_set,
+                                               .binding = smp_binding,
+                                               .component = PCO_SAMPLER_META_COMPARE_OP);
+         result = ge8320_gather_border(b, result, tex, original_coords,
+                                      original_offset, tex_state, smp_state,
+                                      meta, data);
+      }
       break;
    }
 
@@ -1668,12 +1737,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                .desc_set = smp_desc_set,
                                .binding = smp_binding,
                                .component = PCO_SAMPLER_META_BORDER_R);
-      nir_def *meta_any =
-         nir_ior(b, nir_ior(b, nir_channel(b, meta, 0),
-                            nir_channel(b, meta, 1)),
-                 nir_channel(b, meta, 2));
+      nir_def *flags = nir_load_smp_meta_pco(b, 1, smp_elem,
+                                              .desc_set = smp_desc_set,
+                                              .binding = smp_binding,
+                                              .component = PCO_SAMPLER_META_COMPARE_OP);
 
-      nir_if *meta_if = nir_push_if(b, nir_ine_imm(b, meta_any, 0));
+      nir_if *meta_if = nir_push_if(b, nir_ine_imm(b,
+         nir_iand_imm(b, flags, PCO_SAMPLER_BORDER_PUNCHTHROUGH), 0));
       nir_def *corrected = ge8320_lower_punchthrough_border(
          b, result, &params, ge8320_border_coords, tex_state, smp_state, meta,
          data);
@@ -1693,6 +1763,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                .desc_set = smp_desc_set,
                                .binding = smp_binding,
                                .component = PCO_SAMPLER_META_COMPARE_OP);
+      compare_op = nir_iand_imm(b, compare_op, PCO_SAMPLER_COMPARE_MASK);
 
       /*
        * From the Vulkan 1.4.339 spec, 17.2.4. Depth Compare Operation:
