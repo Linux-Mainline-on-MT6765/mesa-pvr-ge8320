@@ -929,6 +929,7 @@ static inline uint32_t pvr_frag_km_stream_pds_eot_data_addr_offset(
 
 static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
                                        struct pvr_render_job *job,
+                                       pvr_dev_addr_t depth_bias_table_addr,
                                        struct pvr_winsys_fragment_state *state)
 {
    const struct pvr_device *const device = ctx->device;
@@ -968,7 +969,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
    stream_ptr += pvr_cmd_length(CR_ISP_SCISSOR_BASE);
 
    pvr_csb_pack ((uint64_t *)stream_ptr, CR_ISP_DBIAS_BASE, value) {
-      value.addr = job->depth_bias_table_addr;
+      value.addr = depth_bias_table_addr;
    }
    stream_ptr += pvr_cmd_length(CR_ISP_DBIAS_BASE);
 
@@ -1371,10 +1372,14 @@ pvr_frag_state_flags_init(const struct pvr_render_job *const job,
 static void
 pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
                                       struct pvr_render_job *job,
+                                      pvr_dev_addr_t depth_bias_table_addr,
                                       struct vk_sync *wait,
                                       struct pvr_winsys_fragment_state *state)
 {
-   pvr_frag_state_stream_init(ctx, job, state);
+   pvr_frag_state_stream_init(ctx,
+                              job,
+                              depth_bias_table_addr,
+                              state);
    pvr_frag_state_stream_ext_init(ctx, job, state);
 
    state->wait = wait;
@@ -1440,6 +1445,7 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
 static void pvr_render_job_ws_submit_info_init(
    struct pvr_render_ctx *ctx,
    struct pvr_render_job *job,
+   pvr_dev_addr_t depth_bias_table_addr,
    struct vk_sync *wait_geom,
    struct vk_sync *wait_frag,
    struct pvr_winsys_render_submit_info *submit_info)
@@ -1468,6 +1474,7 @@ static void pvr_render_job_ws_submit_info_init(
     */
    pvr_render_job_ws_fragment_state_init(ctx,
                                          job,
+                                         depth_bias_table_addr,
                                          wait_frag,
                                          &submit_info->fragment);
 
@@ -1485,6 +1492,7 @@ static void pvr_render_job_ws_submit_info_init(
 
 VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct pvr_render_job *job,
+                                    pvr_dev_addr_t depth_bias_table_addr,
                                     struct vk_sync *wait_geom,
                                     struct vk_sync *wait_frag,
                                     struct vk_sync *signal_sync_geom,
@@ -1498,6 +1506,7 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
 
    pvr_render_job_ws_submit_info_init(ctx,
                                       job,
+                                      depth_bias_table_addr,
                                       wait_geom,
                                       wait_frag,
                                       &submit_info);

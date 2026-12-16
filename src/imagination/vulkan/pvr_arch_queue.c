@@ -270,6 +270,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
                                   struct pvr_queue *queue,
                                   struct pvr_cmd_buffer *cmd_buffer,
                                   struct pvr_sub_cmd_gfx *sub_cmd,
+                                  pvr_dev_addr_t depth_bias_table_addr,
                                   uint32_t view_index)
 {
    pvr_dev_addr_t original_ctrl_stream_addr = { 0 };
@@ -322,6 +323,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       result = pvr_arch_render_job_submit(
          queue->gfx_ctx,
          &sub_cmd->job,
+         depth_bias_table_addr,
          queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
          NULL,
          NULL,
@@ -350,6 +352,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
    result =
       pvr_arch_render_job_submit(queue->gfx_ctx,
                                  &sub_cmd->job,
+                                 depth_bias_table_addr,
                                  queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
                                  queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG],
                                  geom_signal_sync,
@@ -382,7 +385,8 @@ err_destroy_geom_sync:
 static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
                                          struct pvr_queue *queue,
                                          struct pvr_cmd_buffer *cmd_buffer,
-                                         struct pvr_sub_cmd_gfx *sub_cmd)
+                                         struct pvr_sub_cmd_gfx *sub_cmd,
+                                         pvr_dev_addr_t depth_bias_table_addr)
 {
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
 
@@ -393,6 +397,7 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
                                                  queue,
                                                  cmd_buffer,
                                                  sub_cmd,
+                                                 depth_bias_table_addr,
                                                  view_idx);
       sub_cmd->job.ds.addr = ds_addr;
 
@@ -773,6 +778,7 @@ static VkResult pvr_process_event_cmd(struct pvr_device *device,
 
 struct pvr_suspended_data {
    struct pvr_rt_dataset **rts;
+   pvr_dev_addr_t depth_bias_table_addr;
    bool frag_uses_atomic_ops;
    bool disable_compute_overlap;
    bool get_vis_results;
@@ -792,6 +798,11 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                              link) {
       switch (sub_cmd->type) {
       case PVR_SUB_CMD_TYPE_GRAPHICS: {
+         pvr_dev_addr_t depth_bias_table_addr =
+            sub_cmd->gfx.job.depth_bias_table_addr;
+         if (sub_cmd->is_resume && !depth_bias_table_addr.addr &&
+             suspended_data->depth_bias_table_addr.addr)
+            depth_bias_table_addr = suspended_data->depth_bias_table_addr;
          /* If the fragment job utilizes queries, for data integrity
           * it needs to wait for the query to be processed.
           */
@@ -834,6 +845,7 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          }
 
          if (sub_cmd->is_suspend) {
+            suspended_data->depth_bias_table_addr = depth_bias_table_addr;
             suspended_data->rts = sub_cmd->gfx.job.view_state.rt_datasets;
             suspended_data->frag_uses_atomic_ops =
                sub_cmd->gfx.job.frag_uses_atomic_ops;
@@ -842,6 +854,7 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
             suspended_data->get_vis_results = sub_cmd->gfx.job.get_vis_results;
             suspended_data->query_pool = sub_cmd->gfx.query_pool;
          } else {
+            suspended_data->depth_bias_table_addr = PVR_DEV_ADDR_INVALID;
             suspended_data->rts = NULL;
             suspended_data->frag_uses_atomic_ops = false;
             suspended_data->disable_compute_overlap = false;
@@ -851,7 +864,8 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
 
          assert(sub_cmd->gfx.job.view_state.rt_datasets);
          result =
-            pvr_process_graphics_cmd(device, queue, cmd_buffer, &sub_cmd->gfx);
+            pvr_process_graphics_cmd(device, queue, cmd_buffer, &sub_cmd->gfx,
+                                     depth_bias_table_addr);
          break;
       }
 

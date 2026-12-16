@@ -266,10 +266,17 @@ VkResult pvr_arch_csb_copy(struct pvr_csb *csb_dst, struct pvr_csb *csb_src)
        * over two csb buffers.
        */
       pvr_finishme("Add support to copy streams bigger than one csb buffer");
-      assert(!"CSB source buffer too large to do a full copy");
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   destination = pvr_arch_csb_alloc_dwords(csb_dst, size);
+   if (size == 0)
+      return VK_SUCCESS;
+
+   assert(size % sizeof(uint32_t) == 0);
+
+   pvr_csb_set_relocation_mark(csb_dst);
+   destination = pvr_arch_csb_alloc_dwords(csb_dst, size / sizeof(uint32_t));
+   pvr_csb_clear_relocation_mark(csb_dst);
    if (!destination) {
       assert(csb_dst->status != VK_SUCCESS);
       return csb_dst->status;
