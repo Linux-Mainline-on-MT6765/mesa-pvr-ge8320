@@ -203,6 +203,21 @@ wsi_headless_surface_get_capabilities2(VkIcdSurfaceBase *surface,
    return result;
 }
 
+static const VkSurfaceFormatKHR headless_formats[][4] = {
+   {
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   },
+   {
+      { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   },
+};
+
 static VkResult
 wsi_headless_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                                  struct wsi_device *wsi_device,
@@ -210,41 +225,12 @@ wsi_headless_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                                  VkSurfaceFormatKHR* pSurfaceFormats)
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
+   const VkSurfaceFormatKHR *formats =
+      headless_formats[wsi_device->force_bgra8_unorm_first];
 
-   if (wsi_device->force_bgra8_unorm_first) {
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-   } else {
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
+   for (unsigned i = 0; i < ARRAY_SIZE(headless_formats[0]); i++) {
+      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt)
+         *out_fmt = formats[i];
    }
 
    return vk_outarray_status(&out);
@@ -258,41 +244,12 @@ wsi_headless_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
                                   VkSurfaceFormat2KHR* pSurfaceFormats)
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+   const VkSurfaceFormatKHR *formats =
+      headless_formats[wsi_device->force_bgra8_unorm_first];
 
-   if (wsi_device->force_bgra8_unorm_first) {
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-   } else {
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
+   for (unsigned i = 0; i < ARRAY_SIZE(headless_formats[0]); i++) {
+      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt)
+         out_fmt->surfaceFormat = formats[i];
    }
 
    return vk_outarray_status(&out);
