@@ -80,6 +80,9 @@ build() {
 	else
 		_clc_args="-Dllvm=enabled -Dshared-llvm=enabled"
 	fi
+	if command -v pco_clc >/dev/null 2>&1; then
+		_clc_args="$_clc_args -Dprecomp-compiler=system"
+	fi
 
 	rm -rf "$srcdir/build"
 	meson setup "$srcdir/build" \

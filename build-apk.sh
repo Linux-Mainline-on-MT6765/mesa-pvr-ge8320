@@ -160,7 +160,7 @@ else
 		"${DOCKER_CCACHE_ENV[@]}" \
 		"alpine:$ALPINE_VERSION" \
 		sh -eu -c '
-			PKGS="abuild sudo build-base clang lld llvm llvm-dev clang-dev libclc-dev spirv-llvm-translator-dev spirv-tools-dev glslang-dev meson ninja python3 py3-mako py3-yaml py3-packaging bison flex wayland-dev pkgconf zlib-dev zstd-dev expat-dev"
+			PKGS="abuild sudo build-base clang lld llvm llvm-dev clang-dev libclc-dev spirv-llvm-translator-dev spirv-tools-dev glslang-dev meson ninja python3 py3-mako py3-yaml py3-packaging bison flex wayland-dev pkgconf zlib-dev zstd-dev expat-dev libdrm-dev vulkan-loader-dev elfutils-dev eudev-dev"
 			if [ "${USE_CCACHE:-0}" = "1" ]; then
 				PKGS="$PKGS ccache"
 			fi
@@ -182,16 +182,26 @@ else
 				zlib-dev zstd-dev expat-dev elfutils-dev eudev-dev \
 				vulkan-loader-dev glslang-dev spirv-tools-dev
 
-			echo "==> Building native mesa_clc + vtn_bindgen2..."
+			echo "==> Building native mesa_clc + vtn_bindgen2 + pco_clc + pdsc_precomp..."
 			meson setup /tmp/build-clc /src \
 				--prefix=/usr/local \
+				-Dvulkan-drivers=imagination \
 				-Dmesa-clc=enabled -Dinstall-mesa-clc=true \
-				-Dgallium-drivers= -Dvulkan-drivers= \
+				-Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true \
+				-Dgallium-drivers= \
 				-Dopengl=false -Dgles1=disabled -Dgles2=disabled \
 				-Degl=disabled -Dgbm=disabled -Dglx=disabled \
 				-Dplatforms= -Dbuild-tests=false
-			ninja -C /tmp/build-clc
-			meson install -C /tmp/build-clc --no-rebuild
+			ninja -C /tmp/build-clc \
+				src/compiler/clc/mesa_clc \
+				src/compiler/spirv/vtn_bindgen2 \
+				src/imagination/pco/uscgen/pco_clc \
+				src/imagination/pdsc/pdsc_precomp
+			cp /tmp/build-clc/src/compiler/clc/mesa_clc \
+				/tmp/build-clc/src/compiler/spirv/vtn_bindgen2 \
+				/tmp/build-clc/src/imagination/pco/uscgen/pco_clc \
+				/tmp/build-clc/src/imagination/pdsc/pdsc_precomp \
+				/usr/local/bin/
 
 			cat > /usr/local/bin/aarch64-pkg-config << "EOF"
 #!/bin/sh
@@ -203,15 +213,14 @@ EOF
 			chmod +x /usr/local/bin/aarch64-pkg-config
 
 			if [ "${USE_CCACHE:-0}" = "1" ]; then
-				CC_WRAPPER="ccache"
-				C_ARRAY="[\x27ccache\x27, \x27clang\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27, \x27-fuse-ld=lld\x27]"
-				CPP_ARRAY="[\x27ccache\x27, \x27clang++\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27, \x27-fuse-ld=lld\x27]"
+				C_ARRAY="[\x27ccache\x27, \x27clang\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27]"
+				CPP_ARRAY="[\x27ccache\x27, \x27clang++\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27]"
 			else
-				C_ARRAY="[\x27clang\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27, \x27-fuse-ld=lld\x27]"
-				CPP_ARRAY="[\x27clang++\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27, \x27-fuse-ld=lld\x27]"
+				C_ARRAY="[\x27clang\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27]"
+				CPP_ARRAY="[\x27clang++\x27, \x27--target=aarch64-alpine-linux-musl\x27, \x27--sysroot=/sysroot-aarch64\x27, \x27--gcc-toolchain=/sysroot-aarch64/usr\x27]"
 			fi
 
-			printf "[binaries]\nc = %b\ncpp = %b\nar = '\''llvm-ar'\''\nstrip = '\''llvm-strip'\''\npkg-config = '\''/usr/local/bin/aarch64-pkg-config'\''\n\n[host_machine]\nsystem = '\''linux'\''\ncpu_family = '\''aarch64'\''\ncpu = '\''aarch64'\''\nendian = '\''little'\''\n" "$C_ARRAY" "$CPP_ARRAY" > /tmp/cross-aarch64.ini
+			printf "[binaries]\nc = %b\ncpp = %b\nar = '\''llvm-ar'\''\nstrip = '\''llvm-strip'\''\npkg-config = '\''/usr/local/bin/aarch64-pkg-config'\''\n\n[built-in options]\nc_link_args = ['\''-fuse-ld=lld'\'']\ncpp_link_args = ['\''-fuse-ld=lld'\'']\n\n[host_machine]\nsystem = '\''linux'\''\ncpu_family = '\''aarch64'\''\ncpu = '\''aarch64'\''\nendian = '\''little'\''\n" "$C_ARRAY" "$CPP_ARRAY" > /tmp/cross-aarch64.ini
 
 			adduser -D builder
 			addgroup builder abuild
@@ -224,6 +233,9 @@ EOF
 			if [ "${USE_CCACHE:-0}" = "1" ]; then
 				chown -R builder:abuild /var/cache/ccache
 			fi
+
+			ln -sf /usr/bin/llvm-strip /usr/local/bin/aarch64-alpine-linux-musl-strip
+			ln -sf /usr/bin/llvm-strip /usr/local/bin/strip
 
 			echo "==> Cross-compiling Mesa for aarch64 and packaging .apk..."
 			su - builder -c "
@@ -239,9 +251,10 @@ EOF
 				if [ \"${USE_CCACHE:-0}\" = \"1\" ]; then
 					export CCACHE_DIR=/var/cache/ccache
 				fi
+				export PATH=\"/usr/local/bin:\$PATH\"
 				cd /tmp/apkbuild
 				export CARCH=aarch64
-				export STRIP=llvm-strip
+				export CROSS_COMPILE=aarch64-alpine-linux-musl-
 				export MESON_CROSS_FILE=/tmp/cross-aarch64.ini
 				export MESA_SRC_DIR=/src
 				export REPODEST=/tmp/packages
