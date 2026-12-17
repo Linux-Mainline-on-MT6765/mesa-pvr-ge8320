@@ -1177,7 +1177,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       /* For integer depth formats the ISP can add the bias as a signed
        * number of format ULPs instead of applying the floating-point
        * equation. The table entry is scaled for this mode in
-       * pvr_calculate_final_depth_bias_contant_factor(). */
+       * pvr_calculate_final_depth_bias_constant_factor(). */
       value.dbias_is_int = (PVR_HAS_ENHANCEMENT(dev_info, 42307) ||
                             PVR_HAS_FEATURE(dev_info, dbias_int)) &&
                            pvr_zls_format_type_is_int(job->ds.zls_format);

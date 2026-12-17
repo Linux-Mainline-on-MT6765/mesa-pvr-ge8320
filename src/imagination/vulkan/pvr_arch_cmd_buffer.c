@@ -7097,7 +7097,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
 }
 
 static float
-pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
+pvr_calculate_final_depth_bias_constant_factor(struct pvr_device_info *dev_info,
                                               VkFormat format,
                                               float depth_bias)
 {
@@ -7300,43 +7300,40 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
          fui(cmd_buffer->depth_bias_cached.clamp) ==
             fui(dynamic_state->rs.depth_bias.clamp);
 
+      uint32_t db_idx;
+
       if (cache_hit) {
-         if (!ppp_state->depthbias_scissor_indices.depth_bias_active ||
-             ppp_state->depthbias_scissor_indices.depthbias_index !=
-                cmd_buffer->depth_bias_cached_index) {
-            ppp_state->depthbias_scissor_indices.depthbias_index =
-               cmd_buffer->depth_bias_cached_index;
-            header->pres_ispctl_dbsc = true;
-         }
+         db_idx = cmd_buffer->depth_bias_cached_index;
       } else {
-         const uint32_t db_idx =
-            util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
-                                       struct pvr_depth_bias_state);
-         if (db_idx > UINT16_MAX) {
-            return pvr_cmd_buffer_set_error_unwarned(
-               cmd_buffer,
-               VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-
          struct pvr_depth_bias_state depth_bias = {
-            .constant_factor = pvr_calculate_final_depth_bias_contant_factor(
-               dev_info,
-               cmd_buffer->state.depth_format,
-               dynamic_state->rs.depth_bias.constant_factor),
-            .slope_factor = dynamic_state->rs.depth_bias.slope_factor,
-            .clamp = dynamic_state->rs.depth_bias.clamp,
-         };
-
-         ppp_state->depthbias_scissor_indices.depthbias_index = db_idx;
-         util_dynarray_append(&cmd_buffer->depth_bias_array, depth_bias);
-         cmd_buffer->depth_bias_cached = (struct pvr_depth_bias_state) {
             .constant_factor = dynamic_state->rs.depth_bias.constant_factor,
             .slope_factor = dynamic_state->rs.depth_bias.slope_factor,
             .clamp = dynamic_state->rs.depth_bias.clamp,
          };
+
+         db_idx = util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
+                                            struct pvr_depth_bias_state);
+         if (db_idx > UINT16_MAX) {
+            return pvr_cmd_buffer_set_error_unwarned(
+               cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+
+         cmd_buffer->depth_bias_cached = depth_bias;
+         depth_bias.constant_factor =
+            pvr_calculate_final_depth_bias_constant_factor(
+               dev_info,
+               cmd_buffer->state.depth_format,
+               depth_bias.constant_factor);
+         util_dynarray_append(&cmd_buffer->depth_bias_array, depth_bias);
          cmd_buffer->depth_bias_cached_index = db_idx;
          cmd_buffer->depth_bias_format = cmd_buffer->state.depth_format;
          cmd_buffer->depth_bias_valid = true;
+      }
+
+      if (!cache_hit ||
+          !ppp_state->depthbias_scissor_indices.depth_bias_active ||
+          ppp_state->depthbias_scissor_indices.depthbias_index != db_idx) {
+         ppp_state->depthbias_scissor_indices.depthbias_index = db_idx;
          header->pres_ispctl_dbsc = true;
       }
    } else {
