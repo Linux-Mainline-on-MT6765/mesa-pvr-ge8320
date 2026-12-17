@@ -588,6 +588,31 @@ adjust_ge8320_gather(nir_builder *b,
 }
 
 static nir_def *
+ge8320_swizzle_selector(nir_builder *b, nir_def *word0, unsigned component)
+{
+   const unsigned shifts[4] = { 14, 11, 8, 5 };
+   return nir_ubitfield_extract_imm(b, word0, shifts[component], 3);
+}
+
+static nir_def *
+ge8320_swizzle(nir_builder *b, nir_def *selector, nir_def *const *values,
+               unsigned num_channels, nir_def *fallback)
+{
+   for (unsigned i = 0; i < num_channels; i++)
+      fallback = nir_bcsel(b, nir_ieq_imm(b, selector, i), values[i], fallback);
+   return fallback;
+}
+
+static nir_def *
+ge8320_texel_coord(nir_builder *b, nir_def *coord, nir_def *extent,
+                   nir_def *normalized)
+{
+   nir_def *scale = nir_bcsel(b, normalized, nir_u2f32(b, extent),
+                              nir_imm_float(b, 1.0f));
+   return nir_fmul(b, coord, scale);
+}
+
+static nir_def *
 ge8320_gather_border(nir_builder *b, nir_def *result, nir_tex_instr *tex,
                      nir_def *coords, nir_def *offset, nir_def *tex_state,
                      nir_def *smp_state, nir_def *meta, pco_data *data)
@@ -607,21 +632,19 @@ ge8320_gather_border(nir_builder *b, nir_def *result, nir_tex_instr *tex,
    nir_def *values[4] = { nir_channel(b, meta, PCO_SAMPLER_META_BORDER_R),
                           nir_channel(b, meta, PCO_SAMPLER_META_BORDER_G),
                           nir_channel(b, meta, PCO_SAMPLER_META_BORDER_B), alpha };
-   const unsigned shifts[4] = { 14, 11, 8, 5 };
-   nir_def *swiz = nir_ubitfield_extract_imm(b, word0, shifts[tex->component], 3);
-   nir_def *border = nir_bcsel(b,
+   nir_def *swiz = ge8320_swizzle_selector(b, word0, tex->component);
+   nir_def *fallback = nir_bcsel(b,
       nir_ieq_imm(b, swiz, ROGUE_TEXSTATE_SWIZ_SRC_ONE),
       nir_imm_float(b, 1.0f), nir_imm_float(b, 0.0f));
-   for (unsigned i = 0; i < 4; i++)
-      border = nir_bcsel(b, nir_ieq_imm(b, swiz, i), values[i], border);
+   nir_def *border = ge8320_swizzle(b, swiz, values, ARRAY_SIZE(values), fallback);
 
    nir_def *base[2], *extent[2], *is_border[2];
    const unsigned addr_shift[2] = { GE8320_SMP_ADDRMODE_U, GE8320_SMP_ADDRMODE_V };
    for (unsigned axis = 0; axis < 2; axis++) {
       extent[axis] = nir_channel(b, size, axis);
-      nir_def *scale = nir_bcsel(b, normalized, nir_u2f32(b, extent[axis]),
-                                 nir_imm_float(b, 1.0f));
-      nir_def *pos = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coords, axis), scale), -0.5f);
+      nir_def *coord = ge8320_texel_coord(b, nir_channel(b, coords, axis),
+                                          extent[axis], normalized);
+      nir_def *pos = nir_fadd_imm(b, coord, -0.5f);
       base[axis] = nir_f2i32(b, nir_ffloor(b, pos));
       if (offset && axis < offset->num_components)
          base[axis] = nir_iadd(b, base[axis], nir_channel(b, offset, axis));
@@ -767,9 +790,7 @@ static nir_def *
 ge8320_fraction(nir_builder *b, nir_def *coord, nir_def *extent,
                 nir_def *normalized)
 {
-   nir_def *scale = nir_bcsel(b, normalized, nir_u2f32(b, extent),
-                              nir_imm_float(b, 1.0f));
-   nir_def *s = nir_fmul(b, coord, scale);
+   nir_def *s = ge8320_texel_coord(b, coord, extent, normalized);
 
    return nir_ffract(b, nir_fadd_imm(b, s, -0.5f));
 }
@@ -906,8 +927,7 @@ ge8320_border_axis_weight(nir_builder *b, nir_def *coord, nir_def *extent,
 {
    nir_def *one = nir_imm_float(b, 1.0f);
    nir_def *zero = nir_imm_float(b, 0.0f);
-   nir_def *scale = nir_bcsel(b, normalized, nir_u2f32(b, extent), one);
-   nir_def *s = nir_fmul(b, coord, scale);
+   nir_def *s = ge8320_texel_coord(b, coord, extent, normalized);
    nir_def *is_border =
       nir_ieq_imm(b, addr_mode, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER);
 
@@ -1004,18 +1024,12 @@ ge8320_lower_punchthrough_border(nir_builder *b, nir_def *result,
       nir_channel(b, meta, 1),
       nir_channel(b, meta, 2),
    };
-   const unsigned swiz_shift[4] = { 14, 11, 8, 5 };
    nir_def *border_comps[4];
 
    for (unsigned c = 0; c < 4; c++) {
-      nir_def *sel = nir_ubitfield_extract_imm(b, word0, swiz_shift[c], 3);
-      nir_def *value = zero;
-
-      for (unsigned k = 0; k < 3; k++) {
-         value = nir_bcsel(b, nir_ieq_imm(b, sel, k), meta_comps[k], value);
-      }
-
-      border_comps[c] = value;
+      nir_def *sel = ge8320_swizzle_selector(b, word0, c);
+      border_comps[c] = ge8320_swizzle(b, sel, meta_comps,
+                                       ARRAY_SIZE(meta_comps), zero);
    }
 
    unsigned num_comps = result->num_components;

@@ -120,10 +120,11 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    /* GE8320 has no enhanced TPU border colour table, so its compressed
     * border entry stores a raw ETC2 block.  An ETC2 RGB8A1 punchthrough block
-    * can only decode transparent texels as (0, 0, 0, 0), which cannot
-    * represent a transparent custom border colour with non-black RGB.  Pass
-    * the linear clamped RGB bits through the three reserved metadata dwords
-    * so the shader can add the missing out-of-bounds colour contribution.
+    * can only decode transparent texels as (0, 0, 0, 0), and ETC2 gather taps
+    * on border lanes lose custom border values.  Pass the linear clamped RGB
+    * bits (and quantized alpha for gather) through the sampler metadata dwords
+    * so the shader can apply additive punchthrough correction or gather lane
+    * replacement.
     */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, sampler_etc2_border_meta) &&
        pCreateInfo->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
@@ -140,14 +141,9 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
                     sampler->vk.format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
 
       if (punchthrough || gather) {
-         union {
-            float f;
-            uint32_t u;
-         } mr = { .f = r }, mg = { .f = g }, mb = { .f = b };
-
-         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_R] = mr.u;
-         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_G] = mg.u;
-         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_B] = mb.u;
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_R] = fui(r);
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_G] = fui(g);
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_B] = fui(b);
          if (punchthrough)
             sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] |=
                PCO_SAMPLER_BORDER_PUNCHTHROUGH;
