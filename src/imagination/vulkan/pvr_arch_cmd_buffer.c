@@ -3519,6 +3519,7 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_renderpass_hwsetup_render *hw_render =
       pvr_arch_pass_info_get_hw_render(info, hw_render_idx);
    VkImageAspectFlags image_aspect;
+   VkImageAspectFlags format_aspects;
    const struct pvr_image *image;
    struct pvr_image_view *iview;
    VkFormat vk_format;
@@ -3538,24 +3539,17 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
    image = pvr_image_view_get_image(iview);
    vk_format = image->vk.format;
 
+   format_aspects = vk_format_aspects(vk_format);
+   image_aspect = format_aspects;
+
    if (is_depth_stencil) {
-      bool stencil_clear;
-      bool depth_clear;
-      bool is_stencil;
-      bool is_depth;
-
       assert(index == 0);
-
-      depth_clear = hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR;
-      stencil_clear = hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR;
-      is_stencil = vk_format_has_stencil(vk_format);
-      is_depth = vk_format_has_depth(vk_format);
-
-      /* Attempt to clear the ds attachment. Do not erroneously discard an
-       * attachment that has no depth clear but has a stencil attachment.
-       */
-      /* if not (a ∧ c) ∨ (b ∧ d) */
-      if (!((is_depth && depth_clear) || (is_stencil && stencil_clear)))
+      image_aspect &= VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (hw_render->depth_init != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         image_aspect &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (hw_render->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         image_aspect &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (image_aspect == VK_IMAGE_ASPECT_NONE)
          return;
    } else if (hw_render->color_init[index].op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
       return;
@@ -3579,18 +3573,7 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
       return;
    }
 
-   image_aspect = vk_format_aspects(vk_format);
-   assert((image_aspect & ~dsc_aspect_flags) == 0);
-
-   if (image_aspect & VK_IMAGE_ASPECT_DEPTH_BIT &&
-       hw_render->depth_init != VK_ATTACHMENT_LOAD_OP_CLEAR) {
-      image_aspect &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
-   }
-
-   if (image_aspect & VK_IMAGE_ASPECT_STENCIL_BIT &&
-       hw_render->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR) {
-      image_aspect &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
-   }
+   assert((format_aspects & ~dsc_aspect_flags) == 0);
 
    if (image_aspect != VK_IMAGE_ASPECT_NONE && !resume_render) {
       VkClearAttachment clear_attachment = {
