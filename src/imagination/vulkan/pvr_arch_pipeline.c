@@ -3217,6 +3217,24 @@ pvr_graphics_pipeline_cache_lookup(struct vk_pipeline_cache *const cache,
 }
 
 static VkResult
+pvr_graphics_pipeline_upload_vertex_attribs(
+   struct pvr_device *device,
+   const VkAllocationCallbacks *allocator,
+   const VkGraphicsPipelineCreateInfo *info,
+   const struct vk_graphics_pipeline_state *state,
+   struct pvr_graphics_pipeline *pipeline)
+{
+   struct pvr_pds_vertex_dma descriptions[PVR_MAX_VERTEX_ATTRIB_DMAS];
+   uint32_t count = 0;
+
+   pvr_graphics_pipeline_setup_vertex_dma(pipeline, info->pVertexInputState,
+                                          state->vi, descriptions, &count);
+   return pvr_pds_vertex_attrib_programs_create_and_upload(
+      device, allocator, &pipeline->vs_data, descriptions, count,
+      &pipeline->shader_state.vertex.pds_attrib_programs);
+}
+
+static VkResult
 pvr_graphics_pipeline_apply_cache_entry(
    struct pvr_device *const device,
    const VkGraphicsPipelineCreateInfo *const pCreateInfo,
@@ -3229,9 +3247,6 @@ pvr_graphics_pipeline_apply_cache_entry(
       &gfx_pipeline->shader_state.vertex;
    struct pvr_fragment_shader_state *const fragment_state =
       &gfx_pipeline->shader_state.fragment;
-   struct pvr_pds_vertex_dma
-      vtx_dma_descriptions[PVR_MAX_VERTEX_ATTRIB_DMAS];
-   uint32_t vtx_dma_count = 0;
    const bool capture_stats =
       pvr_pipeline_create_captures_stats(gfx_pipeline->base.pipeline_flags);
    VkResult result;
@@ -3277,19 +3292,11 @@ pvr_graphics_pipeline_apply_cache_entry(
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   pvr_graphics_pipeline_setup_vertex_dma(gfx_pipeline,
-                                          pCreateInfo->pVertexInputState,
-                                          state->vi,
-                                          vtx_dma_descriptions,
-                                          &vtx_dma_count);
-
-   return pvr_pds_vertex_attrib_programs_create_and_upload(
-      device,
-      allocator,
-      &gfx_pipeline->vs_data,
-      vtx_dma_descriptions,
-      vtx_dma_count,
-      &vertex_state->pds_attrib_programs);
+   return pvr_graphics_pipeline_upload_vertex_attribs(device,
+                                                      allocator,
+                                                      pCreateInfo,
+                                                      state,
+                                                      gfx_pipeline);
 }
 
 /* Compiles and uploads shaders and PDS programs. */
@@ -3366,8 +3373,6 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    pco_shader **fs = &pco_shaders[MESA_SHADER_FRAGMENT];
    void *shader_mem_ctx = ralloc_context(NULL);
 
-   struct pvr_pds_vertex_dma vtx_dma_descriptions[PVR_MAX_VERTEX_ATTRIB_DMAS];
-   uint32_t vtx_dma_count = 0;
    bool build_fs_passthrough = false;
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
@@ -3386,7 +3391,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                          shader_mem_ctx,
                                          &nir_shaders[stage]);
       if (result != VK_SUCCESS)
-         goto err_cleanup;
+         goto cleanup;
 
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
@@ -3442,7 +3447,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                           state,
                                           &mrt_setup);
       if (result != VK_SUCCESS)
-         goto err_cleanup;
+         goto cleanup;
 
       const struct lower_ycbcr_state ycbcr_state = {
          .set_layout_count = layout->set_count,
@@ -3477,7 +3482,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                            shader_mem_ctx);
       if (!*pco) {
          result = VK_ERROR_INITIALIZATION_FAILED;
-         goto err_cleanup;
+         goto cleanup;
       }
 
       pco_process_ir(pco_ctx, *pco);
@@ -3487,14 +3492,14 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    if (!pvr_stage_payload_init(&device->vk, &vs_payload,
                                pco_shader_data(*vs), *vs, true)) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_cleanup;
+      goto cleanup;
    }
 
    if (*fs &&
        !pvr_stage_payload_init(&device->vk, &fs_payload,
                                pco_shader_data(*fs), *fs, false)) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_cleanup;
+      goto cleanup;
    }
 
    const bool capture_stats =
@@ -3511,7 +3516,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                        &gfx_pipeline->vs_stats,
                                        &vertex_state->shader_bo);
    if (result != VK_SUCCESS)
-      goto err_cleanup;
+      goto cleanup;
 
    vertex_state->stage_state.pds_temps_count = ~0;
 
@@ -3522,7 +3527,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
    result = pvr_pipeline_xfb_shader_state_init(device, gfx_pipeline, allocator);
    if (result != VK_SUCCESS)
-      goto err_cleanup;
+      goto cleanup;
 
    if (*fs) {
       result = pvr_pipeline_install_stage(device,
@@ -3534,7 +3539,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                           &gfx_pipeline->fs_stats,
                                           &fragment_state->shader_bo);
       if (result != VK_SUCCESS)
-         goto err_cleanup;
+         goto cleanup;
 
       pvr_fragment_state_metadata_init(fragment_state, &fs_payload.data);
       fragment_state->is_passthrough = build_fs_passthrough;
@@ -3549,27 +3554,18 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          nir_shaders[MESA_SHADER_FRAGMENT]);
    }
 
-   pvr_graphics_pipeline_setup_vertex_dma(gfx_pipeline,
-                                          pCreateInfo->pVertexInputState,
-                                          state->vi,
-                                          vtx_dma_descriptions,
-                                          &vtx_dma_count);
-
-   result = pvr_pds_vertex_attrib_programs_create_and_upload(
-      device,
-      allocator,
-      &gfx_pipeline->vs_data,
-      vtx_dma_descriptions,
-      vtx_dma_count,
-      &vertex_state->pds_attrib_programs);
+   result = pvr_graphics_pipeline_upload_vertex_attribs(device,
+                                                        allocator,
+                                                        pCreateInfo,
+                                                        state,
+                                                        gfx_pipeline);
    if (result != VK_SUCCESS)
-      goto err_cleanup;
+      goto cleanup;
 
    /* FIXME: When the temp_buffer_total_size is non-zero we need to allocate a
     * scratch buffer for both vertex and fragment stage.
     * Figure out the best place to do this.
     */
-   /* assert(pvr_pds_descriptor_program_variables.temp_buff_total_size == 0); */
    /* TODO: Implement spilling with the above. */
 
    if (cacheable) {
@@ -3582,17 +3578,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                          *fs != NULL);
    }
 
-   pvr_pipeline_destroy_shader_data(&shader_data[MESA_SHADER_VERTEX], true);
-   pvr_pipeline_destroy_shader_data(&shader_data[MESA_SHADER_FRAGMENT], false);
-   pvr_stage_payload_fini(&device->vk, &vs_payload, true);
-   pvr_stage_payload_fini(&device->vk, &fs_payload, false);
-   ralloc_free(shader_mem_ctx);
-   if (!pCreateInfo->renderPass)
-      pvr_arch_destroy_mrt_setup(device, &mrt_setup);
-
-   return VK_SUCCESS;
-
-err_cleanup:
+cleanup:
    pvr_pipeline_destroy_shader_data(&shader_data[MESA_SHADER_VERTEX], true);
    pvr_pipeline_destroy_shader_data(&shader_data[MESA_SHADER_FRAGMENT], false);
    pvr_stage_payload_fini(&device->vk, &vs_payload, true);
