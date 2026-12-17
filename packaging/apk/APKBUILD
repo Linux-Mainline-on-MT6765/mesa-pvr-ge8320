@@ -8,7 +8,17 @@ url="https://www.mesa3d.org"
 arch="aarch64"
 license="MIT AND SGI-B-2.0 AND BSL-1.0"
 depends="
+	elfutils-libelf
+	eudev-libs
+	expat
+	libdrm
+	libgcc
+	libstdc++
 	vulkan-loader
+	wayland-libs-client
+	wayland-libs-server
+	zlib
+	zstd
 	"
 makedepends="
 	bison
@@ -52,23 +62,28 @@ replaces="
 	mesa-vulkan-powervr
 	"
 subpackages="$pkgname-dev"
-options="!check"
+options="!check !tracedeps"
 source=""
 builddir="${MESA_SRC_DIR:-$startdir/../..}"
 
 build() {
 	cd "$builddir"
 
+	local _cross_args=""
+	if [ -n "${MESON_CROSS_FILE:-}" ]; then
+		_cross_args="--cross-file $MESON_CROSS_FILE"
+	fi
+
 	local _clc_args
 	if command -v mesa_clc >/dev/null 2>&1 && command -v vtn_bindgen2 >/dev/null 2>&1; then
 		_clc_args="-Dmesa-clc=system -Dllvm=disabled"
 	else
-		# mesa_clc + vtn_bindgen2 are build-time only tools; LLVM is not linked at runtime
 		_clc_args="-Dllvm=enabled -Dshared-llvm=enabled"
 	fi
 
 	rm -rf "$srcdir/build"
 	meson setup "$srcdir/build" \
+		$_cross_args \
 		--prefix=/usr \
 		--sysconfdir=/etc \
 		--mandir=/usr/share/man \
@@ -98,4 +113,9 @@ check() {
 
 package() {
 	DESTDIR="$pkgdir" meson install --no-rebuild -C "$srcdir/build"
+
+	# Alpine abuild rejects "-devel" in pkg-config Version fields
+	if [ -d "$pkgdir/usr/lib/pkgconfig" ]; then
+		sed -i 's/^\(Version: .*\)-devel$/\1/' "$pkgdir"/usr/lib/pkgconfig/*.pc
+	fi
 }
