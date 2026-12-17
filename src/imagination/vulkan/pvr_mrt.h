@@ -182,6 +182,17 @@ VkResult PVR_PER_ARCH(mrt_setup_partial_init)(
 
 #   define pvr_arch_mrt_setup_partial_init PVR_PER_ARCH(mrt_setup_partial_init)
 
+/* Expands a packed MRT setup into an attachment-indexed array, leaving
+ * VK_ATTACHMENT_UNUSED slots zero-initialized.
+ */
+VkResult PVR_PER_ARCH(mrt_setup_expand)(struct pvr_device *device,
+                                        struct usc_mrt_setup *expanded,
+                                        const struct usc_mrt_setup *packed,
+                                        uint32_t count,
+                                        const uint32_t *attachment_map);
+
+#   define pvr_arch_mrt_setup_expand PVR_PER_ARCH(mrt_setup_expand)
+
 VkResult PVR_PER_ARCH(init_usc_mrt_setup)(
    struct pvr_device *device,
    uint32_t attachment_count,

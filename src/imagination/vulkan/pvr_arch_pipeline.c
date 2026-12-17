@@ -3341,23 +3341,14 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (result != VK_SUCCESS)
          return result;
 
-      result =
-         pvr_arch_mrt_setup_partial_init(device,
+      result = pvr_arch_mrt_setup_expand(device,
                                          &mrt_setup,
+                                         &mrt_setup_tmp,
                                          rp->color_attachment_count,
-                                         mrt_setup_tmp.num_output_regs,
-                                         mrt_setup_tmp.num_tile_buffers);
+                                         mrt_attachment_map);
       if (result != VK_SUCCESS) {
          pvr_arch_destroy_mrt_setup(device, &mrt_setup_tmp);
          return result;
-      }
-
-      for (uint32_t i = 0; i < rp->color_attachment_count; i++) {
-         if (mrt_attachment_map[i] != VK_ATTACHMENT_UNUSED) {
-            memcpy(&mrt_setup.mrt_resources[i],
-                   &mrt_setup_tmp.mrt_resources[mrt_attachment_map[i]],
-                   sizeof(mrt_setup_tmp.mrt_resources[0]));
-         }
       }
 
       pvr_arch_destroy_mrt_setup(device, &mrt_setup_tmp);

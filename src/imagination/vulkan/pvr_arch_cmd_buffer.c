@@ -4484,29 +4484,15 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
    dr_info->hw_render.tile_buffers_count = mrt_setup.num_tile_buffers;
    dr_info->hw_render.output_regs_count = mrt_setup.num_output_regs;
 
-   result =
-      pvr_arch_mrt_setup_partial_init(cmd_buffer->device,
+   result = pvr_arch_mrt_setup_expand(device,
                                       dr_info->mrt_setup,
+                                      &mrt_setup,
                                       pRenderingInfo->colorAttachmentCount,
-                                      dr_info->hw_render.output_regs_count,
-                                      dr_info->hw_render.tile_buffers_count);
+                                      mrt_attachment_map);
    if (result != VK_SUCCESS) {
       pvr_arch_destroy_mrt_setup(device, &mrt_setup);
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto err_free_hw_render_eot_surface;
-   }
-
-   /* We fully initialised only a mrt_count number of render targets,
-    * now scatter gather them over the whole number of attachments.
-    * This is necessary because render targets are attachment-indexed
-    * throughout the driver.
-    */
-   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
-      if (mrt_attachment_map[i] != VK_ATTACHMENT_UNUSED) {
-         memcpy(&dr_info->mrt_setup->mrt_resources[i],
-                &mrt_setup.mrt_resources[mrt_attachment_map[i]],
-                sizeof(mrt_setup.mrt_resources[0]));
-      }
    }
 
    result =
@@ -5258,29 +5244,15 @@ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
       goto err_free_attachments;
    }
 
-   result =
-      pvr_arch_mrt_setup_partial_init(cmd_buffer->device,
+   result = pvr_arch_mrt_setup_expand(device,
                                       dr_info->mrt_setup,
+                                      &mrt_setup,
                                       inheritance_info->colorAttachmentCount,
-                                      mrt_setup.num_output_regs,
-                                      mrt_setup.num_tile_buffers);
+                                      mrt_attachment_map);
    if (result != VK_SUCCESS) {
       pvr_arch_destroy_mrt_setup(device, &mrt_setup);
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto err_free_attachments;
-   }
-
-   /* We fully initialised only a mrt_count number of render targets,
-    * now scatter gather them over the whole number of attachments.
-    * This is necessary because render targets are attachment-indexed
-    * throughout the driver.
-    */
-   for (uint32_t i = 0; i < inheritance_info->colorAttachmentCount; i++) {
-      if (mrt_attachment_map[i] != VK_ATTACHMENT_UNUSED) {
-         memcpy(&dr_info->mrt_setup->mrt_resources[i],
-                &mrt_setup.mrt_resources[mrt_attachment_map[i]],
-                sizeof(mrt_setup.mrt_resources[0]));
-      }
    }
 
    pvr_arch_destroy_mrt_setup(device, &mrt_setup);

@@ -233,6 +233,29 @@ pvr_arch_mrt_setup_partial_init(struct pvr_device *const device,
 }
 
 VkResult
+pvr_arch_mrt_setup_expand(struct pvr_device *device,
+                          struct usc_mrt_setup *expanded,
+                          const struct usc_mrt_setup *packed,
+                          uint32_t count,
+                          const uint32_t *attachment_map)
+{
+   VkResult result = pvr_arch_mrt_setup_partial_init(device,
+                                                     expanded,
+                                                     count,
+                                                     packed->num_output_regs,
+                                                     packed->num_tile_buffers);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (uint32_t i = 0; i < count; i++) {
+      if (attachment_map[i] != VK_ATTACHMENT_UNUSED)
+         expanded->mrt_resources[i] = packed->mrt_resources[attachment_map[i]];
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult
 pvr_arch_init_usc_mrt_setup(struct pvr_device *device,
                             uint32_t attachment_count,
                             const VkFormat attachment_formats[attachment_count],
