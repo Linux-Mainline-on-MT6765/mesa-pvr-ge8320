@@ -8223,8 +8223,8 @@ emit_deferred_dbsc:
 
          cmd = (struct pvr_deferred_cs_command){
             .type = PVR_DEFERRED_CS_COMMAND_TYPE_DBSC,
+            .state = ppp_state->depthbias_scissor_indices,
             .dbsc = {
-               .state = ppp_state->depthbias_scissor_indices,
                .control_stream = control_stream,
                .vdm_state_offset = vdm_state_offset,
             },
@@ -8232,8 +8232,8 @@ emit_deferred_dbsc:
       } else {
          cmd = (struct pvr_deferred_cs_command){
             .type = PVR_DEFERRED_CS_COMMAND_TYPE_DBSC2,
+            .state = ppp_state->depthbias_scissor_indices,
             .dbsc2 = {
-               .state = ppp_state->depthbias_scissor_indices,
                .ppp_cs_bo = pvr_bo,
                .patch_offset = dbsc_patching_offset,
             },
@@ -9623,18 +9623,20 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    util_dynarray_foreach (&sec_cmd_buffer->deferred_csb_commands,
                           struct pvr_deferred_cs_command,
                           cmd) {
+      const uint64_t scissor_rebased =
+         (uint64_t)prim_scissor_elems + cmd->state.scissor_index;
+      const uint64_t db_rebased = cmd->state.depth_bias_active ?
+         (uint64_t)prim_db_elems + cmd->state.depthbias_index : 0;
+      if (scissor_rebased > UINT16_MAX || db_rebased > UINT16_MAX) {
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer,
+                                                  VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      const uint32_t scissor_idx = scissor_rebased;
+      const uint32_t db_idx = db_rebased;
+
       switch (cmd->type) {
       case PVR_DEFERRED_CS_COMMAND_TYPE_DBSC: {
-         const uint32_t scissor_idx =
-            prim_scissor_elems + cmd->dbsc.state.scissor_index;
-         const uint32_t db_idx =
-            cmd->dbsc.state.depth_bias_active ?
-               prim_db_elems + cmd->dbsc.state.depthbias_index : 0;
-         if (scissor_idx > UINT16_MAX || db_idx > UINT16_MAX) {
-            return pvr_cmd_buffer_set_error_unwarned(
-               cmd_buffer,
-               VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
          const uint32_t num_dwords =
             pvr_cmd_length(TA_STATE_HEADER) + pvr_cmd_length(TA_STATE_ISPDBSC);
          struct pvr_suballoc_bo *suballoc_bo;
@@ -9675,17 +9677,6 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       }
 
       case PVR_DEFERRED_CS_COMMAND_TYPE_DBSC2: {
-         const uint32_t scissor_idx =
-            prim_scissor_elems + cmd->dbsc2.state.scissor_index;
-         const uint32_t db_idx =
-            cmd->dbsc2.state.depth_bias_active ?
-               prim_db_elems + cmd->dbsc2.state.depthbias_index : 0;
-         if (scissor_idx > UINT16_MAX || db_idx > UINT16_MAX) {
-            return pvr_cmd_buffer_set_error_unwarned(
-               cmd_buffer,
-               VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-
          uint32_t *const addr =
             (uint32_t *)pvr_bo_suballoc_get_map_addr(cmd->dbsc2.ppp_cs_bo) +
             cmd->dbsc2.patch_offset;
@@ -9702,7 +9693,6 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       default:
          UNREACHABLE("Invalid deferred control stream command type.");
-         break;
       }
    }
 

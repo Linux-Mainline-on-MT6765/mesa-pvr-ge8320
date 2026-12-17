@@ -407,17 +407,14 @@ struct pvr_ppp_state {
  */
 struct pvr_deferred_cs_command {
    enum pvr_deferred_cs_command_type type;
+   struct pvr_ppp_dbsc state;
    union {
       struct {
-         struct pvr_ppp_dbsc state;
-
          struct pvr_csb *control_stream;
          size_t vdm_state_offset;
       } dbsc;
 
       struct {
-         struct pvr_ppp_dbsc state;
-
          struct pvr_suballoc_bo *ppp_cs_bo;
          uint32_t patch_offset;
       } dbsc2;
