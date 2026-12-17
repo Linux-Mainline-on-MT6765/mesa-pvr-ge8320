@@ -179,6 +179,7 @@ else
 			apk --root /sysroot-aarch64 --arch aarch64 --initdb --no-cache --no-scripts --allow-untrusted add \
 				musl-dev g++ gcc linux-headers \
 				libdrm-dev wayland-dev wayland-protocols \
+				libx11-dev libxcb-dev libxext-dev libxrandr-dev libxshmfence-dev libxxf86vm-dev xorgproto \
 				zlib-dev zstd-dev expat-dev elfutils-dev eudev-dev \
 				vulkan-loader-dev glslang-dev spirv-tools-dev
 
@@ -254,6 +255,8 @@ EOF
 				export PATH=\"/usr/local/bin:\$PATH\"
 				cd /tmp/apkbuild
 				export CARCH=aarch64
+				export CHOST=aarch64-alpine-linux-musl
+				export CBUILDROOT=/sysroot-aarch64
 				export CROSS_COMPILE=aarch64-alpine-linux-musl-
 				export MESON_CROSS_FILE=/tmp/cross-aarch64.ini
 				export MESA_SRC_DIR=/src

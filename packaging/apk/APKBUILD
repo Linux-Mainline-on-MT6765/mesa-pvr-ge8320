@@ -30,6 +30,12 @@ makedepends="
 	glslang-dev
 	libclc-dev
 	libdrm-dev
+	libx11-dev
+	libxcb-dev
+	libxext-dev
+	libxrandr-dev
+	libxshmfence-dev
+	libxxf86vm-dev
 	llvm-dev
 	meson
 	ninja
@@ -42,6 +48,7 @@ makedepends="
 	vulkan-loader-dev
 	wayland-dev
 	wayland-protocols
+	xorgproto
 	zlib-dev
 	zstd-dev
 	"
@@ -50,6 +57,7 @@ provides="
 	mesa-dri-gallium=$pkgver-r$pkgrel
 	mesa-egl=$pkgver-r$pkgrel
 	mesa-gbm=$pkgver-r$pkgrel
+	mesa-gl=$pkgver-r$pkgrel
 	mesa-gles=$pkgver-r$pkgrel
 	mesa-vulkan-powervr=$pkgver-r$pkgrel
 	"
@@ -58,11 +66,12 @@ replaces="
 	mesa-dri-gallium
 	mesa-egl
 	mesa-gbm
+	mesa-gl
 	mesa-gles
 	mesa-vulkan-powervr
 	"
 subpackages="$pkgname-dev"
-options="!check !tracedeps"
+options="!check"
 source=""
 builddir="${MESA_SRC_DIR:-$startdir/../..}"
 
@@ -72,6 +81,7 @@ build() {
 	local _cross_args=""
 	if [ -n "${MESON_CROSS_FILE:-}" ]; then
 		_cross_args="--cross-file $MESON_CROSS_FILE"
+		unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_PATH
 	fi
 
 	local _clc_args
@@ -93,14 +103,14 @@ build() {
 		--localstatedir=/var \
 		-Dvulkan-drivers=imagination \
 		-Dgallium-drivers=zink \
-		-Dplatforms=wayland \
+		-Dplatforms=wayland,x11 \
 		-Degl=enabled \
 		-Dgbm=enabled \
 		-Dgles1=enabled \
 		-Dgles2=enabled \
 		-Dopengl=true \
 		-Dglvnd=disabled \
-		-Dglx=disabled \
+		-Dglx=dri \
 		-Dvalgrind=disabled \
 		-Dlibunwind=disabled \
 		-Dbuild-tests=false \
