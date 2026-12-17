@@ -101,18 +101,23 @@ struct usc_mrt_setup {
  */
 #define PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS (PVR_MAX_COLOR_ATTACHMENTS * 2)
 
-struct pvr_load_op {
-   bool is_hw_object;
-
+/* Immutable compiled/uploaded load-op shader resources. Shared by device-local
+ * cache entries; uncached fallbacks transfer the same payload into the
+ * per-render load operation so the generated resources are reused.
+ */
+struct pvr_load_op_program {
    struct pvr_suballoc_bo *usc_frag_prog_bo;
-   uint32_t const_shareds_count;
-   uint32_t shareds_count;
-   uint32_t num_tile_buffers;
-
    struct pvr_pds_upload pds_frag_prog;
 
-   struct pvr_pds_upload pds_tex_state_prog;
+   uint32_t shareds_count;
+   uint32_t num_tile_buffers;
    uint32_t temps_count;
+};
+
+struct pvr_load_op {
+   bool is_hw_object;
+   bool owns_shader_resources;
+   struct pvr_load_op_program program;
 
    union {
       const struct pvr_renderpass_hwsetup_render *hw_render;
@@ -141,17 +146,14 @@ struct pvr_load_op {
       const struct usc_mrt_setup *mrt_setup;
    } clears_loads_state;
 
-   uint32_t view_indices[PVR_MAX_MULTIVIEW];
-
-   uint32_t view_count;
+   /* Views using this immutable program; each view still uploads its data. */
+   uint32_t view_mask;
 };
 
 struct pvr_load_op_state {
    uint32_t load_op_count;
 
-   /* Load op array indexed by HW render view (not by the index in the view
-    * mask).
-    */
+   /* One load program per distinct set of load and clear operations. */
    struct pvr_load_op *load_ops;
 };
 
@@ -181,6 +183,17 @@ VkResult PVR_PER_ARCH(mrt_setup_partial_init)(
    uint32_t num_tile_buffers);
 
 #   define pvr_arch_mrt_setup_partial_init PVR_PER_ARCH(mrt_setup_partial_init)
+
+/* Expands a packed MRT setup into an attachment-indexed array, leaving
+ * VK_ATTACHMENT_UNUSED slots zero-initialized.
+ */
+VkResult PVR_PER_ARCH(mrt_setup_expand)(struct pvr_device *device,
+                                        struct usc_mrt_setup *expanded,
+                                        const struct usc_mrt_setup *packed,
+                                        uint32_t count,
+                                        const uint32_t *attachment_map);
+
+#   define pvr_arch_mrt_setup_expand PVR_PER_ARCH(mrt_setup_expand)
 
 VkResult PVR_PER_ARCH(init_usc_mrt_setup)(
    struct pvr_device *device,
@@ -217,18 +230,31 @@ VkResult
 #   define pvr_arch_load_op_shader_generate \
       PVR_PER_ARCH(load_op_shader_generate)
 
+void PVR_PER_ARCH(load_op_fini)(struct pvr_load_op *load_op);
+
+#   define pvr_arch_load_op_fini PVR_PER_ARCH(load_op_fini)
+
+VkResult PVR_PER_ARCH(mrt_load_op_program_init)(struct pvr_device *device,
+                                                struct pvr_load_op *load_op);
+
+#   define pvr_arch_mrt_load_op_program_init \
+      PVR_PER_ARCH(mrt_load_op_program_init)
+
 VkResult PVR_PER_ARCH(mrt_load_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
-                                          const VkAllocationCallbacks *alloc,
                                           struct pvr_load_op_state **state);
 
 #   define pvr_arch_mrt_load_ops_setup PVR_PER_ARCH(mrt_load_ops_setup)
 
 void PVR_PER_ARCH(mrt_load_op_state_cleanup)(const struct pvr_device *device,
-                                             const VkAllocationCallbacks *alloc,
                                              struct pvr_load_op_state *state);
 
 #   define pvr_arch_mrt_load_op_state_cleanup \
       PVR_PER_ARCH(mrt_load_op_state_cleanup)
+
+void PVR_PER_ARCH(mrt_load_op_cache_fini)(struct pvr_device *device);
+
+#   define pvr_arch_mrt_load_op_cache_fini \
+      PVR_PER_ARCH(mrt_load_op_cache_fini)
 
 #endif /* PVR_PER_ARCH */
 

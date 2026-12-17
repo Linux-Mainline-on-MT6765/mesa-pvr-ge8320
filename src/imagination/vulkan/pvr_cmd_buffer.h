@@ -131,6 +131,9 @@ struct pvr_color_attachment_output_map {
 };
 
 struct pvr_dynamic_render_info {
+   /* Number of command-buffer owners referencing this render instance. */
+   uint32_t ref_count;
+
    /* Inputs */
    struct pvr_render_pass_attachment *attachments;
    uint32_t attachment_count;
@@ -149,7 +152,7 @@ struct pvr_sub_cmd_gfx {
    struct pvr_renderpass_hwsetup_render *hw_render;
    uint32_t attachment_count;
 
-   const struct pvr_render_state *rstate;
+   struct pvr_render_state *rstate;
 
    struct pvr_render_job job;
 
@@ -430,10 +433,19 @@ struct pvr_cmd_buffer_draw_state {
 
 struct pvr_push_constants {
    uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE];
+   BITSET_DECLARE(epoch_defined, PVR_MAX_PUSH_CONSTANTS_SIZE / 4);
+   VkPipelineLayout last_layout;
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;
 };
+
+static inline void
+pvr_reset_push_const_epoch(struct pvr_push_constants *push_consts)
+{
+   BITSET_ZERO(push_consts->epoch_defined);
+   push_consts->last_layout = VK_NULL_HANDLE;
+}
 
 struct pvr_xfb_binding {
    pvr_dev_addr_t buffer_addr;
@@ -470,6 +482,8 @@ struct pvr_cmd_buffer_xfb_state {
    struct pvr_query_pool *pool;
 };
 
+static_assert(PVR_MAX_DESCRIPTOR_SETS <= 32, "descriptor set mask is too small");
+
 struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
@@ -498,6 +512,7 @@ struct pvr_cmd_buffer_state {
    uint32_t barriers_needed[PVR_NUM_SYNC_PIPELINE_STAGES];
 
    struct pvr_descriptor_state gfx_desc_state;
+   uint32_t gfx_changed_set_mask;
    struct pvr_descriptor_state compute_desc_state;
 
    struct pvr_push_constants push_consts[PVR_STAGE_ALLOCATION_COUNT];

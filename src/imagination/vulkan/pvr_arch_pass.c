@@ -52,6 +52,9 @@ static inline bool pvr_subpass_has_msaa_input_attachment(
    for (uint32_t i = 0; i < subpass->input_count; i++) {
       const uint32_t attachment = subpass->input_attachments[i].attachment_idx;
 
+      if (attachment == VK_ATTACHMENT_UNUSED)
+         continue;
+
       if (pCreateInfo->pAttachments[attachment].samples > 1)
          return true;
    }
@@ -63,66 +66,61 @@ static bool pvr_is_subpass_initops_flush_needed(
    const struct pvr_render_pass *pass,
    const struct pvr_renderpass_hwsetup_render *hw_render)
 {
-   struct pvr_render_subpass *subpass = &pass->subpasses[0];
-   uint32_t render_loadop_mask = 0;
-   uint32_t color_attachment_mask;
-
-   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
-      VkAttachmentLoadOp op = hw_render->color_init[i].op;
-      if (op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-          op != VK_ATTACHMENT_LOAD_OP_NONE) {
-         render_loadop_mask |= (1 << hw_render->color_init[i].index);
-      }
-   }
-
-   /* If there are no load ops then there's nothing to flush. */
-   if (render_loadop_mask == 0)
+   if (!hw_render->color_init_count)
       return false;
 
-   /* If the first subpass has any input attachments, they need to be
-    * initialized with the result of the load op. Since the input attachment
-    * may be read from fragments with an opaque pass type, the load ops must be
-    * flushed or else they would be obscured and eliminated by HSR.
-    */
-   if (subpass->input_count != 0)
-      return true;
+   const struct pvr_render_subpass *subpass =
+      &pass->subpasses[hw_render->subpasses[0].index];
 
-   color_attachment_mask = 0;
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      const struct pvr_renderpass_colorinit *init = &hw_render->color_init[i];
 
-   for (uint32_t i = 0; i < subpass->color_count; i++) {
-      const uint32_t color_idx = subpass->color_attachments[i];
+      if (init->op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+          init->op != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
 
-      if (color_idx != VK_ATTACHMENT_UNUSED)
-         color_attachment_mask |= (1 << pass->attachments[color_idx].index);
+      /* Input attachments can be read by opaque fragments. Keep the
+       * load-op results separate so they aren't discarded by HSR.
+       */
+      if (subpass->input_count)
+         return true;
+
+      /* A load or clear can share the first user pass only when its
+       * attachment is written by that subpass. Attachment indices are
+       * render-pass-wide; the number of MRT slots does not bound them.
+       */
+      bool is_written = false;
+      for (uint32_t j = 0; j < subpass->color_count; j++) {
+         if (subpass->color_attachments[j] == init->index) {
+            is_written = true;
+            break;
+         }
+      }
+
+      if (!is_written)
+         return true;
    }
 
-   /* If the first subpass does not write to all attachments which have a load
-    * op then the load ops need to be flushed to ensure they don't get obscured
-    * and removed by HSR.
-    */
-   return (render_loadop_mask & color_attachment_mask) != render_loadop_mask;
+   return false;
 }
 
-static void
-pvr_init_subpass_isp_userpass(struct pvr_renderpass_hwsetup *hw_setup,
-                              struct pvr_render_pass *pass,
-                              struct pvr_render_subpass *subpasses)
+static void pvr_init_subpass_isp_userpass(struct pvr_render_pass *pass)
 {
-   uint32_t subpass_idx = 0;
+   const struct pvr_renderpass_hwsetup *hw_setup = pass->hw_setup;
 
    for (uint32_t i = 0; i < hw_setup->render_count; i++) {
-      struct pvr_renderpass_hwsetup_render *hw_render = &hw_setup->renders[i];
+      const struct pvr_renderpass_hwsetup_render *hw_render =
+         &hw_setup->renders[i];
       const uint32_t initial_isp_userpass =
          (uint32_t)pvr_is_subpass_initops_flush_needed(pass, hw_render);
 
       for (uint32_t j = 0; j < hw_render->subpass_count; j++) {
-         subpasses[subpass_idx].isp_userpass =
+         const uint32_t index = hw_render->subpasses[j].index;
+
+         pass->subpasses[index].isp_userpass =
             (j + initial_isp_userpass) & ROGUE_CR_ISP_CTL_UPASS_START_SIZE_MAX;
-         subpass_idx++;
       }
    }
-
-   assert(subpass_idx == pass->subpass_count);
 }
 
 static inline bool pvr_has_output_register_writes(
@@ -193,6 +191,9 @@ pvr_subpass_load_op_init(struct pvr_device *device,
    for (uint32_t i = 0; i < subpass->color_count; i++) {
       const uint32_t attachment_idx = subpass->color_attachments[i];
 
+      if (attachment_idx == VK_ATTACHMENT_UNUSED)
+         continue;
+
       assert(attachment_idx < pass->attachment_count);
       load_op->clears_loads_state.dest_vk_format[i] =
          pass->attachments[attachment_idx].vk_format;
@@ -216,11 +217,7 @@ pvr_subpass_load_op_init(struct pvr_device *device,
       return result;
    }
 
-   load_op->view_count = 0;
-   u_foreach_bit (view_idx, hw_render->view_mask) {
-      load_op->view_indices[load_op->view_count] = view_idx;
-      load_op->view_count++;
-   }
+   load_op->view_mask = hw_render->view_mask;
 
    hw_render->subpasses[hw_subpass_idx].load_op = load_op;
 
@@ -255,7 +252,7 @@ static bool pvr_render_load_op_multiview_load_should_be_clear(
    const struct pvr_per_view_attachment_first_use_info *first_use_info,
    uint32_t view_index)
 {
-   uint32_t first_use_view_index;
+   uint32_t first_subpass;
 
    if (!pass->multiview_enabled)
       return false;
@@ -266,13 +263,11 @@ static bool pvr_render_load_op_multiview_load_should_be_clear(
    if (color_init->op != VK_ATTACHMENT_LOAD_OP_LOAD)
       return false;
 
-   first_use_view_index =
-      first_use_info->first_subpass[view_index][color_init->index];
+   first_subpass = first_use_info->first_subpass[view_index][color_init->index];
 
-   /* Check that we're looking at the render where the attachment is used for
-    * the first time.
-    */
-   if (first_use_view_index != hw_render_index)
+   /* Multiple Vulkan subpasses can be merged into one hardware render. */
+   if (first_subpass == UINT32_MAX ||
+       pass->hw_setup->subpass_map[first_subpass].render != hw_render_index)
       return false;
 
    /* Check that the original load op was a clear op. */
@@ -284,9 +279,7 @@ static bool pvr_render_load_op_multiview_load_should_be_clear(
    return true;
 }
 
-static VkResult pvr_render_load_op_init(
-   struct pvr_device *device,
-   const VkAllocationCallbacks *allocator,
+static void pvr_render_load_op_init(
    struct pvr_load_op *const load_op,
    const struct pvr_render_pass *pass,
    const struct pvr_renderpass_hwsetup_render *hw_render,
@@ -327,24 +320,14 @@ static VkResult pvr_render_load_op_init(
    load_op->is_hw_object = true;
    load_op->hw_render = hw_render;
    load_op->clears_loads_state.mrt_setup = &hw_render->init_setup;
-   load_op->view_indices[0] = view_index;
-   load_op->view_count = 1;
-
-   return pvr_arch_load_op_shader_generate(device, allocator, load_op);
-}
-
-static void pvr_load_op_fini(struct pvr_load_op *load_op)
-{
-   pvr_bo_suballoc_free(load_op->pds_tex_state_prog.pvr_bo);
-   pvr_bo_suballoc_free(load_op->pds_frag_prog.pvr_bo);
-   pvr_bo_suballoc_free(load_op->usc_frag_prog_bo);
+   load_op->view_mask = BITFIELD_BIT(view_index);
 }
 
 static void pvr_load_op_destroy(struct pvr_device *device,
                                 const VkAllocationCallbacks *allocator,
                                 struct pvr_load_op *load_op)
 {
-   pvr_load_op_fini(load_op);
+   pvr_arch_load_op_fini(load_op);
    vk_free2(&device->vk.alloc, allocator, load_op);
 }
 
@@ -356,11 +339,11 @@ pvr_render_load_op_state_destroy(struct pvr_device *device,
    if (!load_op_state)
       return;
 
-   while (load_op_state->load_op_count--) {
-      const uint32_t load_op_idx = load_op_state->load_op_count;
+   while (load_op_state->load_op_count > 0) {
+      const uint32_t load_op_idx = --load_op_state->load_op_count;
       struct pvr_load_op *load_op = &load_op_state->load_ops[load_op_idx];
 
-      pvr_load_op_fini(load_op);
+      pvr_arch_load_op_fini(load_op);
    }
 
    vk_free2(&device->vk.alloc, pAllocator, load_op_state);
@@ -390,21 +373,41 @@ static VkResult pvr_render_load_op_state_create(
    load_op_state->load_ops = load_ops;
 
    u_foreach_bit (view_idx, hw_render->view_mask) {
-      struct pvr_load_op *const load_op =
-         &load_op_state->load_ops[load_op_state->load_op_count];
+      struct pvr_load_op view_load_op = { 0 };
 
-      result = pvr_render_load_op_init(device,
-                                       allocator,
-                                       load_op,
-                                       pass,
-                                       hw_render,
-                                       hw_render_index,
-                                       view_idx,
-                                       first_use_info);
+      pvr_render_load_op_init(&view_load_op,
+                              pass,
+                              hw_render,
+                              hw_render_index,
+                              view_idx,
+                              first_use_info);
+
+      /* For one hardware render, target formats and placement are common
+       * to all views. Keep separate programs only when first use changes
+       * the load or clear masks.
+       */
+      uint32_t i = 0;
+      for (; i < load_op_state->load_op_count; i++) {
+         struct pvr_load_op *existing = &load_ops[i];
+
+         if (existing->clears_loads_state.rt_load_mask ==
+                view_load_op.clears_loads_state.rt_load_mask &&
+             existing->clears_loads_state.rt_clear_mask ==
+                view_load_op.clears_loads_state.rt_clear_mask) {
+            existing->view_mask |= view_load_op.view_mask;
+            break;
+         }
+      }
+
+      if (i < load_op_state->load_op_count)
+         continue;
+
+      result =
+         pvr_arch_load_op_shader_generate(device, allocator, &view_load_op);
       if (result != VK_SUCCESS)
          goto err_load_op_state_destroy;
 
-      load_op_state->load_op_count++;
+      load_ops[load_op_state->load_op_count++] = view_load_op;
    }
 
    *load_op_state_out = load_op_state;
@@ -462,7 +465,7 @@ static VkResult pvr_per_view_attachment_first_use_info_init(
 {
    size_t alloc_size;
 
-   if (!pass->attachment_count) {
+   if (!pass->multiview_enabled || !pass->attachment_count) {
       memset(first_use_info, 0, sizeof(*first_use_info));
 
       return VK_SUCCESS;
@@ -500,11 +503,13 @@ static VkResult pvr_per_view_attachment_first_use_info_init(
       u_foreach_bit (view_idx, subpass->view_mask) {
          for (uint32_t i = 0; i < subpass->color_count; i++) {
             const uint32_t attach_idx = subpass->color_attachments[i];
+            if (attach_idx >= pass->attachment_count)
+               continue;
+
             uint32_t *first_use =
                &first_use_info->first_subpass[view_idx][attach_idx];
 
-            if (attach_idx < pass->attachment_count &&
-                *first_use == PVR_SUBPASS_INVALID) {
+            if (*first_use == PVR_SUBPASS_INVALID) {
                *first_use = subpass_idx;
             }
          }
@@ -512,11 +517,13 @@ static VkResult pvr_per_view_attachment_first_use_info_init(
          for (uint32_t i = 0; i < subpass->input_count; i++) {
             const uint32_t input_attach_idx =
                subpass->input_attachments[i].attachment_idx;
+            if (input_attach_idx >= pass->attachment_count)
+               continue;
+
             uint32_t *first_use =
                &first_use_info->first_subpass[view_idx][input_attach_idx];
 
-            if (input_attach_idx < pass->attachment_count &&
-                *first_use == PVR_SUBPASS_INVALID) {
+            if (*first_use == PVR_SUBPASS_INVALID) {
                *first_use = subpass_idx;
             }
          }
@@ -1062,7 +1069,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    if (result != VK_SUCCESS)
       goto err_free_pass;
 
-   pvr_init_subpass_isp_userpass(pass->hw_setup, pass, pass->subpasses);
+   pvr_init_subpass_isp_userpass(pass);
 
    result = pvr_render_pass_load_ops_setup(device, alloc, pass);
    if (result != VK_SUCCESS)

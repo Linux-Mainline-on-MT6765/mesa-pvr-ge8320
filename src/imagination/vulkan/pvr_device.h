@@ -205,6 +205,10 @@ struct pvr_device {
    simple_mtx_t rs_mtx;
    struct list_head render_states;
 
+   simple_mtx_t load_op_cache_mtx;
+   struct list_head load_op_cache;
+   uint32_t load_op_cache_count;
+
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
 };
@@ -268,8 +272,10 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);
 
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate);
+void pvr_rstate_ref(struct pvr_render_state *rstate);
+
+void pvr_rstate_entry_release(struct pvr_device *device,
+                              struct pvr_render_state *rstate);
 
 void pvr_render_targets_fini(struct pvr_render_target *render_targets,
                              uint32_t render_targets_count);

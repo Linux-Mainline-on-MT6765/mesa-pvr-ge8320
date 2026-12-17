@@ -33,6 +33,7 @@
 #include "pvr_instance.h"
 #include "pvr_job_render.h"
 #include "pvr_macros.h"
+#include "pvr_mrt.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
 #include "pvr_queue.h"
@@ -861,6 +862,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
 
+   simple_mtx_init(&device->load_op_cache_mtx, mtx_plain);
+   list_inithead(&device->load_op_cache);
+
    *pDevice = pvr_device_to_handle(device);
 
    return VK_SUCCESS;
@@ -943,13 +947,16 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
                              rstate,
                              &device->render_states,
                              link) {
-      pvr_render_state_cleanup(device, pAllocator, rstate);
       list_del(&rstate->link);
 
+      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
       vk_free(&device->vk.alloc, rstate);
    }
    simple_mtx_unlock(&device->rs_mtx);
    simple_mtx_destroy(&device->rs_mtx);
+
+   pvr_arch_mrt_load_op_cache_fini(device);
+   simple_mtx_destroy(&device->load_op_cache_mtx);
 
    pvr_device_dummy_rt_finish(device);
    pvr_arch_border_color_table_finish(device);
