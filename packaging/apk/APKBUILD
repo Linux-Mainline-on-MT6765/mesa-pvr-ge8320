@@ -1,0 +1,101 @@
+# Contributor: Local Build <local@localhost.localdomain>
+# Maintainer: Local Build <local@localhost.localdomain>
+pkgname=mesa-pvr-ge8320
+pkgver=27.0.0_git0
+pkgrel=0
+pkgdesc="Mesa 3D graphics library with PowerVR GE8320 (Imagination Vulkan + Zink, Wayland)"
+url="https://www.mesa3d.org"
+arch="aarch64"
+license="MIT AND SGI-B-2.0 AND BSL-1.0"
+depends="
+	vulkan-loader
+	"
+makedepends="
+	bison
+	clang-dev
+	elfutils-dev
+	eudev-dev
+	expat-dev
+	flex
+	glslang-dev
+	libclc-dev
+	libdrm-dev
+	llvm-dev
+	meson
+	ninja
+	py3-mako
+	py3-packaging
+	py3-yaml
+	python3
+	spirv-llvm-translator-dev
+	spirv-tools-dev
+	vulkan-loader-dev
+	wayland-dev
+	wayland-protocols
+	zlib-dev
+	zstd-dev
+	"
+provides="
+	mesa=$pkgver-r$pkgrel
+	mesa-dri-gallium=$pkgver-r$pkgrel
+	mesa-egl=$pkgver-r$pkgrel
+	mesa-gbm=$pkgver-r$pkgrel
+	mesa-gles=$pkgver-r$pkgrel
+	mesa-vulkan-powervr=$pkgver-r$pkgrel
+	"
+replaces="
+	mesa
+	mesa-dri-gallium
+	mesa-egl
+	mesa-gbm
+	mesa-gles
+	mesa-vulkan-powervr
+	"
+subpackages="$pkgname-dev"
+options="!check"
+source=""
+builddir="${MESA_SRC_DIR:-$startdir/../..}"
+
+build() {
+	cd "$builddir"
+
+	local _clc_args
+	if command -v mesa_clc >/dev/null 2>&1 && command -v vtn_bindgen2 >/dev/null 2>&1; then
+		_clc_args="-Dmesa-clc=system -Dllvm=disabled"
+	else
+		# mesa_clc + vtn_bindgen2 are build-time only tools; LLVM is not linked at runtime
+		_clc_args="-Dllvm=enabled -Dshared-llvm=enabled"
+	fi
+
+	rm -rf "$srcdir/build"
+	meson setup "$srcdir/build" \
+		--prefix=/usr \
+		--sysconfdir=/etc \
+		--mandir=/usr/share/man \
+		--localstatedir=/var \
+		-Dvulkan-drivers=imagination \
+		-Dgallium-drivers=zink \
+		-Dplatforms=wayland \
+		-Degl=enabled \
+		-Dgbm=enabled \
+		-Dgles1=enabled \
+		-Dgles2=enabled \
+		-Dopengl=true \
+		-Dglvnd=disabled \
+		-Dglx=disabled \
+		-Dvalgrind=disabled \
+		-Dlibunwind=disabled \
+		-Dbuild-tests=false \
+		-Dbuildtype=debugoptimized \
+		$_clc_args
+
+	ninja -C "$srcdir/build"
+}
+
+check() {
+	meson test --no-rebuild --print-errorlogs -C "$srcdir/build"
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C "$srcdir/build"
+}
