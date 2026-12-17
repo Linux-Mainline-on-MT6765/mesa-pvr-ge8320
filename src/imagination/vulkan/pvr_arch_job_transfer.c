@@ -5492,18 +5492,21 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
     * double-stride workaround or the second mapping of an unwind split. Split
     * those mappings into one background-only copy pass each.
     */
+   bool mapping_split = false;
    if (pvr_use_double_stride_background(dev_info, transfer_cmd, custom_mapping)) {
-      if (pvr_split_mapping_passes(custom_mapping)) {
-         /* Clip rects were merged across the original mappings; rebuild them
-          * per pass now that each carries a single mapping. */
-         pvr_map_clip_rects(custom_mapping);
-      }
+      mapping_split = pvr_split_mapping_passes(custom_mapping);
    } else if (PVR_HAS_FEATURE(dev_info, sipf_fast_scale_background) &&
               !custom_mapping->double_stride &&
               (custom_mapping->texel_unwind_src > 0U ||
                custom_mapping->texel_unwind_dst > 0U)) {
-      if (pvr_split_unwind_passes(custom_mapping))
-         pvr_map_clip_rects(custom_mapping);
+      mapping_split = pvr_split_unwind_passes(custom_mapping);
+   }
+
+   if (mapping_split) {
+      /* Clip rects were merged across the original mappings; rebuild them
+       * per pass now that each carries a single mapping.
+       */
+      pvr_map_clip_rects(custom_mapping);
    }
 
    return true;
