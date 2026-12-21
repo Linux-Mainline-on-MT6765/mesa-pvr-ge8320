@@ -141,9 +141,12 @@ powervr_set_vertex_buffers(struct pipe_context *pctx,
       pipe_resource_reference(&ctx->vbufs[i].buffer.resource, NULL);
 
    for (unsigned i = 0; i < num_buffers; i++) {
-      ctx->vbufs[i] = buffers[i];
+      /* Reference before assigning: assigning first would make dst == src
+       * and pipe_resource_reference() would not take a reference.
+       */
       pipe_resource_reference(&ctx->vbufs[i].buffer.resource,
                               buffers[i].buffer.resource);
+      ctx->vbufs[i] = buffers[i];
    }
 
    ctx->num_vbufs = num_buffers;
@@ -204,6 +207,13 @@ powervr_set_blend_color(struct pipe_context *pctx,
                         const struct pipe_blend_color *color)
 {
    powervr_context(pctx)->blend_color = *color;
+}
+
+static void
+powervr_set_polygon_stipple(struct pipe_context *pctx,
+                           const struct pipe_poly_stipple *stipple)
+{
+   /* Polygon stipple is not exposed by GLES; nothing to program. */
 }
 
 static void
@@ -333,11 +343,15 @@ void powervr_state_init(struct pipe_context *pctx)
    pctx->sampler_view_destroy = powervr_sampler_view_destroy;
    pctx->set_sampler_views = powervr_set_sampler_views;
 
+   pctx->resource_release = u_default_resource_release;
+   pctx->sampler_view_release = u_default_sampler_view_release;
+
    pctx->set_vertex_buffers = powervr_set_vertex_buffers;
    pctx->set_constant_buffer = powervr_set_constant_buffer;
    pctx->set_viewport_states = powervr_set_viewport_states;
    pctx->set_scissor_states = powervr_set_scissor_states;
    pctx->set_blend_color = powervr_set_blend_color;
+   pctx->set_polygon_stipple = powervr_set_polygon_stipple;
    pctx->set_stencil_ref = powervr_set_stencil_ref;
    pctx->set_sample_mask = powervr_set_sample_mask;
 }

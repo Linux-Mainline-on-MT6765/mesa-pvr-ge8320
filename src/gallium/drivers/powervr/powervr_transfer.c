@@ -356,6 +356,7 @@ void powervr_transfer_init(struct pipe_context *pctx)
    pctx->buffer_map = powervr_buffer_map;
    pctx->texture_map = powervr_texture_map;
    pctx->buffer_unmap = powervr_transfer_unmap;
+   pctx->texture_unmap = powervr_transfer_unmap;
    pctx->buffer_subdata = powervr_buffer_subdata;
    pctx->texture_subdata = powervr_texture_subdata;
    pctx->resource_copy_region = powervr_resource_copy_region;
