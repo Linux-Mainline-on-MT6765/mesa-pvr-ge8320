@@ -1,0 +1,115 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "hwdef/rogue_hw_utils.h"
+#include "pco_test_helpers.h"
+
+static nir_shader nir = {
+   .info.stage = MESA_SHADER_FRAGMENT,
+   .info.internal = true,
+};
+
+static void
+emit_pieces(pco_builder *b, pco_ref *pieces, unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      pieces[i] = pco_ref_new_ssa32(b->func);
+      pco_mbyp(b, pieces[i], pco_ref_hwreg(i, PCO_REG_CLASS_CONST));
+   }
+}
+
+static void
+test_shared_vector(pco_ctx *ctx, unsigned chans)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+
+   pco_ref pieces[6];
+   CHECK(chans <= ARRAY_SIZE(pieces));
+   emit_pieces(&b, pieces, chans);
+   pco_ref shared = pco_ref_new_ssa(func, 32, chans);
+   pco_vec(&b, shared, chans, pieces);
+   pco_ref y = pco_ref_new_ssa32(func);
+   pco_ref z = pco_ref_new_ssa32(func);
+   pco_instr *write_y = pco_mbyp(&b, y, pco_zero);
+   pco_instr *write_z = pco_mbyp(&b, z, pco_one);
+   pco_ref a = pco_ref_new_ssa(func, 32, chans + 1);
+   pco_ref c = pco_ref_new_ssa(func, 32, chans + 1);
+   pco_ref a_sources[] = { shared, y };
+   pco_ref c_sources[] = { shared, z };
+   pco_vec(&b, a, ARRAY_SIZE(a_sources), a_sources);
+   pco_vec(&b, c, ARRAY_SIZE(c_sources), c_sources);
+   pco_ref read_a = pco_ref_new_ssa32(func);
+   pco_ref read_c = pco_ref_new_ssa32(func);
+   pco_comp(&b, read_a, a, pco_ref_val16(chans));
+   pco_comp(&b, read_c, c, pco_ref_val16(chans));
+   pco_instr *out_a =
+      pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), read_a);
+   pco_instr *out_c =
+      pco_mbyp(&b, pco_ref_hwreg(1, PCO_REG_CLASS_PIXOUT), read_c);
+
+   CHECK(pco_ra(shader));
+   /* Narrow shared sources are copied; wide sources are expanded. The
+    * following scalar still belongs to the same logical vector component.
+    */
+   CHECK(pco_refs_are_equal(write_y->dest[0], out_a->src[0], true));
+   CHECK(pco_refs_are_equal(write_z->dest[0], out_c->src[0], true));
+
+   ralloc_free(shader);
+}
+
+static unsigned
+test_pressure(pco_ctx *ctx, unsigned narrow_count, bool expire_wide)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+
+   pco_ref pieces[16];
+   emit_pieces(&b, pieces, ARRAY_SIZE(pieces));
+   pco_ref wide = pco_ref_new_ssa(func, 32, ARRAY_SIZE(pieces));
+   pco_vec(&b, wide, ARRAY_SIZE(pieces), pieces);
+   pco_ref lane = pco_ref_new_ssa32(func);
+   pco_comp(&b, lane, wide, pco_ref_val16(4));
+
+   pco_ref output = pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT);
+   if (expire_wide)
+      pco_mbyp(&b, output, lane);
+
+   pco_ref narrow[9];
+   CHECK(narrow_count <= ARRAY_SIZE(narrow));
+   emit_pieces(&b, narrow, narrow_count);
+   if (!expire_wide)
+      pco_mbyp(&b, output, lane);
+
+   for (unsigned i = 0; i < narrow_count; ++i)
+      pco_mbyp(&b, output, narrow[i]);
+
+   CHECK(pco_ra(shader));
+   CHECK(func->temps <= rogue_get_temps(ctx->dev_info));
+   unsigned temps = func->temps;
+   ralloc_free(shader);
+   return temps;
+}
+
+int
+main(void)
+{
+   struct pvr_device_info dev;
+   pco_ctx *ctx = test_context("ge8320", &dev);
+   test_case = "wide shared vector";
+   test_shared_vector(ctx, 6);
+   test_case = "narrow shared vector";
+   test_shared_vector(ctx, 2);
+
+   test_case = "preferred TEMP tier";
+   CHECK(rogue_get_optimal_temps(&dev) == 24);
+
+   /* Account for the wide vector just once and only while it is live. */
+   CHECK(test_pressure(ctx, 8, false) == 24);
+   CHECK(test_pressure(ctx, 9, false) == 25);
+   CHECK(test_pressure(ctx, 9, true) < 24);
+
+   ralloc_free(ctx);
+   return EXIT_SUCCESS;
+}

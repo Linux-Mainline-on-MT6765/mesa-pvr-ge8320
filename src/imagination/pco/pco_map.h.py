@@ -280,11 +280,6 @@ void ${group_map.name}_map_igrp(pco_igrp *igrp, pco_instr *instr)
       % endfor
 
    % endfor
-   igrp->variant.hdr = pco_igrp_hdr_variant(igrp);
-   igrp->variant.lower_src = pco_igrp_src_variant(igrp, false);
-   igrp->variant.upper_src = pco_igrp_src_variant(igrp, true);
-   igrp->variant.iss = pco_igrp_iss_variant(igrp);
-   igrp->variant.dest = pco_igrp_dest_variant(igrp);
 }
 
 % endfor

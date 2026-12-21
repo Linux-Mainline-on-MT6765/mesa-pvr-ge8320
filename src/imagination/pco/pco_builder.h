@@ -470,4 +470,21 @@ static inline bool pco_instr_has_default_exec(pco_instr *instr)
 
    return pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX;
 }
+/* Plain execution for the physical co-issue and WDF matchers. */
+static inline bool pco_instr_has_plain_exec(const pco_instr *instr)
+{
+   return pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX &&
+          !pco_instr_get_olchk(instr) && !pco_instr_get_end(instr) &&
+          !pco_instr_get_atom(instr);
+}
+/* Call only after a matcher has admitted the opcode. Generated arity agrees
+ * with the physical arity of the scalar ALU ops used by these matchers.
+ */
+static inline bool pco_instr_has_plain_scalar_alu_shape(const pco_instr *instr)
+{
+   return instr->num_dests == 1 &&
+          instr->num_srcs == pco_op_info[instr->op].num_srcs &&
+          pco_instr_has_plain_exec(instr) && pco_instr_get_rpt(instr) == 1;
+}
+
 #endif /* PCO_BUILDER_H */

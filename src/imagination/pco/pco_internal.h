@@ -103,6 +103,11 @@ extern bool pco_color;
 
 void pco_debug_init(void);
 
+static inline bool pco_coissue_enabled(void)
+{
+   return debug_get_bool_option("PCO_COISSUE", false);
+}
+
 typedef struct _pco_cf_node pco_cf_node;
 typedef struct _pco_func pco_func;
 typedef struct _pco_block pco_block;
@@ -267,6 +272,7 @@ typedef struct _pco_instr {
    /** Instruction flags/modifiers. */
    uint32_t mod[_PCO_OP_MAX_MODS];
 
+   bool delayable_smp_wdf; /** Wait inserted by pco_schedule for direct SMP. */
    unsigned index; /** Instruction index. */
    char *comment; /** Comment string. */
 } pco_instr;
@@ -1602,7 +1608,7 @@ static inline pco_igrp *pco_next_igrp(pco_igrp *igrp)
    if (igrp != pco_last_igrp(igrp->parent_block))
       return list_entry(igrp->link.next, pco_igrp, link);
 
-   pco_block *block = pco_next_block(igrp->parent_block);
+   pco_block *block = pco_next_block_nonempty(igrp->parent_block);
    return !block ? NULL : pco_first_igrp(block);
 }
 
@@ -1621,7 +1627,7 @@ static inline pco_igrp *pco_prev_igrp(pco_igrp *igrp)
    if (igrp != pco_first_igrp(igrp->parent_block))
       return list_entry(igrp->link.prev, pco_igrp, link);
 
-   pco_block *block = pco_prev_block(igrp->parent_block);
+   pco_block *block = pco_prev_block_nonempty(igrp->parent_block);
    return !block ? NULL : pco_last_igrp(block);
 }
 
@@ -1845,6 +1851,9 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
+bool pco_dual_drc(pco_shader *shader);
+bool pco_dual_drc_shader(const pco_shader *shader);
+bool pco_dual_drc_sample_op(const pco_instr *smp);
 bool pco_shrink_vecs(pco_shader *shader);
 
 typedef enum {
@@ -3207,6 +3216,14 @@ static inline unsigned pco_branch_rel_offset_next_igrp(pco_igrp *br, bool skip_n
 static inline bool pco_should_skip_pass(const char *pass)
 {
    return comma_separated_list_contains(pco_skip_passes, pass);
+}
+
+static inline bool pco_dual_drc_enabled(void)
+{
+   /* The debug DMA override can mask coherent/volatile load qualifiers. */
+   return !PCO_DEBUG(NO_DMA_CACHE) &&
+          debug_get_bool_option("PCO_DUAL_DRC", false) &&
+          !pco_should_skip_pass("pco_dual_drc");
 }
 
 #define PCO_PASS(progress, shader, pass, ...)                 \

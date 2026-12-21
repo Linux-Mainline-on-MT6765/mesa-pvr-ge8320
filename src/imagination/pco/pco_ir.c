@@ -45,6 +45,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
 
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
+   pco_validate_shader(shader, "after vec passes");
    PCO_PASS(_, shader, pco_opt);
 
    do {
@@ -60,6 +61,10 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_ra);
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
+   /* The optional dual-DRC scheduling pass also honors PCO_PASS's skip
+    * predicate when called directly.
+    */
+   PCO_PASS(_, shader, pco_dual_drc);
    PCO_PASS(_, shader, pco_group_instrs);
 
    shader->data.common.compile_times[PCO_PROF_TIME_PROCESS_IR] =
