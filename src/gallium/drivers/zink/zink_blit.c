@@ -1,3 +1,4 @@
+#include "zink_bo.h"
 #include "zink_clear.h"
 #include "zink_context.h"
 #include "zink_format.h"
@@ -27,6 +28,42 @@ apply_dst_clears(struct zink_context *ctx, const struct pipe_blit_info *info, bo
       zink_fb_clears_apply_or_discard(ctx, info->dst.resource, rect, info->dst.box.z, info->dst.box.depth, discard_only);
    } else
       zink_fb_clears_apply_or_discard(ctx, info->dst.resource, zink_rect_from_box(&info->dst.box), info->dst.box.z, info->dst.box.depth, discard_only);
+}
+
+static bool
+blit_image_has_private_bo(const struct zink_resource_object *obj)
+{
+   const struct zink_bo *bo = obj->bo;
+   /* Imported and exported BOs cannot be suballocated or cached. Be
+    * conservative for those, sparse images, and swapchain images.
+    */
+   return bo && !obj->dt &&
+          (bo->type == ZINK_BO_SLAB ||
+           (bo->type == ZINK_BO_REAL && bo->u.real.use_reusable_pool));
+}
+
+static void
+blit_barriers(struct zink_context *ctx, struct zink_resource *src,
+              struct zink_resource *dst, const struct pipe_blit_info *info)
+{
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+   if (!screen->driver_workarounds.general_layout) {
+      zink_resource_setup_transfer_layouts(ctx, src, dst);
+      return;
+   }
+
+   zink_resource_image_transfer_dst_barrier(ctx, dst, info->dst.level, &info->dst.box, false);
+   screen->image_barrier(ctx, src, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+   /* A separate image in separate private memory is only read. Keep
+    * write tracking when the source and destination may alias.
+    */
+   if (src->obj->image == dst->obj->image ||
+       !blit_image_has_private_bo(src->obj) ||
+       !blit_image_has_private_bo(dst->obj) ||
+       zink_bo_get_mem(src->obj->bo) == zink_bo_get_mem(dst->obj->bo))
+      screen->image_barrier(ctx, src, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 }
 
 static bool
@@ -72,19 +109,7 @@ blit_resolve(struct zink_context *ctx, const struct pipe_blit_info *info, bool n
    apply_dst_clears(ctx, info, false);
    zink_fb_clears_apply_region(ctx, info->src.resource, zink_rect_from_box(&info->src.box), info->src.box.z, info->src.box.depth);
 
-   if (zink_screen(ctx->base.screen)->driver_workarounds.general_layout) {
-      zink_resource_image_transfer_dst_barrier(ctx, dst, info->dst.level, &info->dst.box, false);
-      screen->image_barrier(ctx, src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_READ_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
-      screen->image_barrier(ctx, src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_WRITE_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
-   } else {
-      zink_resource_setup_transfer_layouts(ctx, src, dst);
-   }
+   blit_barriers(ctx, src, dst, info);
    VkCommandBuffer cmdbuf = needs_present_readback ?
                             ctx->bs->cmdbuf :
                             zink_get_cmdbuf(ctx, src, dst);
@@ -305,19 +330,7 @@ blit_native(struct zink_context *ctx, const struct pipe_blit_info *info, bool ne
    apply_dst_clears(ctx, info, false);
    zink_fb_clears_apply_region(ctx, info->src.resource, zink_rect_from_box(&info->src.box), info->src.box.z, info->src.box.depth);
 
-   if (zink_screen(ctx->base.screen)->driver_workarounds.general_layout) {
-      zink_resource_image_transfer_dst_barrier(ctx, dst, info->dst.level, &info->dst.box, false);
-      screen->image_barrier(ctx, src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_READ_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
-      screen->image_barrier(ctx, src,
-                              VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_WRITE_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT);
-   } else {
-      zink_resource_setup_transfer_layouts(ctx, src, dst);
-   }
+   blit_barriers(ctx, src, dst, info);
    VkCommandBuffer cmdbuf = needs_present_readback ?
                             ctx->bs->cmdbuf :
                             zink_get_cmdbuf(ctx, src, dst);

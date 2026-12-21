@@ -122,6 +122,16 @@ driver_zink = declare_dependency(
 
 if with_tests
   test(
+    'zink_copy_box_test',
+    executable(
+      'zink_copy_box_test',
+      'zink_copy_box_test.c',
+      dependencies : [idep_mesautil],
+      include_directories : [inc_gallium, inc_include, inc_src],
+    ),
+    suite : ['zink'],
+  )
+  test(
     'zink_format_test',
     executable(
       'zink_format_test',

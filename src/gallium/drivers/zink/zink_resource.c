@@ -26,6 +26,7 @@
 #include "zink_batch.h"
 #include "zink_clear.h"
 #include "zink_context.h"
+#include "zink_copy_box.h"
 #include "zink_fence.h"
 #include "zink_format.h"
 #include "zink_program.h"
@@ -1556,6 +1557,12 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
           heap = ZINK_HEAP_DEVICE_LOCAL;
       host_fallback = indirect_dynamic;
    };
+
+#if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
+   /* Vulkan takes ownership of the duplicate only on a successful import. */
+   if (!obj->bo && imfi.handleType)
+      close(imfi.fd);
+#endif
 
    return obj->bo ? roc_success : roc_fail_and_cleanup_object;
 }
@@ -3661,14 +3668,12 @@ zink_resource_copy_box_intersects(struct zink_resource *res, unsigned level, con
    unsigned num_boxes = util_dynarray_num_elements(&res->obj->copies[level], struct pipe_box);
    bool (*intersect)(const struct pipe_box *, const struct pipe_box *);
    /* determine intersection function based on dimensionality */
-   switch (res->base.b.target) {
-   case PIPE_BUFFER:
-   case PIPE_TEXTURE_1D:
+   switch (zink_copy_box_dimensions(res->base.b.target)) {
+   case 1:
       intersect = u_box_test_intersection_1d;
       break;
 
-   case PIPE_TEXTURE_1D_ARRAY:
-   case PIPE_TEXTURE_2D:
+   case 2:
       intersect = u_box_test_intersection_2d;
       break;
 
@@ -3694,167 +3699,19 @@ void
 zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, unsigned level, const struct pipe_box *box)
 {
    u_rwlock_wrlock(&res->obj->copy_lock);
-   if (res->obj->copies_valid) {
-      struct pipe_box *b = res->obj->copies[level].data;
-      unsigned num_boxes = util_dynarray_num_elements(&res->obj->copies[level], struct pipe_box);
-      for (unsigned i = 0; i < num_boxes; i++) {
-         switch (res->base.b.target) {
-         case PIPE_BUFFER:
-         case PIPE_TEXTURE_1D:
-            /* no-op included region */
-            if (b[i].x <= box->x && b[i].x + b[i].width >= box->x + box->width)
-               goto out;
-
-            /* try to merge adjacent regions */
-            if (b[i].x == box->x + box->width) {
-               b[i].x -= box->width;
-               b[i].width += box->width;
-               goto out;
-            }
-            if (b[i].x + b[i].width == box->x) {
-               b[i].width += box->width;
-               goto out;
-            }
-
-            /* try to merge into region */
-            if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width) {
-               *b = *box;
-               goto out;
-            }
-            break;
-
-         case PIPE_TEXTURE_1D_ARRAY:
-         case PIPE_TEXTURE_2D:
-            /* no-op included region */
-            if (b[i].x <= box->x && b[i].x + b[i].width >= box->x + box->width &&
-                b[i].y <= box->y && b[i].y + b[i].height >= box->y + box->height)
-               goto out;
-
-            /* try to merge adjacent regions */
-            if (b[i].y == box->y && b[i].height == box->height) {
-               if (b[i].x == box->x + box->width) {
-                  b[i].x -= box->width;
-                  b[i].width += box->width;
-                  goto out;
-               }
-               if (b[i].x + b[i].width == box->x) {
-                  b[i].width += box->width;
-                  goto out;
-               }
-            } else if (b[i].x == box->x && b[i].width == box->width) {
-               if (b[i].y == box->y + box->height) {
-                  b[i].y -= box->height;
-                  b[i].height += box->height;
-                  goto out;
-               }
-               if (b[i].y + b[i].height == box->y) {
-                  b[i].height += box->height;
-                  goto out;
-               }
-            }
-
-            /* try to merge into region */
-            if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
-                box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height) {
-               *b = *box;
-               goto out;
-            }
-            break;
-
-         default:
-            /* no-op included region */
-            if (b[i].x <= box->x && b[i].x + b[i].width >= box->x + box->width &&
-                b[i].y <= box->y && b[i].y + b[i].height >= box->y + box->height &&
-                b[i].z <= box->z && b[i].z + b[i].depth >= box->z + box->depth)
-               goto out;
-
-               /* try to merge adjacent regions */
-            if (b[i].z == box->z && b[i].depth == box->depth) {
-               if (b[i].y == box->y && b[i].height == box->height) {
-                  if (b[i].x == box->x + box->width) {
-                     b[i].x -= box->width;
-                     b[i].width += box->width;
-                     goto out;
-                  }
-                  if (b[i].x + b[i].width == box->x) {
-                     b[i].width += box->width;
-                     goto out;
-                  }
-               } else if (b[i].x == box->x && b[i].width == box->width) {
-                  if (b[i].y == box->y + box->height) {
-                     b[i].y -= box->height;
-                     b[i].height += box->height;
-                     goto out;
-                  }
-                  if (b[i].y + b[i].height == box->y) {
-                     b[i].height += box->height;
-                     goto out;
-                  }
-               }
-            } else if (b[i].x == box->x && b[i].width == box->width) {
-               if (b[i].y == box->y && b[i].height == box->height) {
-                  if (b[i].z == box->z + box->depth) {
-                     b[i].z -= box->depth;
-                     b[i].depth += box->depth;
-                     goto out;
-                  }
-                  if (b[i].z + b[i].depth == box->z) {
-                     b[i].depth += box->depth;
-                     goto out;
-                  }
-               } else if (b[i].z == box->z && b[i].depth == box->depth) {
-                  if (b[i].y == box->y + box->height) {
-                     b[i].y -= box->height;
-                     b[i].height += box->height;
-                     goto out;
-                  }
-                  if (b[i].y + b[i].height == box->y) {
-                     b[i].height += box->height;
-                     goto out;
-                  }
-               }
-            } else if (b[i].y == box->y && b[i].height == box->height) {
-               if (b[i].z == box->z && b[i].depth == box->depth) {
-                  if (b[i].x == box->x + box->width) {
-                     b[i].x -= box->width;
-                     b[i].width += box->width;
-                     goto out;
-                  }
-                  if (b[i].x + b[i].width == box->x) {
-                     b[i].width += box->width;
-                     goto out;
-                  }
-               } else if (b[i].x == box->x && b[i].width == box->width) {
-                  if (b[i].z == box->z + box->depth) {
-                     b[i].z -= box->depth;
-                     b[i].depth += box->depth;
-                     goto out;
-                  }
-                  if (b[i].z + b[i].depth == box->z) {
-                     b[i].depth += box->depth;
-                     goto out;
-                  }
-               }
-            }
-
-            /* try to merge into region */
-            if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
-                box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height &&
-                box->z <= b[i].z && box->z + box->depth >= b[i].z + b[i].depth)
-               goto out;
-
-            break;
-         }
-      }
-   }
-   util_dynarray_append(&res->obj->copies[level], *box);
-   if (!res->copies_warned && util_dynarray_num_elements(&res->obj->copies[level], struct pipe_box) > 100) {
+   struct util_dynarray *copies = &res->obj->copies[level];
+   bool appended = true;
+   if (res->obj->copies_valid)
+      appended = zink_copy_box_insert(copies, zink_copy_box_dimensions(res->base.b.target), box);
+   else
+      util_dynarray_append(copies, *box);
+   if (appended && !res->copies_warned &&
+       util_dynarray_num_elements(copies, struct pipe_box) > 100) {
       perf_debug(ctx, "zink: PERF WARNING! > 100 copy boxes detected for %p\n", res);
       mesa_logw("zink: PERF WARNING! > 100 copy boxes detected for %p\n", res);
       res->copies_warned = true;
    }
    res->obj->copies_valid = true;
-out:
    u_rwlock_wrunlock(&res->obj->copy_lock);
 }
 
