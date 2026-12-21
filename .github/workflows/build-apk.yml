@@ -1,0 +1,109 @@
+name: Build APK (aarch64)
+
+on:
+  push:
+    branches:
+      - "tb-x606f/ge8320"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      alpine_version:
+        description: "Alpine image tag"
+        default: "edge"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ALPINE_VERSION: ${{ inputs.alpine_version || 'edge' }}
+  CCACHE_DIR: ${{ github.workspace }}/.cache/ccache-aarch64
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-aarch64-alpine-${{ env.ALPINE_VERSION }}-${{ hashFiles('packaging/apk/APKBUILD', 'build-apk.sh') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-aarch64-alpine-${{ env.ALPINE_VERSION }}-${{ hashFiles('packaging/apk/APKBUILD', 'build-apk.sh') }}-
+            ccache-aarch64-alpine-${{ env.ALPINE_VERSION }}-
+
+      - name: Preparing the signature key
+        id: abuild_key
+        env:
+          ABUILD_PRIVKEY: ${{ secrets.ABUILD_PRIVKEY }}
+        run: |
+          if [ -n "$ABUILD_PRIVKEY" ]; then
+            KEY_PATH="$RUNNER_TEMP/abuild-signing.rsa"
+            printf '%s\n' "$ABUILD_PRIVKEY" > "$KEY_PATH"
+            chmod 600 "$KEY_PATH"
+            echo "path=$KEY_PATH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK packages
+        env:
+          KEY_PATH: ${{ steps.abuild_key.outputs.path }}
+        run: |
+          chmod +x ./build-apk.sh
+          args=(--alpine "$ALPINE_VERSION")
+          if [ -n "$KEY_PATH" ]; then
+            args+=(--key "$KEY_PATH")
+          fi
+          ./build-apk.sh "${args[@]}"
+
+      - name: Cleaning up keys and permissions (cache / artifacts)
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/abuild-signing.rsa"
+          for dir in "$CCACHE_DIR" dist; do
+            if [ -d "$dir" ]; then
+              sudo chown -R "$(id -u):$(id -g)" "$dir"
+            fi
+          done
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-pvr-ge8320-aarch64-apk
+          path: |
+            dist/apk/aarch64/mesa-pvr-ge8320-*.apk
+            dist/apk/aarch64/APKINDEX.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the artifcats
+        uses: actions/download-artifact@v4
+        with:
+          name: mesa-pvr-ge8320-aarch64-apk
+          path: release-assets
+
+      - name: Publish as a GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.apk
+            release-assets/APKINDEX.tar.gz
+          generate_release_notes: true
