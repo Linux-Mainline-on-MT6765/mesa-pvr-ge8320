@@ -504,18 +504,6 @@ ge8320_max_lod(nir_builder *b, nir_def *smp_state)
                   nir_ishl_imm(b, nir_iand_imm(b, word1, 0x1), 9));
 }
 
-static nir_def *
-ge8320_any_of(nir_builder *b, nir_def *value, const unsigned *set,
-              unsigned count)
-{
-   nir_def *result = nir_imm_bool(b, false);
-
-   for (unsigned u = 0; u < count; u++)
-      result = nir_ior(b, result, nir_ieq_imm(b, value, set[u]));
-
-   return result;
-}
-
 /* The mirrored-repeat footprint order is reversed only on NPOT axes using
  * ROGUE_TEXSTATE_ADDRMODE_FLIP. */
 static nir_def *
@@ -538,6 +526,16 @@ ge8320_tex_size_2d(nir_builder *b, nir_def *tex_state, nir_def *lod)
                                 nir_imm_bool(b, false), lod);
 }
 
+static const enum ge8320_smp_shift ge8320_addr_shift[2] = {
+   GE8320_SMP_ADDRMODE_U, GE8320_SMP_ADDRMODE_V,
+};
+
+static nir_def *
+ge8320_odd_norm_period(nir_builder *b, nir_def *coord)
+{
+   return nir_ine_imm(b, nir_iand_imm(b, nir_f2i32(b, nir_ffloor(b, coord)), 1), 0);
+}
+
 static void
 adjust_ge8320_gather(nir_builder *b,
                      pco_smp_params *params,
@@ -547,8 +545,6 @@ adjust_ge8320_gather(nir_builder *b,
    /* SAMPLER_WORD0 high dword: U/V address mode and unnormalized flag.
     * The sampler encoding for MIRRORED_REPEAT is ADDRMODE_FLIP.
     */
-   const unsigned addrmode_shift[2] = { GE8320_SMP_ADDRMODE_U,
-                                        GE8320_SMP_ADDRMODE_V };
    nir_def *sampler_hi = nir_channel(b, params->smp_state, 1);
    nir_def *normalized = ge8320_smp_hi_normalized(b, sampler_hi);
    nir_def *size = usclib_tex_state_size(b, params->tex_state,
@@ -561,7 +557,7 @@ adjust_ge8320_gather(nir_builder *b,
 
    for (unsigned axis = 0; axis < 2; axis++) {
       nir_def *mode = nir_ubitfield_extract_imm(b, sampler_hi,
-                                                addrmode_shift[axis], 3);
+                                                ge8320_addr_shift[axis], 3);
       nir_def *extent = nir_channel(b, size, axis);
       nir_def *adjust = nir_iand(
          b, normalized, ge8320_npot_mirrored_axis(b, mode, extent));
@@ -582,9 +578,7 @@ adjust_ge8320_gather(nir_builder *b,
       }
 
       /* The raw footprint is reversed along the affected axis in odd periods. */
-      nir_def *period = nir_f2i32(b, nir_ffloor(b, coord));
-      nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, period, 1), 0);
-      swap[axis] = nir_iand(b, adjust, odd);
+      swap[axis] = nir_iand(b, adjust, ge8320_odd_norm_period(b, coord));
    }
 }
 
@@ -614,11 +608,37 @@ ge8320_texel_coord(nir_builder *b, nir_def *coord, nir_def *extent,
 }
 
 static nir_def *
+ge8320_half_texel_pos(nir_builder *b, nir_def *texel)
+{
+   return nir_fadd_imm(b, texel, -0.5f);
+}
+
+static nir_def *
+ge8320_in_bounds(nir_builder *b, nir_def *i, nir_def *extent)
+{
+   return nir_iand(b, nir_ige_imm(b, i, 0), nir_ilt(b, i, extent));
+}
+
+static nir_def *
+ge8320_outside_border(nir_builder *b, nir_def *is_border, nir_def *i, nir_def *extent)
+{
+   return nir_iand(b, is_border,
+                  nir_ior(b, nir_ilt_imm(b, i, 0), nir_ige(b, i, extent)));
+}
+
+static void
+ge8320_border_channels(nir_builder *b, nir_def *rgb, nir_def **channels)
+{
+   for (unsigned c = 0; c < 3; c++)
+      channels[c] = nir_channel(b, rgb, c);
+}
+
+static nir_def *
 ge8320_gather_border(nir_builder *b, nir_def *result, nir_tex_instr *tex,
                      nir_def *coords, nir_def *offset, nir_def *tex_state,
-                     nir_def *smp_state, nir_def *meta, pco_data *data)
+                     nir_def *smp_state, nir_def *flags, nir_def *rgb,
+                     pco_data *data)
 {
-   nir_def *flags = nir_channel(b, meta, PCO_SAMPLER_META_COMPARE_OP);
    nir_def *size = ge8320_tex_size_2d(b, tex_state, nir_imm_int(b, 0));
    nir_def *normalized = ge8320_smp_normalized(b, smp_state);
    nir_def *word0 = nir_channel(b, tex_state, 0);
@@ -630,9 +650,8 @@ ge8320_gather_border(nir_builder *b, nir_def *result, nir_tex_instr *tex,
       ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA),
       nir_bcsel(b, nir_fge_imm(b, alpha, 0.5f), nir_imm_float(b, 1.0f),
                 nir_imm_float(b, 0.0f)), alpha);
-   nir_def *values[4] = { nir_channel(b, meta, PCO_SAMPLER_META_BORDER_R),
-                          nir_channel(b, meta, PCO_SAMPLER_META_BORDER_G),
-                          nir_channel(b, meta, PCO_SAMPLER_META_BORDER_B), alpha };
+   nir_def *values[4] = { [3] = alpha };
+   ge8320_border_channels(b, rgb, values);
    nir_def *swiz = ge8320_swizzle_selector(b, word0, tex->component);
    nir_def *fallback = nir_bcsel(b,
       nir_ieq_imm(b, swiz, ROGUE_TEXSTATE_SWIZ_SRC_ONE),
@@ -640,27 +659,25 @@ ge8320_gather_border(nir_builder *b, nir_def *result, nir_tex_instr *tex,
    nir_def *border = ge8320_swizzle(b, swiz, values, ARRAY_SIZE(values), fallback);
 
    nir_def *base[2], *extent[2], *is_border[2];
-   const unsigned addr_shift[2] = { GE8320_SMP_ADDRMODE_U, GE8320_SMP_ADDRMODE_V };
    for (unsigned axis = 0; axis < 2; axis++) {
       extent[axis] = nir_channel(b, size, axis);
       nir_def *coord = ge8320_texel_coord(b, nir_channel(b, coords, axis),
                                           extent[axis], normalized);
-      nir_def *pos = nir_fadd_imm(b, coord, -0.5f);
+      nir_def *pos = ge8320_half_texel_pos(b, coord);
       base[axis] = nir_f2i32(b, nir_ffloor(b, pos));
       if (offset && axis < offset->num_components)
          base[axis] = nir_iadd(b, base[axis], nir_channel(b, offset, axis));
-      is_border[axis] = nir_ieq_imm(b, ge8320_smp_field(b, smp_state, addr_shift[axis], 3),
-                                    ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER);
+      nir_def *mode = ge8320_smp_field(b, smp_state, ge8320_addr_shift[axis], 3);
+      is_border[axis] = nir_ieq_imm(b, mode, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER);
    }
-   const unsigned dx[4] = { 0, 1, 1, 0 }, dy[4] = { 1, 1, 0, 0 };
+   static const unsigned offsets[4][2] = { {0, 1}, {1, 1}, {1, 0}, {0, 0} };
    nir_def *lanes[4];
-   nir_def *enabled = nir_ine_imm(b, nir_iand_imm(b, flags, PCO_SAMPLER_BORDER_GATHER), 0);
    for (unsigned i = 0; i < 4; i++) {
-      nir_def *u = nir_iadd_imm(b, base[0], dx[i]);
-      nir_def *v = nir_iadd_imm(b, base[1], dy[i]);
-      nir_def *bad_u = nir_iand(b, is_border[0], nir_ior(b, nir_ilt_imm(b, u, 0), nir_ige(b, u, extent[0])));
-      nir_def *bad_v = nir_iand(b, is_border[1], nir_ior(b, nir_ilt_imm(b, v, 0), nir_ige(b, v, extent[1])));
-      lanes[i] = nir_bcsel(b, nir_iand(b, enabled, nir_ior(b, bad_u, bad_v)), border,
+      nir_def *u = nir_iadd_imm(b, base[0], offsets[i][0]);
+      nir_def *v = nir_iadd_imm(b, base[1], offsets[i][1]);
+      nir_def *bad_u = ge8320_outside_border(b, is_border[0], u, extent[0]);
+      nir_def *bad_v = ge8320_outside_border(b, is_border[1], v, extent[1]);
+      lanes[i] = nir_bcsel(b, nir_ior(b, bad_u, bad_v), border,
                            nir_channel(b, result, i));
    }
    data->common.uses.usclib = true;
@@ -689,85 +706,43 @@ lower_tex_gather(nir_builder *b,
    return result;
 }
 
+static inline nir_def *
+meta_has(nir_builder *b, nir_def *meta, unsigned bit)
+{
+   return nir_ine_imm(b, nir_iand_imm(b, meta, bit), 0);
+}
+
+static nir_def *
+ge8320_any_workaround_cond(nir_builder *b, nir_def *img, nir_def *smp_meta)
+{
+   return meta_has(b, nir_iand(b, img, smp_meta), PCO_GE8320_TEX_FIXUP);
+}
+
 /* GE8320 SNORM filtered-lookup reconstruction: raw-tap mode returns exact
  * point-converted texels, so the scoped case below reconstructs the bilinear
  * result from four tap-major raw taps.  REPEAT/CLAMP_TO_EDGE wrap exactly;
  * MIRRORED_REPEAT exchanges the odd-period NPOT taps (see adjust_ge8320_gather).
  * CLAMP_TO_BORDER and MIRROR_CLAMP_TO_EDGE stay on the native path.  The native
  * lookup stays outside the divergent branch so implicit derivatives are safe.
+ *
+ * The format/filter/address/mip eligibility is precomputed in the image and
+ * sampler metadata words so the common path only tests two cached flags.
  */
 static nir_def *
-ge8320_snorm_raw_cond(nir_builder *b, nir_def *tex_state, nir_def *smp_state)
+ge8320_snorm_raw_cond(nir_builder *b, nir_def *img, nir_def *smp_meta)
 {
-   static const unsigned snorm_formats[] = {
-      ROGUE_TEXSTATE_FORMAT_S8, ROGUE_TEXSTATE_FORMAT_S8S8,
-      ROGUE_TEXSTATE_FORMAT_S8S8S8S8, ROGUE_TEXSTATE_FORMAT_S16,
-      ROGUE_TEXSTATE_FORMAT_S16S16, ROGUE_TEXSTATE_FORMAT_S16S16S16S16,
-   };
-   static const unsigned normalized_addrmodes[] = {
-      ROGUE_TEXSTATE_ADDRMODE_REPEAT, ROGUE_TEXSTATE_ADDRMODE_FLIP,
-      ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE,
-   };
-   nir_def *word0 = nir_channel(b, tex_state, 0);
-   nir_def *word1 = nir_channel(b, tex_state, 1);
-   nir_def *word3 = nir_channel(b, tex_state, 3);
-   nir_def *format = ge8320_tex_format(b, tex_state);
-   nir_def *textype = nir_iand_imm(b, word0, 0x7);
-   /* ROGUE_TEXSTATE_IMAGE_WORD0.smpcnt is at bits 62..63. */
-   nir_def *smpcnt = nir_ubitfield_extract_imm(b, word1, 30, 2);
-   nir_def *mipcnt = ge8320_mip_count(b, tex_state);
-   /* ROGUE_TEXSTATE_IMAGE_WORD1.border is bit 58, i.e. bit 26 of word3. */
-   nir_def *border = nir_ubitfield_extract_imm(b, word3, 26, 1);
-   nir_def *anisoctl =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ANISOCTL, 3);
-   nir_def *magfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MAGFILTER, 2);
-   nir_def *minfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MINFILTER, 2);
-   nir_def *addr_u =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_U, 3);
-   nir_def *addr_v =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_V, 3);
-   nir_def *normalized = ge8320_smp_normalized(b, smp_state);
-   nir_def *addr_ok;
+   /* Normalized linear images have a different raw-tap footprint. */
+   nir_def *textype_ok = nir_ior(
+      b, meta_has(b, img, PCO_IMAGE_PCK_TEXTYPE_2D),
+      nir_iand(b, meta_has(b, img, PCO_IMAGE_PCK_TEXTYPE_STRIDE),
+                  nir_inot(b, meta_has(b, smp_meta, PCO_SAMPLER_NORMALIZED))));
+   nir_def *cond = meta_has(b, img, PCO_IMAGE_PCK_SNORM_FORMAT);
 
-   /* Unnormalized coordinates are only valid with CLAMP_TO_EDGE (or
-    * CLAMP_TO_BORDER, which stays native), so only that mode is accepted
-    * there. */
-   addr_ok = nir_bcsel(
-      b, normalized,
-      nir_iand(b, ge8320_any_of(b, addr_u, normalized_addrmodes,
-                                ARRAY_SIZE(normalized_addrmodes)),
-               ge8320_any_of(b, addr_v, normalized_addrmodes,
-                             ARRAY_SIZE(normalized_addrmodes))),
-      nir_iand(b,
-               nir_ieq_imm(b, addr_u, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE),
-               nir_ieq_imm(b, addr_v,
-                           ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE)));
-
-   nir_def *cond =
-      ge8320_any_of(b, format, snorm_formats, ARRAY_SIZE(snorm_formats));
-   /* Twiddled (optimal) 2D images reconstruct exactly.  Linear (STRIDE)
-    * images only do so with unnormalized coordinates: measured normalized
-    * raw lookups on STRIDE read a different footprint, so those stay on the
-    * native path. */
-   nir_def *textype_ok =
-      nir_ior(b,
-              nir_ieq_imm(b, textype, ROGUE_TEXSTATE_TEXTYPE_2D),
-              nir_iand(b,
-                       nir_ieq_imm(b, textype,
-                                   ROGUE_TEXSTATE_TEXTYPE_STRIDE),
-                       nir_ieq_imm(b, normalized, 0)));
+   cond = nir_iand(b, cond, meta_has(b, img, PCO_IMAGE_PCK_SMPCNT_ZERO));
+   cond = nir_iand(b, cond, meta_has(b, img, PCO_IMAGE_PCK_SINGLE_MIP));
+   cond = nir_iand(b, cond, meta_has(b, img, PCO_IMAGE_PCK_NO_BORDER));
    cond = nir_iand(b, cond, textype_ok);
-   cond = nir_iand(b, cond, nir_ieq_imm(b, smpcnt, 0));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, mipcnt, 1));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, border, 0));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, anisoctl, 0));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, magfilter,
-                                        ROGUE_TEXSTATE_FILTER_LINEAR));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, minfilter,
-                                        ROGUE_TEXSTATE_FILTER_LINEAR));
-   cond = nir_iand(b, cond, addr_ok);
+   cond = nir_iand(b, cond, meta_has(b, smp_meta, PCO_SAMPLER_SNORM_RAW_FILTER));
 
    return cond;
 }
@@ -781,19 +756,15 @@ ge8320_mirror_swap(nir_builder *b, nir_def *coord, nir_def *extent,
 {
    nir_def *mirrored = ge8320_npot_mirrored_axis(
       b, ge8320_smp_field(b, smp_state, addr_shift, 3), extent);
-   nir_def *odd = nir_ine_imm(
-      b, nir_iand_imm(b, nir_f2i32(b, nir_ffloor(b, coord)), 1), 0);
-
-   return nir_iand(b, mirrored, odd);
+   return nir_iand(b, mirrored, ge8320_odd_norm_period(b, coord));
 }
 
 static nir_def *
 ge8320_fraction(nir_builder *b, nir_def *coord, nir_def *extent,
                 nir_def *normalized)
 {
-   nir_def *s = ge8320_texel_coord(b, coord, extent, normalized);
-
-   return nir_ffract(b, nir_fadd_imm(b, s, -0.5f));
+   return nir_ffract(b, ge8320_half_texel_pos(b,
+      ge8320_texel_coord(b, coord, extent, normalized)));
 }
 
 static nir_def *
@@ -816,21 +787,16 @@ ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
                        pco_data *data, nir_def *tex_state, nir_def *smp_state,
                        enum gl_access_qualifier access)
 {
-   nir_def *size =
-      ge8320_tex_size_2d(b, tex_state, nir_imm_int(b, 0));
+   nir_def *size = ge8320_tex_size_2d(b, tex_state, nir_imm_int(b, 0));
    nir_def *normalized = ge8320_smp_normalized(b, smp_state);
-   nir_def *fx = ge8320_fraction(b, nir_channel(b, coords, 0),
-                                 nir_channel(b, size, 0), normalized);
-   nir_def *fy = ge8320_fraction(b, nir_channel(b, coords, 1),
-                                 nir_channel(b, size, 1), normalized);
-   nir_def *swap_u = ge8320_mirror_swap(b, nir_channel(b, coords, 0),
-                                        nir_channel(b, size, 0), smp_state,
-                                        GE8320_SMP_ADDRMODE_U);
-   nir_def *swap_v = ge8320_mirror_swap(b, nir_channel(b, coords, 1),
-                                        nir_channel(b, size, 1), smp_state,
-                                        GE8320_SMP_ADDRMODE_V);
-   nir_def *comps[4];
-   nir_intrinsic_instr *raw;
+   nir_def *frac[2], *swap[2], *comps[4];
+   for (unsigned a = 0; a < 2; a++)
+      frac[a] = ge8320_fraction(b, nir_channel(b, coords, a),
+                                nir_channel(b, size, a), normalized);
+   for (unsigned a = 0; a < 2; a++)
+      swap[a] = ge8320_mirror_swap(b, nir_channel(b, coords, a),
+                                  nir_channel(b, size, a), smp_state,
+                                  ge8320_addr_shift[a]);
 
    data->common.uses.usclib = true;
 
@@ -846,7 +812,7 @@ ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
    raw_params.coords = coords;
    raw_params.sampler_dim = GLSL_SAMPLER_DIM_2D;
 
-   raw = pco_emit_nir_smp(b, &raw_params);
+   nir_intrinsic_instr *raw = pco_emit_nir_smp(b, &raw_params);
    nir_intrinsic_set_access(raw, access);
 
    for (unsigned c = 0; c < 4; c++) {
@@ -855,15 +821,13 @@ ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
       nir_def *t01 = nir_channel(b, &raw->def, 8 + c);
       nir_def *t11 = nir_channel(b, &raw->def, 12 + c);
 
-      ge8320_swap(b, swap_u, &t00, &t10);
-      ge8320_swap(b, swap_u, &t01, &t11);
-      ge8320_swap(b, swap_v, &t00, &t01);
-      ge8320_swap(b, swap_v, &t10, &t11);
+      ge8320_swap(b, swap[0], &t00, &t10);
+      ge8320_swap(b, swap[0], &t01, &t11);
+      nir_def *top = ge8320_mix(b, t00, t10, frac[0]);
+      nir_def *bottom = ge8320_mix(b, t01, t11, frac[0]);
 
-      nir_def *top = ge8320_mix(b, t00, t10, fx);
-      nir_def *bottom = ge8320_mix(b, t01, t11, fx);
-
-      comps[c] = ge8320_mix(b, top, bottom, fy);
+      ge8320_swap(b, swap[1], &top, &bottom);
+      comps[c] = ge8320_mix(b, top, bottom, frac[1]);
    }
 
    return nir_vec(b, comps, ARRAY_SIZE(comps));
@@ -874,49 +838,20 @@ ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
  * tap weight and add the missing swizzled RGB contribution after the sample.
  */
 static nir_def *
-ge8320_punchthrough_border_cond(nir_builder *b, nir_def *tex_state,
-                                nir_def *smp_state, bool has_explicit_lod)
+ge8320_punchthrough_border_cond(nir_builder *b, nir_def *img,
+                                nir_def *smp_meta, bool has_explicit_lod)
 {
-   nir_def *addr_u =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_U, 3);
-   nir_def *addr_v =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_V, 3);
-   nir_def *magfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MAGFILTER, 2);
-   nir_def *minfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MINFILTER, 2);
-   nir_def *anisoctl =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ANISOCTL, 3);
-   nir_def *mipfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MIPFILTER, 1);
-   nir_def *mipcnt = ge8320_mip_count(b, tex_state);
-   nir_def *format = ge8320_tex_format(b, tex_state);
-   nir_def *cond = nir_ieq_imm(
-      b, format, ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA);
+   nir_def *single_mip = meta_has(b, img, PCO_IMAGE_PCK_SINGLE_MIP);
+   nir_def *cond = nir_iand(b,
+      meta_has(b, img, PCO_IMAGE_PCK_ETC2_RGB8A1),
+      meta_has(b, smp_meta, PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK));
 
-   cond = nir_iand(
-      b, cond,
-      nir_ior(
-         b,
-         nir_ieq_imm(b, addr_u, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER),
-         nir_ieq_imm(b, addr_v, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER)));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, anisoctl, 0));
-   cond = nir_iand(b, cond, nir_ieq(b, magfilter, minfilter));
-   cond = nir_iand(
-      b, cond,
-      nir_ior(b, nir_ieq_imm(b, mipfilter, 0),
-              nir_ieq_imm(b, mipcnt, 1)));
-
-   if (!has_explicit_lod) {
-      nir_def *maxlod = ge8320_max_lod(b, smp_state);
-
-      /* The implicit-LOD path uses the base mip dimensions.  Restrict it to
-       * samplers whose clamped LOD can only select the base mip level. */
-      cond = nir_iand(
-         b, cond,
-         nir_ior(b, nir_ieq_imm(b, mipcnt, 1),
-                 nir_ilt_imm(b, maxlod, 32 /* 0.5 in 4.6 */)));
-   }
+   cond = nir_iand(b, cond,
+      nir_ior(b, meta_has(b, smp_meta, PCO_SAMPLER_MIPFILTER_POINT), single_mip));
+   if (!has_explicit_lod)
+      cond = nir_iand(b, cond,
+         nir_ior(b, single_mip,
+                 meta_has(b, smp_meta, PCO_SAMPLER_MAXLOD_LT_HALF)));
 
    return cond;
 }
@@ -933,28 +868,22 @@ ge8320_border_axis_weight(nir_builder *b, nir_def *coord, nir_def *extent,
       nir_ieq_imm(b, addr_mode, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER);
 
    /* Nearest: tap index floor(s), in bounds when 0 <= i < extent. */
-   nir_def *ni =
-      nir_f2i32(b, nir_ffloor(b, s));
-   nir_def *ni_in =
-      nir_iand(b, nir_ige_imm(b, ni, 0), nir_ilt(b, ni, extent));
+   nir_def *ni = nir_f2i32(b, nir_ffloor(b, s));
+   nir_def *ni_in = ge8320_in_bounds(b, ni, extent);
    nir_def *w_nearest =
       nir_bcsel(b, is_border, nir_bcsel(b, ni_in, one, zero), one);
 
    /* Linear: x = s - 0.5, taps floor(x) and floor(x) + 1. */
-   nir_def *x = nir_fadd_imm(b, s, -0.5f);
+   nir_def *x = ge8320_half_texel_pos(b, s);
    nir_def *xfloor = nir_ffloor(b, x);
    nir_def *frac = nir_ffract(b, x);
    nir_def *i0 = nir_f2i32(b, xfloor);
    nir_def *i1 = nir_iadd_imm(b, i0, 1);
    nir_def *w0 = nir_fsub(b, one, frac);
-   nir_def *w1 = frac;
-   nir_def *i0_in =
-      nir_iand(b, nir_ige_imm(b, i0, 0), nir_ilt(b, i0, extent));
-   nir_def *i1_in =
-      nir_iand(b, nir_ige_imm(b, i1, 0), nir_ilt(b, i1, extent));
-   nir_def *w_linear = nir_fadd(b,
-                                nir_bcsel(b, i0_in, w0, zero),
-                                nir_bcsel(b, i1_in, w1, zero));
+   nir_def *i0_in = ge8320_in_bounds(b, i0, extent);
+   nir_def *i1_in = ge8320_in_bounds(b, i1, extent);
+   nir_def *w_linear = nir_fadd(b, nir_bcsel(b, i0_in, w0, zero),
+                                  nir_bcsel(b, i1_in, frac, zero));
    w_linear = nir_bcsel(b, is_border, w_linear, one);
 
    return nir_bcsel(b, filter_linear, w_linear, w_nearest);
@@ -972,10 +901,9 @@ ge8320_lower_punchthrough_border(nir_builder *b, nir_def *result,
    nir_def *one = nir_imm_float(b, 1.0f);
    nir_def *zero = nir_imm_float(b, 0.0f);
    nir_def *normalized = ge8320_smp_normalized(b, smp_state);
-   nir_def *addr_u =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_U, 3);
-   nir_def *addr_v =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_V, 3);
+   nir_def *mode[2];
+   for (unsigned a = 0; a < 2; a++)
+      mode[a] = ge8320_smp_field(b, smp_state, ge8320_addr_shift[a], 3);
    nir_def *magfilter =
       ge8320_smp_field(b, smp_state, GE8320_SMP_MAGFILTER, 2);
    nir_def *filter_linear =
@@ -1003,28 +931,20 @@ ge8320_lower_punchthrough_border(nir_builder *b, nir_def *result,
    }
 
    nir_def *size = ge8320_tex_size_2d(b, tex_state, lod_int);
-   nir_def *extent_u = nir_channel(b, size, 0);
-   nir_def *extent_v = nir_channel(b, size, 1);
-
+   nir_def *extent[2] = { nir_channel(b, size, 0), nir_channel(b, size, 1) };
+   nir_def *w[2];
    data->common.uses.usclib = true;
-
-   nir_def *w_u = ge8320_border_axis_weight(
-      b, nir_channel(b, coords, 0), extent_u, normalized, addr_u,
-      filter_linear);
-   nir_def *w_v = ge8320_border_axis_weight(
-      b, nir_channel(b, coords, 1), extent_v, normalized, addr_v,
-      filter_linear);
-   nir_def *w_oob = nir_fsub(b, one, nir_fmul(b, w_u, w_v));
+   for (unsigned a = 0; a < 2; a++)
+      w[a] = ge8320_border_axis_weight(b, nir_channel(b, coords, a), extent[a],
+                                       normalized, mode[a], filter_linear);
+   nir_def *w_oob = nir_fsub(b, one, nir_fmul(b, w[0], w[1]));
 
    /* Apply IMAGE_WORD0.swiz0..3 to the custom border RGB.  The swizzle input
     * alpha is the hardware-decoded transparent border alpha (0).  A constant
     * SRC_ONE output is already 1 in the native sample and therefore needs no
     * additive correction, so only SRCCHAN_0..2 contribute a delta. */
-   nir_def *meta_comps[3] = {
-      nir_channel(b, meta, 0),
-      nir_channel(b, meta, 1),
-      nir_channel(b, meta, 2),
-   };
+   nir_def *meta_comps[3];
+   ge8320_border_channels(b, meta, meta_comps);
    nir_def *border_comps[4];
 
    for (unsigned c = 0; c < 4; c++) {
@@ -1059,14 +979,14 @@ ge8320_smp_nonseamless_cube(nir_builder *b, nir_def *smp_state)
       b, nir_ubitfield_extract_imm(b, nir_channel(b, smp_state, 3), 31, 1), 0);
 }
 
-/* Cube face order used by the Vulkan layer layout (+X, -X, +Y, -Y, +Z, -Z). */
-enum ge8320_cube_face {
-   GE8320_CUBE_FACE_POSITIVE_X = 0,
-   GE8320_CUBE_FACE_NEGATIVE_X = 1,
-   GE8320_CUBE_FACE_POSITIVE_Y = 2,
-   GE8320_CUBE_FACE_NEGATIVE_Y = 3,
-   GE8320_CUBE_FACE_POSITIVE_Z = 4,
-   GE8320_CUBE_FACE_NEGATIVE_Z = 5,
+struct ge8320_cube_axes {
+   nir_def *sc, *tc, *ma;
+};
+
+struct ge8320_cube_projection {
+   nir_def *face;
+   struct ge8320_cube_axes axes;
+   nir_def *s, *t;
 };
 
 static nir_def *
@@ -1082,9 +1002,8 @@ ge8320_face_value(nir_builder *b, nir_def *face, nir_def *const values[6])
 
 /* Project a coordinate or derivative onto a chosen face using the shared
  * face-axis table (+X, -X, +Y, -Y, +Z, -Z). */
-static void
-ge8320_cube_axes(nir_builder *b, nir_def *face, nir_def *coords,
-                 nir_def **sc_out, nir_def **tc_out, nir_def **ma_out)
+static struct ge8320_cube_axes
+ge8320_cube_axes(nir_builder *b, nir_def *face, nir_def *coords)
 {
    nir_def *x = nir_channel(b, coords, 0), *y = nir_channel(b, coords, 1);
    nir_def *z = nir_channel(b, coords, 2);
@@ -1093,17 +1012,33 @@ ge8320_cube_axes(nir_builder *b, nir_def *face, nir_def *coords,
    nir_def *const tc[] = { ny, ny, z, nz, ny, ny };
    nir_def *const ma[] = { x, nx, y, ny, z, nz };
 
-   *sc_out = ge8320_face_value(b, face, sc);
-   *tc_out = ge8320_face_value(b, face, tc);
-   *ma_out = ge8320_face_value(b, face, ma);
+   return (struct ge8320_cube_axes){
+      .sc = ge8320_face_value(b, face, sc),
+      .tc = ge8320_face_value(b, face, tc),
+      .ma = ge8320_face_value(b, face, ma),
+   };
 }
 
-/* Cube face selection and projection, following the Vulkan cube map rules.
- * The tie-breaking order matches the reference rule the conformance tests use
- * (selectCubeFace(): strict major axis first, then +X/-X, +Y/-Y, +Z/-Z). */
-static void
-ge8320_cube_project(nir_builder *b, nir_def *coords, nir_def **face_out,
-                    nir_def **s_out, nir_def **t_out)
+/* Vulkan layer order: +X, -X, +Y, -Y, +Z, -Z. */
+static nir_def *
+ge8320_axis_face(nir_builder *b, nir_def *coord, unsigned axis)
+{
+   return nir_bcsel(b, nir_fge(b, coord, nir_imm_float(b, 0.0f)),
+                    nir_imm_int(b, 2 * axis), nir_imm_int(b, 2 * axis + 1));
+}
+
+static nir_def *
+ge8320_cube_uv(nir_builder *b, nir_def *c, nir_def *ma)
+{
+   return nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, c, ma), 1.0f), 0.5f);
+}
+
+/* Select strict majors first. At tied maxima pick X for X/Y, Z for X/Z,
+ * Y for Y/Z, and X for a three-way tie. Retain the ordered comparisons and
+ * explicit tie tests, including their behavior on NaNs and signed zeros.
+ */
+static struct ge8320_cube_projection
+ge8320_cube_project(nir_builder *b, nir_def *coords)
 {
    nir_def *x = nir_channel(b, coords, 0);
    nir_def *y = nir_channel(b, coords, 1);
@@ -1111,18 +1046,9 @@ ge8320_cube_project(nir_builder *b, nir_def *coords, nir_def **face_out,
    nir_def *ax = nir_fabs(b, x);
    nir_def *ay = nir_fabs(b, y);
    nir_def *az = nir_fabs(b, z);
-   nir_def *face_x = nir_bcsel(b,
-                               nir_fge(b, x, nir_imm_float(b, 0.0f)),
-                               nir_imm_int(b, GE8320_CUBE_FACE_POSITIVE_X),
-                               nir_imm_int(b, GE8320_CUBE_FACE_NEGATIVE_X));
-   nir_def *face_y = nir_bcsel(b,
-                               nir_fge(b, y, nir_imm_float(b, 0.0f)),
-                               nir_imm_int(b, GE8320_CUBE_FACE_POSITIVE_Y),
-                               nir_imm_int(b, GE8320_CUBE_FACE_NEGATIVE_Y));
-   nir_def *face_z = nir_bcsel(b,
-                               nir_fge(b, z, nir_imm_float(b, 0.0f)),
-                               nir_imm_int(b, GE8320_CUBE_FACE_POSITIVE_Z),
-                               nir_imm_int(b, GE8320_CUBE_FACE_NEGATIVE_Z));
+   nir_def *face_x = ge8320_axis_face(b, x, 0);
+   nir_def *face_y = ge8320_axis_face(b, y, 1);
+   nir_def *face_z = ge8320_axis_face(b, z, 2);
    nir_def *x_major = nir_iand(b, nir_flt(b, ay, ax), nir_flt(b, az, ax));
    nir_def *y_major = nir_iand(b, nir_flt(b, ax, ay), nir_flt(b, az, ay));
    nir_def *z_major = nir_iand(b, nir_flt(b, ax, az), nir_flt(b, ay, az));
@@ -1140,17 +1066,44 @@ ge8320_cube_project(nir_builder *b, nir_def *coords, nir_def **face_out,
    nir_def *face = nir_bcsel(b, x_major, face_x,
                              nir_bcsel(b, y_major, face_y,
                                        nir_bcsel(b, z_major, face_z, tie)));
-   nir_def *sc_value;
-   nir_def *tc_value;
-   nir_def *ma_value;
+   const struct ge8320_cube_axes axes = ge8320_cube_axes(b, face, coords);
+   return (struct ge8320_cube_projection){
+      .face = face,
+      .axes = axes,
+      .s = ge8320_cube_uv(b, axes.sc, axes.ma),
+      .t = ge8320_cube_uv(b, axes.tc, axes.ma),
+   };
+}
 
-   ge8320_cube_axes(b, face, coords, &sc_value, &tc_value, &ma_value);
+static nir_def *
+ge8320_cube_gradient(nir_builder *b, nir_def *c, nir_def *dc,
+                      nir_def *ma, nir_def *dma, nir_def *inv_ma2, nir_def *scale)
+{
+   return nir_fmul(b, scale, nir_fmul(b, inv_ma2,
+      nir_fsub(b, nir_fmul(b, dc, ma), nir_fmul(b, c, dma))));
+}
 
-   *face_out = face;
-   *s_out = nir_fmul_imm(
-      b, nir_fadd_imm(b, nir_fdiv(b, sc_value, ma_value), 1.0f), 0.5f);
-   *t_out = nir_fmul_imm(
-      b, nir_fadd_imm(b, nir_fdiv(b, tc_value, ma_value), 1.0f), 0.5f);
+static nir_def *
+ge8320_cube_scale_lod(nir_builder *b, const struct ge8320_cube_projection *proj,
+                       nir_def *coords, nir_def *size)
+{
+   const struct ge8320_cube_axes a = proj->axes;
+   const struct ge8320_cube_axes grad[] = {
+      ge8320_cube_axes(b, proj->face, nir_ddx(b, coords)),
+      ge8320_cube_axes(b, proj->face, nir_ddy(b, coords)),
+   };
+   nir_def *inv_ma2 = nir_frcp(b, nir_fmul(b, a.ma, a.ma));
+   nir_def *sx = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 0)), 0.5f);
+   nir_def *sy = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 1)), 0.5f);
+   nir_def *u[2], *v[2], *length2[2];
+   for (unsigned i = 0; i < 2; i++) {
+      u[i] = ge8320_cube_gradient(b, a.sc, grad[i].sc, a.ma, grad[i].ma, inv_ma2, sx);
+      v[i] = ge8320_cube_gradient(b, a.tc, grad[i].tc, a.ma, grad[i].ma, inv_ma2, sy);
+   }
+   for (unsigned i = 0; i < 2; i++)
+      length2[i] = nir_fadd(b, nir_fmul(b, u[i], u[i]), nir_fmul(b, v[i], v[i]));
+
+   return nir_flog2(b, nir_fsqrt(b, nir_fmax(b, length2[0], length2[1])));
 }
 
 /* GE8320 ignores TEXSTATE_SAMPLER_WORD1.cemedge_dontfilter; emulate
@@ -1164,30 +1117,19 @@ ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
                               pco_data *data,
                               pco_ctx *ctx UNUSED)
 {
-   nir_def *face;
-   nir_def *s;
-   nir_def *t;
-   nir_def *tex_meta;
-   nir_def *layer_size;
-   nir_def *base_addr;
-   nir_def *addr;
-   pco_smp_params face_params;
-   nir_intrinsic_instr *smp;
+   const struct ge8320_cube_projection proj = ge8320_cube_project(b, params->coords);
+   nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, tex_elem,
+                                            .desc_set = tex_desc_set,
+                                            .binding = tex_binding);
+   nir_def *layer_size = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+   nir_def *base_addr = params->addr_lo
+                           ? nir_vec2(b, params->addr_lo, params->addr_hi)
+                           : usclib_tex_state_address(b, params->tex_state);
+   nir_def *addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0),
+                                 nir_channel(b, base_addr, 1),
+                                 nir_imul(b, proj.face, layer_size));
 
-   ge8320_cube_project(b, params->coords, &face, &s, &t);
-
-   tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, tex_elem,
-                                    .desc_set = tex_desc_set,
-                                    .binding = tex_binding);
-   layer_size = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
-   base_addr = params->addr_lo
-                  ? nir_vec2(b, params->addr_lo, params->addr_hi)
-                  : usclib_tex_state_address(b, params->tex_state);
-   addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0),
-                        nir_channel(b, base_addr, 1),
-                        nir_imul(b, face, layer_size));
-
-   face_params = *params;
+   pco_smp_params face_params = *params;
    face_params.tex_state =
       nir_load_tex_state_pco(b,
                              ROGUE_NUM_TEXSTATE_DWORDS,
@@ -1195,7 +1137,7 @@ ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
                              .desc_set = tex_desc_set,
                              .binding = tex_binding,
                              .flags = 1 /* 2D face state */);
-   face_params.coords = nir_vec2(b, s, t);
+   face_params.coords = nir_vec2(b, proj.s, proj.t);
    face_params.sampler_dim = GLSL_SAMPLER_DIM_2D;
    face_params.proj = NULL;
    face_params.array_index = NULL;
@@ -1209,46 +1151,19 @@ ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
     * the face-local scale factor (magnification/minification choice) with the
     * hardware coefficient query (clamped mip level); explicit LOD is used
     * unchanged. */
-   if (params->lod_replace) {
-      face_params.lod_replace = params->lod_replace;
-   } else {
-      nir_def *size = ge8320_tex_size_2d(b, params->tex_state,
-                                         nir_imm_int(b, 0));
-      nir_def *sc, *tc, *ma, *dx_sc, *dx_tc, *dx_ma, *dy_sc, *dy_tc, *dy_ma;
-      ge8320_cube_axes(b, face, params->coords, &sc, &tc, &ma);
-      ge8320_cube_axes(b, face, nir_ddx(b, params->coords),
-                       &dx_sc, &dx_tc, &dx_ma);
-      ge8320_cube_axes(b, face, nir_ddy(b, params->coords),
-                       &dy_sc, &dy_tc, &dy_ma);
-      nir_def *inv_ma2 = nir_frcp(b, nir_fmul(b, ma, ma));
-      nir_def *sx = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 0)), 0.5f);
-      nir_def *sy = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 1)), 0.5f);
-      nir_def *dx_u = nir_fmul(b, sx, nir_fmul(b, inv_ma2,
-         nir_fsub(b, nir_fmul(b, dx_sc, ma), nir_fmul(b, sc, dx_ma))));
-      nir_def *dx_v = nir_fmul(b, sy, nir_fmul(b, inv_ma2,
-         nir_fsub(b, nir_fmul(b, dx_tc, ma), nir_fmul(b, tc, dx_ma))));
-      nir_def *dy_u = nir_fmul(b, sx, nir_fmul(b, inv_ma2,
-         nir_fsub(b, nir_fmul(b, dy_sc, ma), nir_fmul(b, sc, dy_ma))));
-      nir_def *dy_v = nir_fmul(b, sy, nir_fmul(b, inv_ma2,
-         nir_fsub(b, nir_fmul(b, dy_tc, ma), nir_fmul(b, tc, dy_ma))));
-      nir_def *dx = nir_fadd(b, nir_fmul(b, dx_u, dx_u),
-                             nir_fmul(b, dx_v, dx_v));
-      nir_def *dy = nir_fadd(b, nir_fmul(b, dy_u, dy_u),
-                             nir_fmul(b, dy_v, dy_v));
-      nir_def *scale_lod =
-         nir_flog2(b, nir_fsqrt(b, nir_fmax(b, dx, dy)));
+   if (!params->lod_replace) {
+      nir_def *size = ge8320_tex_size_2d(b, params->tex_state, nir_imm_int(b, 0));
+      nir_def *scale_lod = ge8320_cube_scale_lod(b, &proj, params->coords, size);
       pco_smp_params lod_params = *params;
-      nir_def *level_lod;
 
       lod_params.sample_coeffs = true;
       lod_params.sample_components = 0;
       lod_params.sample_raw = false;
       lod_params.write_data = NULL;
 
-      level_lod = lower_tex_query_lod(b,
-                                      params->coords,
-                                      &pco_emit_nir_smp(b, &lod_params)->def,
-                                      &lod_params, data, ctx);
+      nir_def *level_lod = lower_tex_query_lod(
+         b, params->coords, &pco_emit_nir_smp(b, &lod_params)->def,
+         &lod_params, data, ctx);
 
       if (params->lod_bias) {
          scale_lod = nir_fadd(b, scale_lod, params->lod_bias);
@@ -1295,10 +1210,7 @@ ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
    }
 
    data->common.uses.usclib = true;
-
-   smp = pco_emit_nir_smp(b, &face_params);
-
-   return &smp->def;
+   return &pco_emit_nir_smp(b, &face_params)->def;
 }
 
 static nir_def *lower_tex_shadow(nir_builder *b,
@@ -1378,14 +1290,14 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                                .desc_set = tex_desc_set,
                                                .binding = tex_binding);
 
-   nir_def *tex_meta = nir_load_tex_meta_pco(b,
-                                             PCO_IMAGE_META_COUNT,
-                                             tex_elem,
-                                             .desc_set = tex_desc_set,
-                                             .binding = tex_binding);
-
-   if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
+   if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod) {
+      nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                                PCO_IMAGE_META_COUNT,
+                                                tex_elem,
+                                                .desc_set = tex_desc_set,
+                                                .binding = tex_binding);
       return lower_tex_query_basic(b, tex, tex_state, tex_meta, data);
+   }
 
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
@@ -1394,7 +1306,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
                              .flags = tex->op == nir_texop_tg4);
-
    params.tex_state = tex_state;
    params.smp_state = smp_state;
 
@@ -1606,7 +1517,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    /* Compile-time eligibility for the GE8320 SNORM raw-tap reconstruction.
     * The format/filter/address/mip half of the condition is evaluated at
-    * runtime by ge8320_snorm_raw_cond() from the descriptor words. */
+    * runtime from the precomputed image/sampler metadata bits. */
    bool ge8320_snorm_raw =
       PVR_HAS_FEATURE(dev_info, sampler_snorm_raw_filter) &&
       (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
@@ -1638,20 +1549,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.sample_components = tex->def.num_components;
       smp = pco_emit_nir_smp(b, &params);
       result = &smp->def;
-
-      if (ge8320_snorm_raw) {
-         nir_def *cond =
-            ge8320_snorm_raw_cond(b, tex_state, smp_state);
-         nir_if *nif = nir_push_if(b, cond);
-         nir_def *raw =
-            ge8320_lower_snorm_raw(b, &params, ge8320_2d_coords, data,
-                                   tex_state, smp_state,
-                                   (enum gl_access_qualifier)tex->backend_flags);
-
-         raw = nir_trim_vector(b, raw, tex->def.num_components);
-         nir_pop_if(b, nif);
-         result = nir_if_phi(b, raw, result);
-      }
       break;
 
    case nir_texop_tg4: {
@@ -1669,13 +1566,23 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       if (PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta) &&
           ge8320_2d_border_dim && !tex->is_shadow && !use_int_coords &&
           !params.proj && nir_alu_type_get_base_type(tex->dest_type) == nir_type_float) {
-         nir_def *meta = nir_load_smp_meta_pco(b, PCO_SAMPLER_META_COUNT, smp_elem,
-                                               .desc_set = smp_desc_set,
-                                               .binding = smp_binding,
-                                               .component = PCO_SAMPLER_META_COMPARE_OP);
-         result = ge8320_gather_border(b, result, tex, original_coords,
-                                      original_offset, tex_state, smp_state,
-                                      meta, data);
+         nir_def *flags = nir_load_smp_meta_pco(
+            b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+            .component = PCO_SAMPLER_META_COMPARE_OP);
+         nir_def *enabled = nir_ine_imm(
+            b, nir_iand_imm(b, flags, PCO_SAMPLER_BORDER_GATHER), 0);
+
+         /* Keep the native gather unconditional for implicit derivatives. */
+         nir_if *nif = nir_push_if(b, enabled);
+         nir_def *rgb = nir_load_smp_meta_pco(
+            b, 3, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+            .component = PCO_SAMPLER_META_BORDER_R);
+         nir_def *corrected = ge8320_gather_border(b, result, tex,
+                                                 original_coords, original_offset,
+                                                 tex_state, smp_state, flags,
+                                                 rgb, data);
+         nir_pop_if(b, nif);
+         result = nir_if_phi(b, corrected, result);
       }
       break;
    }
@@ -1742,32 +1649,53 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       !use_int_coords &&
       !params.proj && !params.offset && !params.ms_index;
 
-   if (ge8320_punchthrough_border) {
-      nir_def *cond = ge8320_punchthrough_border_cond(
-         b, tex_state, smp_state, params.lod_replace != NULL);
+   if (ge8320_snorm_raw || ge8320_punchthrough_border) {
+      nir_def *img = nir_load_tex_meta_pco(
+         b, 1, tex_elem,
+         .desc_set = tex_desc_set,
+         .binding = tex_binding,
+         .component = PCO_IMAGE_META_PCK_INFO);
+      nir_def *smp_meta = nir_load_smp_meta_pco(
+         b, 1, smp_elem,
+         .desc_set = smp_desc_set,
+         .binding = smp_binding,
+         .component = PCO_SAMPLER_META_COMPARE_OP);
+      nir_if *fixup_if = nir_push_if(
+         b, ge8320_any_workaround_cond(b, img, smp_meta));
+      nir_def *fixup_result = result;
 
-      nir_if *outer_if = nir_push_if(b, cond);
-      nir_def *meta =
-         nir_load_smp_meta_pco(b, 3, smp_elem,
-                               .desc_set = smp_desc_set,
-                               .binding = smp_binding,
-                               .component = PCO_SAMPLER_META_BORDER_R);
-      nir_def *flags = nir_load_smp_meta_pco(b, 1, smp_elem,
-                                              .desc_set = smp_desc_set,
-                                              .binding = smp_binding,
-                                              .component = PCO_SAMPLER_META_COMPARE_OP);
+      if (ge8320_snorm_raw) {
+         nir_def *cond = ge8320_snorm_raw_cond(b, img, smp_meta);
+         nir_if *nif = nir_push_if(b, cond);
+         nir_def *raw =
+            ge8320_lower_snorm_raw(b, &params, ge8320_2d_coords, data,
+                                   tex_state, smp_state,
+                                   (enum gl_access_qualifier)tex->backend_flags);
 
-      nir_if *meta_if = nir_push_if(b, nir_ine_imm(b,
-         nir_iand_imm(b, flags, PCO_SAMPLER_BORDER_PUNCHTHROUGH), 0));
-      nir_def *corrected = ge8320_lower_punchthrough_border(
-         b, result, &params, ge8320_border_coords, tex_state, smp_state, meta,
-         data);
+         raw = nir_trim_vector(b, raw, tex->def.num_components);
+         nir_pop_if(b, nif);
+         fixup_result = nir_if_phi(b, raw, fixup_result);
+      }
 
-      nir_pop_if(b, meta_if);
-      nir_def *inside_result = nir_if_phi(b, corrected, result);
+      if (ge8320_punchthrough_border) {
+         nir_def *cond = ge8320_punchthrough_border_cond(
+            b, img, smp_meta, params.lod_replace != NULL);
+         nir_if *pif = nir_push_if(b, cond);
+         nir_def *meta =
+            nir_load_smp_meta_pco(b, 3, smp_elem,
+                                  .desc_set = smp_desc_set,
+                                  .binding = smp_binding,
+                                  .component = PCO_SAMPLER_META_BORDER_R);
+         nir_def *corrected = ge8320_lower_punchthrough_border(
+            b, fixup_result, &params, ge8320_border_coords, tex_state,
+            smp_state, meta, data);
 
-      nir_pop_if(b, outer_if);
-      result = nir_if_phi(b, inside_result, result);
+         nir_pop_if(b, pif);
+         fixup_result = nir_if_phi(b, corrected, fixup_result);
+      }
+
+      nir_pop_if(b, fixup_if);
+      result = nir_if_phi(b, fixup_result, result);
    }
 
    if (tex->is_shadow) {
@@ -1789,6 +1717,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        * -> Clamp the comparator to the range 0.0 - 1.0 for unorm formats.
        */
 
+      nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                                PCO_IMAGE_META_COUNT,
+                                                tex_elem,
+                                                .desc_set = tex_desc_set,
+                                                .binding = tex_binding);
       nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
       nir_def *is_unorm =
          nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_UNORM_OFFSET, 1);
