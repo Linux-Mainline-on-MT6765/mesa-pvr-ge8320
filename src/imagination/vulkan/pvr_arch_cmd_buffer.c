@@ -53,6 +53,7 @@
 #include "pvr_iface.h"
 #include "pvr_limits.h"
 #include "pvr_macros.h"
+#include "pvr_rogue_render.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
@@ -8513,64 +8514,11 @@ void pvr_arch_calculate_vertex_cam_size(const struct pvr_device_info *dev_info,
                                         uint32_t *const cam_size_out,
                                         uint32_t *const vs_max_instances_out)
 {
-   /* First work out the size of a vertex in the UVS and multiply by 4 for
-    * column ordering.
-    */
-   const uint32_t uvs_vertex_vector_size_in_dwords =
-      (vs_output_size + 1U + raster_enable * 4U) * 4U;
-   const uint32_t vdm_cam_size =
-      PVR_GET_FEATURE_VALUE(dev_info, vdm_cam_size, 32U);
-
-   /* This is a proxy for 8XE. */
-   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
-       vdm_cam_size < 96U) {
-      /* Comparisons are based on size including scratch per vertex vector. */
-      if (uvs_vertex_vector_size_in_dwords < (14U * 4U)) {
-         *cam_size_out = MIN2(31U, vdm_cam_size - 1U);
-         *vs_max_instances_out = 16U;
-      } else if (uvs_vertex_vector_size_in_dwords < (20U * 4U)) {
-         *cam_size_out = 15U;
-         *vs_max_instances_out = 16U;
-      } else if (uvs_vertex_vector_size_in_dwords < (28U * 4U)) {
-         *cam_size_out = 11U;
-         *vs_max_instances_out = 12U;
-      } else if (uvs_vertex_vector_size_in_dwords < (44U * 4U)) {
-         *cam_size_out = 7U;
-         *vs_max_instances_out = 8U;
-      } else if (PVR_HAS_FEATURE(dev_info,
-                                 simple_internal_parameter_format_v2) ||
-                 uvs_vertex_vector_size_in_dwords < (64U * 4U)) {
-         *cam_size_out = 7U;
-         *vs_max_instances_out = 4U;
-      } else {
-         *cam_size_out = 3U;
-         *vs_max_instances_out = 2U;
-      }
-   } else {
-      /* Comparisons are based on size including scratch per vertex vector. */
-      if (uvs_vertex_vector_size_in_dwords <= (32U * 4U)) {
-         /* output size <= 27 + 5 scratch. */
-         *cam_size_out = MIN2(95U, vdm_cam_size - 1U);
-         *vs_max_instances_out = 0U;
-      } else if (uvs_vertex_vector_size_in_dwords <= 48U * 4U) {
-         /* output size <= 43 + 5 scratch */
-         *cam_size_out = 63U;
-         if (PVR_GET_FEATURE_VALUE(dev_info, uvs_vtx_entries, 144U) < 288U)
-            *vs_max_instances_out = 16U;
-         else
-            *vs_max_instances_out = 0U;
-      } else if (uvs_vertex_vector_size_in_dwords <= 64U * 4U) {
-         /* output size <= 59 + 5 scratch. */
-         *cam_size_out = 31U;
-         if (PVR_GET_FEATURE_VALUE(dev_info, uvs_vtx_entries, 144U) < 288U)
-            *vs_max_instances_out = 16U;
-         else
-            *vs_max_instances_out = 0U;
-      } else {
-         *cam_size_out = 15U;
-         *vs_max_instances_out = 16U;
-      }
-   }
+   pvr_rogue_calc_vertex_cam_size(dev_info,
+                                       vs_output_size,
+                                       raster_enable,
+                                       cam_size_out,
+                                       vs_max_instances_out);
 }
 
 static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,

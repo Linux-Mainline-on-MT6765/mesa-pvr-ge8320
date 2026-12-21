@@ -112,6 +112,10 @@ struct pvr_drm_bo {
    struct pvr_drm *drm;
 
    void *map;
+   /* Number of CPU mappings sharing map. Fixed-address (placed) mappings and
+    * reserve mappings are exclusive and always have a count of one.
+    */
+   uint32_t map_refs;
    void *frontend;
 
    uint64_t size;

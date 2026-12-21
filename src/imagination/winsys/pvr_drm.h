@@ -206,6 +206,12 @@ void pvr_drm_static_memory_free(struct pvr_drm *drm);
 struct pvr_drm_vma *pvr_drm_static_vma(struct pvr_drm *drm,
                                        enum drm_pvr_heap_id heap_id);
 
+/* Install the firmware programs shared by all frontends into the static data
+ * carveouts. Must be called after pvr_drm_device_info_init().
+ */
+int pvr_drm_static_memory_fill(struct pvr_drm *drm,
+                               const struct pvr_device_info *dev_info);
+
 /* Buffer objects. */
 
 int pvr_drm_bo_create(struct pvr_drm *drm,

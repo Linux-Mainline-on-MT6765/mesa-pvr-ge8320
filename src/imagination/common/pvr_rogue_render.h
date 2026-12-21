@@ -93,6 +93,14 @@ void pvr_rogue_geom_state_stream_init(
    uint32_t fw_stream_capacity,
    uint32_t *const fw_stream_len_out);
 
+/* Append the GEOM0 extension header (and BRN49927 CR_TPU word when needed) to
+ * a geometry stream packed by pvr_rogue_geom_state_stream_init().
+ */
+void pvr_rogue_geom_state_stream_ext_init(const struct pvr_device_info *dev_info,
+                                          uint8_t *fw_stream,
+                                          uint32_t fw_stream_capacity,
+                                          uint32_t *const fw_stream_len_inout);
+
 uint32_t pvr_rogue_frag_km_stream_pbe_reg_words_offset(
    const struct pvr_device_info *dev_info);
 
@@ -119,5 +127,92 @@ void pvr_rogue_fragment_pr_stream_update(
    const struct pvr_rogue_fragment_pr_params *params,
    uint8_t *fw_stream,
    uint32_t fw_stream_len);
+
+/* Vulkan-free PBE state packing. */
+#define PVR_ROGUE_NUM_PBESTATE_STATE_WORDS 2
+#define PVR_ROGUE_NUM_PBESTATE_REG_WORDS 3
+
+enum pvr_rogue_pbe_gamma {
+   PVR_ROGUE_PBE_GAMMA_NONE,
+   /* For two-channel pack formats. */
+   PVR_ROGUE_PBE_GAMMA_RED,
+   PVR_ROGUE_PBE_GAMMA_REDGREEN,
+   /* For all other pack formats. */
+   PVR_ROGUE_PBE_GAMMA_ENABLED,
+};
+
+enum pvr_rogue_pbe_source_start {
+   PVR_ROGUE_PBE_STARTPOS_BIT0,
+   PVR_ROGUE_PBE_STARTPOS_BIT32,
+   PVR_ROGUE_PBE_STARTPOS_BIT64,
+   PVR_ROGUE_PBE_STARTPOS_BIT96,
+   PVR_ROGUE_PBE_STARTPOS_BIT128,
+   PVR_ROGUE_PBE_STARTPOS_BIT160,
+   PVR_ROGUE_PBE_STARTPOS_BIT192,
+   PVR_ROGUE_PBE_STARTPOS_BIT224,
+};
+
+enum pvr_rogue_memlayout {
+   PVR_ROGUE_MEMLAYOUT_LINEAR = 0,
+   PVR_ROGUE_MEMLAYOUT_TWIDDLED,
+   PVR_ROGUE_MEMLAYOUT_3DTWIDDLED,
+};
+
+struct pvr_rogue_pbe_surf_params {
+   uint64_t addr;
+   uint32_t stride;
+   uint32_t width;
+   uint32_t height;
+   uint32_t depth;
+
+   uint8_t swizzle[4];
+   uint32_t pbe_packmode;
+   uint32_t source_format;
+   uint32_t mem_layout;
+   uint32_t down_scale;
+   uint32_t nr_components;
+
+   bool is_normalized;
+   enum pvr_rogue_pbe_gamma gamma;
+};
+
+struct pvr_rogue_pbe_render_params {
+   /* Clipping params are in terms of pixels and are inclusive. */
+   uint32_t min_x_clip;
+   uint32_t max_x_clip;
+   uint32_t min_y_clip;
+   uint32_t max_y_clip;
+
+   uint32_t source_start;
+   uint32_t slice;
+   uint32_t mrt_index;
+
+   bool z_only_render;
+};
+
+void pvr_rogue_setup_pbe_empty_state(uint32_t words[2]);
+
+void pvr_rogue_setup_pbe_state(
+   const struct pvr_device_info *dev_info,
+   const struct pvr_rogue_pbe_surf_params *surface_params,
+   const struct pvr_rogue_pbe_render_params *render_params,
+   uint32_t pbe_cs_words[static const 2],
+   uint64_t pbe_reg_words[static const 3]);
+
+void pvr_rogue_calc_tiles_in_flight(
+   const struct pvr_device_info *dev_info,
+   const struct pvr_device_runtime_info *dev_runtime_info,
+   uint32_t msaa_mode,
+   uint32_t pixel_width,
+   bool paired_tiles,
+   uint32_t max_tiles_in_flight,
+   uint32_t *const isp_ctl_out,
+   uint32_t *const pixel_ctl_out);
+
+void pvr_rogue_calc_vertex_cam_size(const struct pvr_device_info *dev_info,
+                                         uint32_t vs_output_size,
+                                         bool raster_enable,
+                                         uint32_t *const cam_size_out,
+                                         uint32_t *const vs_max_instances_out);
 
 #endif /* PVR_ROGUE_RENDER_H */

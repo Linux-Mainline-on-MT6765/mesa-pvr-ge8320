@@ -4,6 +4,7 @@
 libpowervr_drm_files = files(
   'pvr_drm_bo.c',
   'pvr_drm_device.c',
+  'pvr_drm_static.c',
   'pvr_drm_submit.c',
   'pvr_drm_sync.c',
 )
@@ -18,6 +19,7 @@ libpowervr_drm = static_library(
   ],
   link_with : [
     libpowervr_common,
+    libpowervr_pdsc_precomp,
   ],
   dependencies : [
     dep_libdrm,

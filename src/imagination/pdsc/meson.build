@@ -80,8 +80,19 @@ idep_pdsc_precomp_programs = declare_dependency(
 
 libpowervr_pdsc_precomp = static_library(
   'pdsc_precomp',
-  [pdsc_precomp_programs],
-  include_directories : [inc_imagination],
+  [pdsc_precomp_programs, 'pdsc_static.c'],
+  include_directories : [
+    inc_imagination,
+    inc_include,
+    inc_src,
+    inc_compiler,
+    include_directories('.', '../pco/usclib', '../pco/uscgen',
+                        join_paths(meson.project_build_root(),
+                                   'src/imagination/pco/usclib'),
+                        join_paths(meson.project_build_root(),
+                                   'src/imagination/pco/uscgen')),
+  ],
+  link_with : [libpowervr_uscgen],
   c_args : [no_override_init_args],
   gnu_symbol_visibility : 'hidden',
   dependencies: [idep_mesautil],

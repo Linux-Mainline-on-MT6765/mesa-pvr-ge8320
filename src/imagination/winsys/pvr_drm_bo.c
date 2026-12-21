@@ -256,51 +256,91 @@ int pvr_drm_bo_map(struct pvr_drm_bo *const bo,
                    void *const addr,
                    void **const map_out)
 {
+   struct pvr_drm *const drm = bo->drm;
    uint64_t offset = 0;
    void *map = NULL;
    int ret;
 
-   assert(!bo->map);
+   /* Serialize mapping state. A placed mapping is exclusive, while ordinary
+    * mappings can be shared by several users of the same canonical BO (for
+    * example aliased dma-buf imports).
+    */
+   u_rwlock_wrlock(&drm->bo_lock);
 
-   ret = pvr_drm_get_bo_mmap_offset(bo->drm, bo->handle, &offset);
+   if (bo->map) {
+      if (addr || bo->map_refs == 0) {
+         ret = -EBUSY;
+         goto err_unlock;
+      }
+
+      bo->map_refs++;
+      *map_out = bo->map;
+
+      u_rwlock_wrunlock(&drm->bo_lock);
+      return 0;
+   }
+
+   ret = pvr_drm_get_bo_mmap_offset(drm, bo->handle, &offset);
    if (ret)
-      goto err_out;
+      goto err_unlock;
 
    ret = pvr_mmap(addr,
                   bo->size,
                   PROT_READ | PROT_WRITE,
                   MAP_SHARED,
-                  bo->drm->render_fd,
+                  drm->render_fd,
                   offset,
                   &map);
    if (ret)
-      goto err_out;
+      goto err_unlock;
 
    PVR_DRM_VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, true));
 
    pvr_drm_bo_acquire(bo);
    bo->map = map;
+   bo->map_refs = 1;
 
    *map_out = map;
 
+   u_rwlock_wrunlock(&drm->bo_lock);
    return 0;
 
-err_out:
+err_unlock:
+   u_rwlock_wrunlock(&drm->bo_lock);
    return ret;
 }
 
 int pvr_drm_bo_unmap(struct pvr_drm_bo *const bo, bool reserve)
 {
+   struct pvr_drm *const drm = bo->drm;
    int ret;
 
+   u_rwlock_wrlock(&drm->bo_lock);
+
    assert(bo->map);
+   assert(bo->map_refs > 0);
+
+   /* A reserve unmap replaces the mapping with a PROT_NONE reservation, so
+    * it is only valid for the exclusive placed mapping that owns it.
+    */
+   assert(!reserve || bo->map_refs == 1);
+
+   if (bo->map_refs > 1) {
+      bo->map_refs--;
+      u_rwlock_wrunlock(&drm->bo_lock);
+      return 0;
+   }
 
    ret = pvr_munmap(bo->map, bo->size, reserve);
 
    PVR_DRM_VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
 
    bo->map = NULL;
+   bo->map_refs = 0;
 
+   u_rwlock_wrunlock(&drm->bo_lock);
+
+   /* Outside bo_lock: unref takes the lock itself. */
    pvr_drm_bo_unref(bo);
 
    return ret;
