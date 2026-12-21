@@ -36,16 +36,39 @@ powervr_lower_load_ubo(nir_builder *b,
    nir_def *desc;
    unsigned binding = 0;
 
-   if (nir_src_is_const(intr->src[0]))
-      binding = nir_src_as_uint(intr->src[0]);
+   if (intr->intrinsic != nir_intrinsic_load_ubo &&
+       intr->intrinsic != nir_intrinsic_load_ubo_vec4)
+      return false;
 
    if (lower->binding_count == 0)
       return false;
+
+   if (nir_src_is_const(intr->src[0]))
+      binding = nir_src_as_uint(intr->src[0]);
 
    if (binding >= lower->binding_count)
       binding = 0;
 
    b->cursor = nir_before_instr(&intr->instr);
+
+   /* PCO only knows load_ubo with a byte offset. Undo load_ubo_vec4's vec4
+    * offset and component encoding first.
+    */
+   if (intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
+      nir_def *offset = nir_imul_imm(b, intr->src[1].ssa, 16);
+      unsigned component = nir_intrinsic_component(intr);
+
+      if (component) {
+         offset = nir_iadd_imm(b, offset,
+                               component * (intr->def.bit_size / 8));
+      }
+      nir_src_rewrite(&intr->src[1], offset);
+
+      intr->intrinsic = nir_intrinsic_load_ubo;
+      nir_intrinsic_set_range(intr, MAX2(lower->ubo_size, 1));
+      /* The byte offset is a multiple of the channel size. */
+      nir_intrinsic_set_align(intr, MAX2(intr->def.bit_size / 8, 1), 0);
+   }
 
    /* PCO expects {packed descriptor, element}. The buffer byte offset stays
     * in source 1 and is added by the translator.

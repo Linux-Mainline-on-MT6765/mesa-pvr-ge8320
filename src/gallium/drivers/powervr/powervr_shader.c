@@ -114,7 +114,7 @@ powervr_variant_key_init(struct powervr_context *ctx,
       struct pipe_constant_buffer *cb =
          &ctx->stage[MESA_SHADER_VERTEX].const_bufs[0];
 
-      key->vs_has_ubo = cb->buffer != NULL;
+      key->vs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
       key->vs_ubo_size = cb->buffer_size;
       key->vs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
    }
@@ -123,7 +123,7 @@ powervr_variant_key_init(struct powervr_context *ctx,
       struct pipe_constant_buffer *cb =
          &ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0];
 
-      key->fs_has_ubo = cb->buffer != NULL;
+      key->fs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
       key->fs_ubo_size = cb->buffer_size;
       key->fs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
    }
