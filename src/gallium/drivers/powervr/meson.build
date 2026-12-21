@@ -2,10 +2,22 @@
 # SPDX-License-Identifier: MIT
 
 libpowervr_files = files(
+  'powervr_batch.c',
   'powervr_context.c',
+  'powervr_draw.c',
+  'powervr_fb.c',
   'powervr_fence.c',
+  'powervr_job.c',
+  'powervr_nir.c',
+  'powervr_pool.c',
+  'powervr_ppp.c',
+  'powervr_program.c',
   'powervr_resource.c',
   'powervr_screen.c',
+  'powervr_shader.c',
+  'powervr_state.c',
+  'powervr_transfer.c',
+  'powervr_vdm.c',
 )
 
 libpowervr = static_library(
@@ -52,3 +64,7 @@ driver_powervr = declare_dependency(
     dep_libdrm,
   ],
 )
+
+if with_tests
+  subdir('tests')
+endif

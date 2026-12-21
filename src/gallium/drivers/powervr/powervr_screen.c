@@ -11,9 +11,11 @@
 #include "drm-uapi/drm_fourcc.h"
 
 #include "renderonly/renderonly.h"
+#include "util/hash_table.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/simple_mtx.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_screen.h"
@@ -24,12 +26,18 @@
 #include "winsys/pvr_drm.h"
 
 #include "powervr_context.h"
+#include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_public.h"
 #include "powervr_resource.h"
 #include "powervr_screen.h"
+#include "powervr_shader.h"
 
 #define POWERVR_DRM_ALLOC_SCOPE PVR_DRM_ALLOC_SCOPE_INSTANCE
+
+#define POWERVR_GENERAL_POOL_SIZE (2 * 1024 * 1024)
+#define POWERVR_PDS_POOL_SIZE (1 * 1024 * 1024)
+#define POWERVR_USC_POOL_SIZE (1 * 1024 * 1024)
 
 static void *
 powervr_drm_alloc_cb(UNUSED void *cookie, size_t size, size_t align,
@@ -141,10 +149,10 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
 
 static void
 powervr_query_dmabuf_modifiers(UNUSED struct pipe_screen *pscreen,
-                               enum pipe_format format, int max,
-                               uint64_t *modifiers,
-                               unsigned int *external_only,
-                               int *count)
+                              enum pipe_format format, int max,
+                              uint64_t *modifiers,
+                              unsigned int *external_only,
+                              int *count)
 {
    if (!powervr_format_supported(format)) {
       *count = 0;
@@ -231,14 +239,61 @@ powervr_init_caps(struct powervr_screen *screen)
    /* SIPF limit of this GPU; only linear 8-bit RGBA formats are enabled. */
    caps->max_texture_2d_size = 4096;
 
-   /* Fences are sync object waits; native fence fd export is not wired up. */
+   caps->constant_buffer_offset_alignment = 4;
+   caps->shader_buffer_offset_alignment = 4;
+
+   /* Fences are sync object waits; fence_fd export is implemented but import
+    * is not wired up yet, so don't advertise native fence fds.
+    */
    caps->native_fence_fd = false;
+
+   screen->max_render_size = 4096;
+}
+
+static bool
+powervr_variant_key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct powervr_variant_key)) == 0;
+}
+
+static uint32_t
+powervr_variant_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct powervr_variant_key));
+}
+
+static void
+powervr_screen_programs_fini(struct powervr_screen *screen)
+{
+   if (screen->programs) {
+      hash_table_foreach (screen->programs, entry) {
+         struct powervr_variant *variant = entry->data;
+
+         free(entry->key);
+         powervr_program_destroy(variant);
+      }
+
+      _mesa_hash_table_destroy(screen->programs, NULL);
+      screen->programs = NULL;
+   }
+
+   simple_mtx_destroy(&screen->program_lock);
 }
 
 static void
 powervr_screen_destroy(struct pipe_screen *pscreen)
 {
    struct powervr_screen *screen = powervr_screen(pscreen);
+
+   powervr_screen_programs_fini(screen);
+
+   powervr_pool_fini(&screen->general_pool);
+   powervr_pool_fini(&screen->pds_pool);
+   powervr_pool_fini(&screen->usc_pool);
+
+   pvr_drm_fl_destroy(screen->global_fl);
+   pvr_drm_vma_unmap(screen->global_fl_vma);
+   pvr_drm_vma_free(screen->global_fl_vma);
 
    ralloc_free(screen->pco);
 
@@ -293,9 +348,33 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
       goto err_close_drm;
    }
 
+   ret = pvr_drm_static_memory_fill(drm, dev_info);
+   if (ret) {
+      mesa_loge("powervr: failed to fill the static firmware memory (%d)",
+                ret);
+      goto err_close_drm;
+   }
+
+   if (!powervr_global_fl_init(screen)) {
+      mesa_loge("powervr: failed to create the global free list");
+      goto err_close_drm;
+   }
+
+   powervr_pool_init(&screen->general_pool, screen, DRM_PVR_HEAP_GENERAL,
+                     POWERVR_GENERAL_POOL_SIZE, 64);
+   powervr_pool_init(&screen->pds_pool, screen, DRM_PVR_HEAP_PDS_CODE_DATA,
+                     POWERVR_PDS_POOL_SIZE, 64);
+   powervr_pool_init(&screen->usc_pool, screen, DRM_PVR_HEAP_USC_CODE,
+                     POWERVR_USC_POOL_SIZE, 64);
+
+   simple_mtx_init(&screen->program_lock, mtx_plain);
+   screen->programs = _mesa_hash_table_create(NULL,
+                                             powervr_variant_key_hash,
+                                             powervr_variant_key_equal);
+
    screen->pco = pco_ctx_create(dev_info, pvr_drm_runtime(drm), screen);
    if (!screen->pco)
-      goto err_close_drm;
+      goto err_pools;
 
    pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
@@ -332,6 +411,15 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
    powervr_init_shader_caps(&screen->base);
 
    return &screen->base;
+
+err_pools:
+   powervr_screen_programs_fini(screen);
+   powervr_pool_fini(&screen->general_pool);
+   powervr_pool_fini(&screen->pds_pool);
+   powervr_pool_fini(&screen->usc_pool);
+   pvr_drm_fl_destroy(screen->global_fl);
+   pvr_drm_vma_unmap(screen->global_fl_vma);
+   pvr_drm_vma_free(screen->global_fl_vma);
 
 err_close_drm:
    pvr_drm_close(drm);

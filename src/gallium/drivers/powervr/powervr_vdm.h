@@ -1,0 +1,84 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef POWERVR_VDM_H
+#define POWERVR_VDM_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "util/u_dynarray.h"
+
+#include "pvr_types.h"
+
+struct pvr_device_info;
+
+struct powervr_vdm_index {
+   bool indexed;
+   bool index_u32;
+   uint32_t index_count;
+   uint32_t instance_count;
+   int32_t index_bias;
+   uint32_t first_index;
+   uint32_t start;
+   pvr_dev_addr_t index_addr;
+};
+
+struct powervr_vdm_vs {
+   uint32_t cam_size;
+   uint32_t max_instances;
+   uint32_t vtxins;
+   uint32_t vtxouts;
+   uint32_t pds_temps;
+   uint32_t pds_data_dwords;
+   uint32_t vs_data_addr;
+   uint32_t vs_code_addr;
+   bool flatshade_last_vertex;
+};
+
+/* VDM control stream emitters. All addresses are GPU virtual addresses unless
+ * documented otherwise.
+ */
+void powervr_vdm_emit_ppp(struct util_dynarray *vdm,
+                          pvr_dev_addr_t ppp_addr,
+                          uint32_t word_count);
+void powervr_vdm_emit_pds(struct util_dynarray *vdm,
+                          uint32_t state0,
+                          uint32_t state1,
+                          uint32_t state2);
+void powervr_vdm_emit_vs(struct util_dynarray *vdm,
+                         const struct powervr_vdm_vs *vs);
+void powervr_vdm_emit_index(struct util_dynarray *vdm,
+                            const struct powervr_vdm_index *index);
+void powervr_vdm_emit_terminate(struct util_dynarray *vdm);
+
+#define POWERVR_FRAG_STREAM_SIZE 384
+
+struct powervr_frag_params {
+   pvr_dev_addr_t scissor_addr;
+   pvr_dev_addr_t border_table_addr;
+
+   uint64_t pbe_reg_words[8][3];
+
+   uint64_t bgnd_words[3];
+
+   uint32_t pixel_ctl;
+   uint32_t isp_ctl_bits;
+
+   uint32_t eot_pds_data_offset;
+
+   bool enable_bg_tag;
+   bool process_empty_tiles;
+};
+
+/* Pack the two ISP scissor words. Maxima are exclusive pixel coordinates. */
+void powervr_vdm_pack_scissor(uint32_t words[2], uint32_t width, uint32_t height);
+
+/* Pack the 384-byte GE8320 fragment job stream. Returns the byte length. */
+uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
+                                      const struct powervr_frag_params *params,
+                                      const struct pvr_device_info *dev_info);
+
+#endif /* POWERVR_VDM_H */

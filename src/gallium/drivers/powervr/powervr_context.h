@@ -6,14 +6,74 @@
 #ifndef POWERVR_CONTEXT_H
 #define POWERVR_CONTEXT_H
 
-#include "pipe/p_context.h"
+#include <stdbool.h>
+#include <stdint.h>
 
+#include "pipe/p_context.h"
+#include "pipe/p_defines.h"
+#include "pipe/p_state.h"
+
+#include "util/hash_table.h"
+#include "util/list.h"
+
+#include "powervr_fb.h"
+#include "powervr_job.h"
+
+struct powervr_batch;
+struct powervr_blend_state;
+struct powervr_dsa_state;
+struct powervr_rasterizer_state;
 struct powervr_screen;
+struct powervr_shader_state;
+struct powervr_vertex_elements_state;
+struct powervr_variant;
+
+struct powervr_stage_state {
+   struct pipe_constant_buffer const_bufs[PIPE_MAX_CONSTANT_BUFFERS];
+};
 
 struct powervr_context {
    struct pipe_context base;
 
    struct powervr_screen *screen;
+
+   struct powervr_job_ctx job;
+
+   struct powervr_framebuffer_state *fb;
+   struct powervr_batch *recording;
+   struct list_head submitted;
+
+   /* Completion fence of the most recent submission. */
+   struct pipe_fence_handle *last_submit;
+
+   struct powervr_shader_state *vs;
+   struct powervr_shader_state *fs;
+   struct powervr_stage_state stage[MESA_SHADER_STAGES];
+
+   struct powervr_blend_state *blend;
+   struct powervr_dsa_state *dsa;
+   struct powervr_rasterizer_state *rasterizer;
+   struct powervr_vertex_elements_state *velems;
+
+   struct pipe_vertex_buffer vbufs[PIPE_MAX_ATTRIBS];
+   unsigned num_vbufs;
+
+   struct pipe_viewport_state viewport;
+   struct pipe_scissor_state scissor;
+   bool scissor_enabled;
+
+   struct pipe_blend_color blend_color;
+   struct pipe_stencil_ref stencil_ref;
+   uint32_t sample_mask;
+
+   void *sampler_states[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
+   struct pipe_sampler_view *
+      sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
+
+   struct hash_table *variants;
+
+   /* Whether the draw variant compiled without half-z normalization. */
+   bool variant_clip_halfz;
 };
 
 static inline struct powervr_context *
@@ -24,5 +84,24 @@ powervr_context(struct pipe_context *pctx)
 
 struct pipe_context *
 powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags);
+
+/* Flush the recording batch. If fence is non-NULL it receives a reference to
+ * the completion fence (or NULL for an empty batch).
+ */
+bool powervr_context_flush(struct powervr_context *ctx,
+                           struct pipe_fence_handle **fence,
+                           unsigned flags);
+
+/* Wait for every submitted batch touching the given BO. */
+void powervr_context_wait_on_bo(struct powervr_context *ctx,
+                                struct pvr_drm_bo *bo);
+
+/* Wait for all submitted work. */
+void powervr_context_wait_idle(struct powervr_context *ctx);
+
+void powervr_context_render_init(struct pipe_context *pctx);
+void powervr_context_draw_init(struct pipe_context *pctx);
+void powervr_context_state_init(struct pipe_context *pctx);
+void powervr_context_transfer_init(struct pipe_context *pctx);
 
 #endif /* POWERVR_CONTEXT_H */

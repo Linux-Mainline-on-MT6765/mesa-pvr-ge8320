@@ -1,0 +1,568 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "compiler/glsl_types.h"
+#include "pipe/p_defines.h"
+#include "compiler/shader_enums.h"
+#include "nir/nir.h"
+#include "pco/pco.h"
+#include "pco/pco_data.h"
+#include "util/bitscan.h"
+#include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/u_math.h"
+
+#include "common/pvr_iface.h"
+#include "common/pvr_limits.h"
+
+#include "powervr_context.h"
+#include "powervr_nir.h"
+#include "powervr_screen.h"
+#include "powervr_shader.h"
+
+#define ROGUE_USC_COEFFICIENT_SET_SIZE 4
+
+static void
+powervr_alloc_val(pco_range *list, unsigned *counter, unsigned location,
+                  unsigned dwords)
+{
+   list[location] = (pco_range){
+      .start = *counter,
+      .count = dwords,
+   };
+   *counter += dwords;
+}
+
+static void
+powervr_allocate_var(pco_range *list, unsigned *counter,
+                     nir_variable *var, unsigned dwords_each)
+{
+   unsigned slots = glsl_count_dword_slots(var->type, false);
+
+   list[var->data.location] = (pco_range){
+      .start = *counter,
+      .count = slots * dwords_each,
+   };
+   *counter += slots * dwords_each;
+}
+
+static void
+powervr_try_allocate_var(pco_range *list, unsigned *counter, nir_shader *nir,
+                         uint64_t bitset, nir_variable_mode mode,
+                         int location, unsigned dwords_each)
+{
+   if (!(bitset & BITFIELD64_BIT(location)))
+      return;
+
+   nir_variable *var = nir_find_variable_with_location(nir, mode, location);
+   assert(var);
+
+   powervr_allocate_var(list, counter, var, dwords_each);
+}
+
+static void
+powervr_setup_vs_sysvals(pco_data *data, nir_shader *nir)
+{
+   BITSET_DECLARE(system_values_read, SYSTEM_VALUE_MAX);
+   BITSET_COPY(system_values_read, nir->info.system_values_read);
+
+   gl_system_value sys_vals[] = {
+      SYSTEM_VALUE_VERTEX_ID,     SYSTEM_VALUE_INSTANCE_ID,
+      SYSTEM_VALUE_BASE_INSTANCE, SYSTEM_VALUE_BASE_VERTEX,
+      SYSTEM_VALUE_DRAW_ID,      SYSTEM_VALUE_VIEW_INDEX,
+   };
+
+   for (unsigned u = 0; u < ARRAY_SIZE(sys_vals); ++u) {
+      if (BITSET_TEST(system_values_read, sys_vals[u])) {
+         nir_intrinsic_op op = nir_intrinsic_from_system_value(sys_vals[u]);
+         unsigned dwords = nir_intrinsic_infos[op].dest_components;
+
+         assert(dwords > 0);
+         powervr_alloc_val(data->common.sys_vals,
+                           &data->common.vtxins,
+                           sys_vals[u],
+                           dwords);
+         BITSET_CLEAR(system_values_read, sys_vals[u]);
+      }
+   }
+}
+
+static void
+powervr_setup_vs_attribs(pco_data *data, nir_shader *nir)
+{
+   nir_foreach_shader_in_variable (var, nir)
+      powervr_allocate_var(data->vs.attribs, &data->common.vtxins, var, 1);
+}
+
+static void
+powervr_setup_vs_varyings(pco_data *data, nir_shader *nir)
+{
+   uint64_t vars_mask = nir->info.outputs_written &
+                        BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
+
+   /* Position is always first. */
+   powervr_try_allocate_var(data->vs.varyings,
+                            &data->vs.vtxouts,
+                            nir,
+                            nir->info.outputs_written,
+                            nir_var_shader_out,
+                            VARYING_SLOT_POS,
+                            1);
+
+   nir_foreach_variable_with_modes (var, nir, nir_var_shader_out) {
+      if (var->data.location < VARYING_SLOT_VAR0 ||
+          var->data.location >= VARYING_SLOT_VAR0 + MAX_VARYING)
+         continue;
+
+      unsigned components = glsl_get_components(var->type);
+
+      switch (var->data.interpolation) {
+      case INTERP_MODE_NONE:
+         var->data.interpolation = INTERP_MODE_SMOOTH;
+         FALLTHROUGH;
+
+      case INTERP_MODE_SMOOTH:
+         data->vs.f32_smooth += components;
+         break;
+
+      case INTERP_MODE_FLAT:
+         data->vs.f32_flat += components;
+         break;
+
+      case INTERP_MODE_NOPERSPECTIVE:
+         data->vs.f32_npc += components;
+         break;
+
+      default:
+         UNREACHABLE("");
+      }
+   }
+
+   /* Allocate smooth, non-perspective and flat varyings in a stable order. */
+   for (enum glsl_interp_mode interp = INTERP_MODE_SMOOTH;
+        interp <= INTERP_MODE_NOPERSPECTIVE; ++interp) {
+      uint64_t mask = vars_mask;
+
+      while (mask) {
+         int location = u_bit_scan64(&mask);
+         unsigned accum = 0;
+         bool match = true;
+
+         nir_foreach_variable_with_modes (var, nir, nir_var_shader_out) {
+            if (var->data.location != location)
+               continue;
+
+            if (var->data.interpolation != interp) {
+               match = false;
+               break;
+            }
+
+            accum += glsl_count_dword_slots(var->type, false);
+         }
+
+         if (match && accum)
+            powervr_alloc_val(data->vs.varyings,
+                              &data->vs.vtxouts,
+                              location,
+                              accum);
+      }
+   }
+
+   const gl_varying_slot last_slots[] = {
+      VARYING_SLOT_PSIZ,       VARYING_SLOT_VIEWPORT,   VARYING_SLOT_LAYER,
+      VARYING_SLOT_CLIP_DIST0, VARYING_SLOT_CLIP_DIST1,
+   };
+
+   for (unsigned u = 0; u < ARRAY_SIZE(last_slots); ++u) {
+      powervr_try_allocate_var(data->vs.varyings,
+                               &data->vs.vtxouts,
+                               nir,
+                               nir->info.outputs_written,
+                               nir_var_shader_out,
+                               last_slots[u],
+                               1);
+   }
+}
+
+static void
+powervr_setup_fs_varyings(pco_data *data, nir_shader *nir)
+{
+   uint64_t vars_mask = nir->info.inputs_read &
+                        BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
+
+   assert(!data->common.coeffs);
+
+   unsigned zw_count = !!data->fs.uses.z + !!data->fs.uses.w;
+   powervr_alloc_val(data->fs.varyings,
+                     &data->common.coeffs,
+                     VARYING_SLOT_POS,
+                     zw_count * ROGUE_USC_COEFFICIENT_SET_SIZE);
+
+   nir_variable *pntc = nir_find_variable_with_location(nir,
+                                                       nir_var_shader_in,
+                                                       VARYING_SLOT_PNTC);
+   if (pntc) {
+      powervr_allocate_var(data->fs.varyings,
+                           &data->common.coeffs,
+                           pntc,
+                           ROGUE_USC_COEFFICIENT_SET_SIZE);
+      data->fs.uses.pntc = true;
+   }
+
+   while (vars_mask) {
+      int location = u_bit_scan64(&vars_mask);
+      unsigned accum = 0;
+
+      nir_foreach_variable_with_modes (var, nir, nir_var_shader_in) {
+         if (var->data.location != location)
+            continue;
+
+         accum += glsl_count_dword_slots(var->type, false);
+      }
+
+      if (accum)
+         powervr_alloc_val(data->fs.varyings,
+                           &data->common.coeffs,
+                           location,
+                           accum * ROGUE_USC_COEFFICIENT_SET_SIZE);
+   }
+}
+
+static void
+powervr_setup_fs_sysvals(pco_data *data, nir_shader *nir)
+{
+   BITSET_DECLARE(system_values_read, SYSTEM_VALUE_MAX);
+   BITSET_COPY(system_values_read, nir->info.system_values_read);
+
+   gl_system_value sys_vals[] = {
+      SYSTEM_VALUE_FRONT_FACE,
+   };
+
+   for (unsigned u = 0; u < ARRAY_SIZE(sys_vals); ++u) {
+      if (BITSET_TEST(system_values_read, sys_vals[u])) {
+         nir_intrinsic_op op = nir_intrinsic_from_system_value(sys_vals[u]);
+         unsigned dwords = nir_intrinsic_infos[op].dest_components;
+
+         assert(dwords > 0);
+         powervr_alloc_val(data->common.sys_vals,
+                           &data->common.shareds,
+                           sys_vals[u],
+                           dwords);
+         BITSET_CLEAR(system_values_read, sys_vals[u]);
+      }
+   }
+
+   data->fs.meta = (pco_range){
+      .start = data->common.shareds++,
+      .count = 1,
+   };
+}
+
+static void
+powervr_setup_descriptors(pco_data *data,
+                          struct powervr_variant_key *key,
+                          bool is_vertex)
+{
+   bool has_ubo = is_vertex ? key->vs_has_ubo : key->fs_has_ubo;
+   bool inline_ubo = is_vertex ? key->vs_ubo_inline : key->fs_ubo_inline;
+   unsigned size = is_vertex ? key->vs_ubo_size : key->fs_ubo_size;
+
+   if (!has_ubo || !data->common.desc_sets[0].used)
+      return;
+
+   data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+
+   unsigned inline_dwords = DIV_ROUND_UP(size, 4);
+   unsigned count = inline_ubo ? inline_dwords : 4;
+
+   data->common.desc_sets[0].range = (pco_range){
+      .start = data->common.shareds,
+      .count = count,
+   };
+
+   data->common.desc_sets[0].bindings[0].range = (pco_range){
+      .start = data->common.shareds,
+      .count = count,
+      .stride = inline_ubo ? 0 : 4,
+   };
+
+   data->common.shareds += count;
+}
+
+static void
+powervr_setup_fs_outputs(pco_data *data)
+{
+   data->fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
+      .start = 0,
+      .count = 1,
+   };
+}
+
+static void
+powervr_setup_vs_data(pco_data *data,
+                      nir_shader *nir,
+                      struct powervr_variant_key *key)
+{
+   if (data->common.uses.preamble) {
+      data->common.preamble.start = data->common.shareds;
+      data->common.shareds += data->common.preamble.count;
+   }
+
+   powervr_setup_vs_sysvals(data, nir);
+   powervr_setup_vs_attribs(data, nir);
+   powervr_setup_vs_varyings(data, nir);
+   powervr_setup_descriptors(data, key, true);
+}
+
+static void
+powervr_setup_fs_data(pco_data *data,
+                      nir_shader *nir,
+                      struct powervr_variant_key *key)
+{
+   if (data->common.uses.preamble) {
+      data->common.preamble.start = data->common.shareds;
+      data->common.shareds += data->common.preamble.count;
+   }
+
+   powervr_setup_fs_sysvals(data, nir);
+   powervr_setup_fs_varyings(data, nir);
+   powervr_setup_descriptors(data, key, false);
+   powervr_setup_fs_outputs(data);
+}
+
+static void
+powervr_desc_set_init(pco_data *data, bool inline_ubo)
+{
+   pco_descriptor_set_data *set = &data->common.desc_sets[0];
+
+   set->binding_count = 1;
+   set->bindings = rzalloc_array(NULL, pco_binding_data, 1);
+   set->bindings[0].is_inline_ubo = inline_ubo;
+   set->bindings[0].is_img_smp = false;
+}
+
+static bool
+powervr_usc_upload(struct powervr_screen *screen,
+                   const void *code,
+                   unsigned size_B,
+                   struct powervr_pool_alloc *alloc_out)
+{
+   /* The USC prefetches the next instruction; keep a mapped 32-byte tail. */
+   const unsigned tail = 32;
+   struct powervr_pool_alloc alloc;
+
+   if (!powervr_pool_alloc(&screen->usc_pool, size_B + tail, 64, &alloc))
+      return false;
+
+   memcpy(alloc.map, code, size_B);
+   memset((uint8_t *)alloc.map + size_B, 0, tail);
+
+   *alloc_out = alloc;
+   return true;
+}
+
+struct powervr_variant *
+powervr_program_compile(struct powervr_context *ctx,
+                        struct powervr_shader_state *vs,
+                        struct powervr_shader_state *fs,
+                        struct powervr_variant_key *key)
+{
+   struct powervr_screen *screen = ctx->screen;
+   nir_shader *vs_nir = NULL, *fs_nir = NULL;
+   pco_data vs_data = { 0 }, fs_data = { 0 };
+   struct powervr_variant *variant;
+   pco_shader *vs_pco = NULL, *fs_pco = NULL;
+   struct powervr_lower_data vs_lower = { 0 }, fs_lower = { 0 };
+
+   if (!vs && !fs)
+      return NULL;
+
+   if (vs) {
+      vs_nir = nir_shader_clone(NULL, vs->nir);
+      if (!vs_nir)
+         return NULL;
+   }
+
+   if (fs) {
+      fs_nir = nir_shader_clone(NULL, fs->nir);
+      if (!fs_nir)
+         goto err_vs_nir;
+   }
+
+   powervr_nir_prepare(vs_nir, fs_nir, key->clip_halfz);
+
+   if (vs_nir) {
+      for (unsigned i = 0; i < VERT_ATTRIB_MAX; i++)
+         vs_data.vs.attrib_formats[i] = key->attrib_format[i];
+
+      if (key->vs_has_ubo)
+         powervr_desc_set_init(&vs_data, key->vs_ubo_inline);
+
+      vs_lower = (struct powervr_lower_data){
+         .ubo_inline = key->vs_ubo_inline,
+         .ubo_size = key->vs_ubo_size,
+         .binding_count = key->vs_has_ubo ? 1 : 0,
+      };
+   }
+
+   if (fs_nir) {
+      fs_data.fs.output_formats[FRAG_RESULT_DATA0] = key->fs_output_format;
+      fs_data.fs.z_replicate = ~0u;
+      fs_data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
+         .format = key->fs_output_format,
+         .colormask = 0xf,
+         .rgb = {
+            .func = PIPE_BLEND_ADD,
+            .src_factor = PIPE_BLENDFACTOR_ONE,
+            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+         },
+         .alpha = {
+            .func = PIPE_BLEND_ADD,
+            .src_factor = PIPE_BLENDFACTOR_ONE,
+            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+         },
+      };
+
+      if (key->fs_has_ubo)
+         powervr_desc_set_init(&fs_data, key->fs_ubo_inline);
+
+      fs_lower = (struct powervr_lower_data){
+         .ubo_inline = key->fs_ubo_inline,
+         .ubo_size = key->fs_ubo_size,
+         .binding_count = key->fs_has_ubo ? 1 : 0,
+      };
+   }
+
+   if (vs_nir)
+      pco_preprocess_nir(screen->pco, vs_nir, &vs_data);
+   if (fs_nir)
+      pco_preprocess_nir(screen->pco, fs_nir, &fs_data);
+
+   if (vs_nir && fs_nir) {
+      pco_link_nir(screen->pco, vs_nir, fs_nir, &vs_data, &fs_data);
+      pco_rev_link_nir(screen->pco, vs_nir, fs_nir);
+   }
+
+   if (vs_nir) {
+      if (!pco_lower_nir_with_abi(screen->pco,
+                                  vs_nir,
+                                  &vs_data,
+                                  &(const struct pco_lower_nir_opts){
+                                     .is_vulkan = false,
+                                     .lower_resources = powervr_lower_nir_resources,
+                                     .resource_data = &vs_lower,
+                                  }))
+         goto err_nir;
+   }
+
+   if (fs_nir) {
+      if (!pco_lower_nir_with_abi(screen->pco,
+                                  fs_nir,
+                                  &fs_data,
+                                  &(const struct pco_lower_nir_opts){
+                                     .is_vulkan = false,
+                                     .lower_resources = powervr_lower_nir_resources,
+                                     .resource_data = &fs_lower,
+                                  }))
+         goto err_nir;
+   }
+
+   if (vs_nir) {
+      pco_postprocess_nir(screen->pco, vs_nir, &vs_data);
+      powervr_setup_vs_data(&vs_data, vs_nir, key);
+   }
+
+   if (fs_nir) {
+      pco_postprocess_nir(screen->pco, fs_nir, &fs_data);
+      powervr_setup_fs_data(&fs_data, fs_nir, key);
+   }
+
+   if (vs_nir) {
+      vs_pco = pco_trans_nir(screen->pco, vs_nir, &vs_data, NULL);
+      if (!vs_pco)
+         goto err_nir;
+
+      pco_process_ir(screen->pco, vs_pco);
+      pco_encode_ir(screen->pco, vs_pco);
+   }
+
+   if (fs_nir) {
+      fs_pco = pco_trans_nir(screen->pco, fs_nir, &fs_data, NULL);
+      if (!fs_pco)
+         goto err_vs_pco;
+
+      pco_process_ir(screen->pco, fs_pco);
+      pco_encode_ir(screen->pco, fs_pco);
+   }
+
+   variant = rzalloc(NULL, struct powervr_variant);
+   if (!variant)
+      goto err_fs_pco;
+
+   variant->key = *key;
+   variant->refcount = 1;
+   variant->vs_data = vs_data;
+   variant->fs_data = fs_data;
+
+   if (vs_pco) {
+      variant->vs_entry = vs_data.common.entry_offset;
+      if (!powervr_usc_upload(screen,
+                              pco_shader_binary_data(vs_pco),
+                              pco_shader_binary_size(vs_pco),
+                              &variant->vs_usc))
+         goto err_variant;
+   }
+
+   if (fs_pco) {
+      variant->fs_entry = fs_data.common.entry_offset;
+      if (!powervr_usc_upload(screen,
+                              pco_shader_binary_data(fs_pco),
+                              pco_shader_binary_size(fs_pco),
+                              &variant->fs_usc))
+         goto err_vs_usc;
+   }
+
+   ralloc_free(vs_pco);
+   ralloc_free(fs_pco);
+   ralloc_free(vs_nir);
+   ralloc_free(fs_nir);
+
+   return variant;
+
+err_vs_usc:
+   powervr_pool_alloc_unref(&variant->vs_usc);
+
+err_variant:
+   ralloc_free(variant);
+
+err_fs_pco:
+   ralloc_free(fs_pco);
+
+err_vs_pco:
+   ralloc_free(vs_pco);
+
+err_nir:
+   ralloc_free(fs_nir);
+   ralloc_free(vs_nir);
+   return NULL;
+
+err_vs_nir:
+   ralloc_free(vs_nir);
+   return NULL;
+}
+
+void powervr_program_destroy(struct powervr_variant *variant)
+{
+   if (variant->fs_usc.block)
+      powervr_pool_alloc_unref(&variant->fs_usc);
+   if (variant->vs_usc.block)
+      powervr_pool_alloc_unref(&variant->vs_usc);
+   ralloc_free(variant);
+}

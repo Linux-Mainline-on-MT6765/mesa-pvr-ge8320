@@ -7,6 +7,7 @@
 #define POWERVR_FENCE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "pipe/p_state.h"
 
@@ -20,18 +21,19 @@ struct powervr_fence {
    struct pipe_reference reference;
    struct powervr_screen *screen;
 
-   /* Completion point of the submitted work. The point is owned by the
-    * context timeline unless owns_point is set, in which case this fence
-    * destroys the sync object when the last reference goes away.
+   /* Completion point of the submitted work. The sync object is owned by the
+    * fence and destroyed with it.
     */
    struct pvr_drm_point point;
-   bool owns_point;
 };
 
 void powervr_fence_screen_init(struct pipe_screen *pscreen);
 
 struct pipe_fence_handle *
-powervr_fence_create(struct powervr_screen *screen, struct pvr_drm_point point,
-                     bool owns_point);
+powervr_fence_create(struct powervr_screen *screen, struct pvr_drm_point point);
+
+bool powervr_fence_wait(struct powervr_screen *screen,
+                        struct pipe_fence_handle *fence,
+                        uint64_t timeout_ns);
 
 #endif /* POWERVR_FENCE_H */

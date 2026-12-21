@@ -1,0 +1,91 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef POWERVR_SHADER_H
+#define POWERVR_SHADER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pipe/p_state.h"
+
+#include "compiler/shader_enums.h"
+#include "nir/nir.h"
+#include "pco/pco.h"
+#include "pco/pco_data.h"
+
+#include "powervr_pool.h"
+
+struct powervr_context;
+struct powervr_screen;
+
+/* Keep small default-uniform blocks in shared registers. */
+#define POWERVR_UBO_INLINE_MAX_BYTES 256
+
+struct powervr_shader_state {
+   struct pipe_shader_state base;
+
+   mesa_shader_stage stage;
+   nir_shader *nir;
+   uint64_t serial;
+};
+
+struct powervr_variant_key {
+   uint64_t vs_serial;
+   uint64_t fs_serial;
+
+   uint16_t attrib_format[VERT_ATTRIB_MAX];
+   uint32_t attrib_location_mask;
+
+   uint16_t fs_output_format;
+
+   uint8_t clip_halfz;
+   uint8_t vs_has_ubo;
+   uint8_t fs_has_ubo;
+   uint8_t vs_ubo_inline;
+   uint8_t fs_ubo_inline;
+   uint8_t fs_meta;
+
+   uint32_t vs_ubo_size;
+   uint32_t fs_ubo_size;
+
+   uint32_t perf_options;
+};
+
+struct powervr_variant {
+   struct powervr_variant *next;
+   struct powervr_variant_key key;
+   unsigned refcount;
+
+   pco_data vs_data;
+   pco_data fs_data;
+
+   struct powervr_pool_alloc vs_usc;
+   struct powervr_pool_alloc fs_usc;
+
+   uint32_t vs_entry;
+   uint32_t fs_entry;
+};
+
+void powervr_shader_context_init(struct pipe_context *pctx);
+
+struct powervr_variant *
+powervr_variant_get(struct powervr_context *ctx,
+                    struct powervr_shader_state *vs,
+                    struct powervr_shader_state *fs,
+                    uint16_t fs_output_format,
+                    bool clip_halfz);
+
+void powervr_variant_unref(struct powervr_context *ctx,
+                           struct powervr_variant *variant);
+
+struct powervr_variant *
+powervr_program_compile(struct powervr_context *ctx,
+                        struct powervr_shader_state *vs,
+                        struct powervr_shader_state *fs,
+                        struct powervr_variant_key *key);
+void powervr_program_destroy(struct powervr_variant *variant);
+
+#endif /* POWERVR_SHADER_H */

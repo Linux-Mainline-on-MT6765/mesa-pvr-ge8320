@@ -1,0 +1,121 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef POWERVR_BATCH_H
+#define POWERVR_BATCH_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pipe/p_state.h"
+
+#include "util/list.h"
+#include "util/u_dynarray.h"
+
+#include "pvr_types.h"
+#include "winsys/pvr_drm.h"
+
+#include "powervr_pool.h"
+
+struct powervr_context;
+struct powervr_dataset;
+struct powervr_framebuffer_state;
+struct powervr_variant;
+
+struct powervr_batch_bo_ref {
+   struct pvr_drm_bo *bo;
+   bool write;
+};
+
+struct powervr_batch {
+   struct powervr_context *ctx;
+
+   struct powervr_framebuffer_state *fb;
+   struct powervr_dataset *rt;
+   uint32_t rt_data_index;
+
+   /* VDM control stream words. */
+   struct util_dynarray vdm;
+   /* Pool allocations kept alive until completion. */
+   struct util_dynarray uploads;
+   /* Resources kept alive until completion. */
+   struct util_dynarray resources;
+   /* Backing BOs for hazard tracking. */
+   struct util_dynarray bos;
+
+   struct pipe_fence_handle *fence;
+   struct list_head link;
+
+   bool has_clear;
+   bool has_draws;
+   uint32_t clear_color[4];
+
+   uint32_t max_shared_regs;
+};
+
+struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
+void powervr_batch_destroy(struct powervr_batch *batch);
+
+bool powervr_batch_add_upload(struct powervr_batch *batch,
+                              const struct powervr_pool_alloc *alloc);
+bool powervr_batch_add_resource(struct powervr_batch *batch,
+                                struct pipe_resource *res);
+bool powervr_batch_add_bo(struct powervr_batch *batch,
+                          struct pvr_drm_bo *bo,
+                          bool write);
+
+/* Record a full-target color clear. Returns false if the batch already has
+ * geometry and the caller must flush first.
+ */
+bool powervr_batch_clear(struct powervr_batch *batch,
+                         const union pipe_color_union *color);
+
+/* Seal the batch and submit it. On success the batch is moved to the
+ * context's submitted list and fence_out (if non-NULL) receives a reference to
+ * the completion fence.
+ */
+bool powervr_batch_submit(struct powervr_batch *batch,
+                          struct pipe_fence_handle **fence_out);
+
+/* Helpers shared with the draw path. */
+bool powervr_batch_ensure(struct powervr_context *ctx);
+
+/* Pack a GL clear color into the internal accumulation representation. The
+ * PBE performs the final memory permutation.
+ */
+void powervr_get_hw_clear_color(enum pipe_format format,
+                               const union pipe_color_union *color,
+                               uint32_t packed_out[4]);
+
+void *powervr_batch_upload(struct powervr_batch *batch,
+                          struct powervr_pool *pool,
+                          uint64_t size,
+                          uint64_t alignment,
+                          struct powervr_pool_alloc *alloc_out);
+bool powervr_batch_pds_upload(struct powervr_batch *batch,
+                              pdsc_program *program,
+                              uint32_t code_offset,
+                              const void *data,
+                              uint32_t data_size,
+                              struct powervr_pds_upload *upload_out);
+
+struct powervr_pds_raw {
+   struct powervr_pool_alloc alloc;
+   void *map;
+
+   uint32_t data_offset;
+   uint32_t data_size;
+   uint32_t code_offset;
+   uint32_t code_size;
+};
+
+bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
+                                  const uint32_t *data,
+                                  uint32_t data_dwords,
+                                  const uint32_t *code,
+                                  uint32_t code_dwords,
+                                  struct powervr_pds_raw *raw_out);
+
+#endif /* POWERVR_BATCH_H */

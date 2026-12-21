@@ -1,0 +1,564 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+/* Host packing assertions for the GE8320 reference values in the M1.4b
+ * hardware sheet. No device access.
+ */
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "util/macros.h"
+#include "util/u_math.h"
+
+#include "common/pvr_device_info.h"
+#include "common/pvr_rogue_render.h"
+#define __pvr_address_type pvr_dev_addr_t
+#define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
+#define __pvr_make_address(addr_u64) PVR_DEV_ADDR(addr_u64)
+
+#include "csbgen/rogue/cr.h"
+#include "csbgen/rogue/ipf.h"
+#include "csbgen/rogue/kmd_stream.h"
+#include "csbgen/rogue/pbestate.h"
+#include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/vdm.h"
+
+#include "powervr_batch.h"
+#include "powervr_ppp.h"
+#include "powervr_vdm.h"
+
+static unsigned failures;
+
+#define CHECK(cond)                                                     \
+   do {                                                                 \
+      if (!(cond)) {                                                    \
+         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+         failures++;                                                    \
+      }                                                                 \
+   } while (0)
+
+#define CHECK_EQ(actual, expected)                                           \
+   do {                                                                      \
+      uint64_t _a = (uint64_t)(actual);                                       \
+      uint64_t _e = (uint64_t)(expected);                                     \
+      if (_a != _e) {                                                        \
+         fprintf(stderr,                                                     \
+                 "FAIL %s:%d: %s == 0x%" PRIx64 ", expected 0x%" PRIx64 "\n", \
+                 __FILE__,                                                   \
+                 __LINE__,                                                   \
+                 #actual,                                                    \
+                 _a,                                                         \
+                 _e);                                                        \
+         failures++;                                                         \
+      }                                                                      \
+   } while (0)
+
+static void
+test_rt_geometry(const struct pvr_device_info *info)
+{
+   struct pvr_rt_mtile_info mtile = { 0 };
+   uint64_t stride, size;
+   uint64_t tpc_stride;
+
+   pvr_rogue_rt_mtile_info_setup(info, &mtile, 65, 49, 1);
+
+   CHECK_EQ(mtile.num_tiles_x, 5);
+   CHECK_EQ(mtile.num_tiles_y, 4);
+
+   /* SIPF v1: 5x4 tiles, 5 bytes per region header, rounded to dwords. */
+   CHECK_EQ(pvr_rogue_rt_get_isp_region_size(info, &mtile), 25);
+
+   pvr_rogue_rt_get_region_headers_stride_size(info, &mtile, 1, &stride, &size);
+   CHECK_EQ(stride, 128);
+   CHECK_EQ(size, 128);
+
+   pvr_rogue_rt_get_tail_ptr_stride_size(info, &mtile, 1, &stride, &tpc_stride);
+   CHECK_EQ(stride, 0);
+   CHECK_EQ(tpc_stride, 512);
+
+   /* Native allocation pitch for the 65-pixel RGBA8 target. */
+   CHECK_EQ(align(65 * 4, 64), 320);
+
+   /* MLIST: 65536 global pages + 48 local pages. */
+   CHECK_EQ(pvr_rogue_rt_get_mlist_size(65536ULL * 4096, 48ULL * 4096), 4096);
+}
+
+static void
+test_pbe(const struct pvr_device_info *info)
+{
+   const uint64_t addr = 0x123456780ULL;
+   uint32_t state[2];
+   uint64_t regs[3];
+   struct pvr_rogue_pbe_surf_params surf = {
+      .addr = addr,
+      /* The PBE stride is in pixels: 320-byte native pitch / 4. */
+      .stride = 320 / 4,
+      .width = 65,
+      .height = 49,
+      .depth = 1,
+      .swizzle = { 0, 1, 2, 3 },
+      .pbe_packmode = ROGUE_PBESTATE_PACKMODE_U8U8U8U8,
+      .source_format = ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL,
+      .mem_layout = PVR_ROGUE_MEMLAYOUT_LINEAR,
+      .nr_components = 4,
+      .is_normalized = true,
+      .gamma = PVR_ROGUE_PBE_GAMMA_NONE,
+   };
+   struct pvr_rogue_pbe_render_params render = {
+      .max_x_clip = 64,
+      .max_y_clip = 48,
+   };
+
+   pvr_rogue_setup_pbe_state(info, &surf, &render, state, regs);
+
+   CHECK_EQ(state[0], (uint32_t)(addr >> 2));
+   CHECK_EQ(state[1], ((uint32_t)((addr >> 34) & 0x3f)) | 0x82000);
+
+   {
+      struct ROGUE_PBESTATE_REG_WORD0 reg;
+
+      ROGUE_PBESTATE_REG_WORD0_unpack(&regs[0], &reg);
+      CHECK(reg.tilerelative);
+      CHECK_EQ(reg.memlayout, ROGUE_PBESTATE_MEMLAYOUT_LINEAR);
+      CHECK_EQ(reg.rotation, ROGUE_PBESTATE_ROTATION_TYPE_0_DEG);
+      CHECK(!reg.y_flip);
+      CHECK_EQ(reg.linestride, 39);
+      CHECK_EQ(reg.swiz_chan0, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0);
+      CHECK_EQ(reg.swiz_chan1, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1);
+      CHECK_EQ(reg.swiz_chan2, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2);
+      CHECK_EQ(reg.swiz_chan3, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN3);
+   }
+
+   {
+      struct ROGUE_PBESTATE_REG_WORD1 reg;
+
+      ROGUE_PBESTATE_REG_WORD1_unpack(&regs[1], &reg);
+      CHECK_EQ(reg.maxclip_x, 64);
+      CHECK_EQ(reg.maxclip_y, 48);
+      CHECK_EQ(reg.minclip_y, 0);
+      CHECK_EQ(reg.zslice, 0);
+      CHECK_EQ(reg.size_x, 0);
+      CHECK_EQ(reg.size_y, 0);
+      CHECK_EQ(regs[1], ((uint64_t)64 << 32) | 48);
+   }
+
+   CHECK_EQ(regs[2], 0);
+
+   /* BGRA memory order swaps channels 0 and 2. */
+   surf.swizzle[0] = 2;
+   surf.swizzle[1] = 1;
+   surf.swizzle[2] = 0;
+   surf.swizzle[3] = 3;
+   pvr_rogue_setup_pbe_state(info, &surf, &render, state, regs);
+
+   {
+      struct ROGUE_PBESTATE_REG_WORD0 reg;
+
+      ROGUE_PBESTATE_REG_WORD0_unpack(&regs[0], &reg);
+      CHECK_EQ(reg.swiz_chan0, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2);
+      CHECK_EQ(reg.swiz_chan1, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1);
+      CHECK_EQ(reg.swiz_chan2, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0);
+      CHECK_EQ(reg.swiz_chan3, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN3);
+   }
+
+   /* X8 forces one in the memory alpha lane. */
+   surf.swizzle[0] = 0;
+   surf.swizzle[1] = 1;
+   surf.swizzle[2] = 2;
+   surf.swizzle[3] = PIPE_SWIZZLE_1;
+   pvr_rogue_setup_pbe_state(info, &surf, &render, state, regs);
+
+   {
+      struct ROGUE_PBESTATE_REG_WORD0 reg;
+
+      ROGUE_PBESTATE_REG_WORD0_unpack(&regs[0], &reg);
+      CHECK_EQ(reg.swiz_chan3, ROGUE_PBESTATE_SWIZ_ONE);
+   }
+}
+
+static void
+test_clear_color(void)
+{
+   union pipe_color_union color = {
+      .f = { 1.0f, 0.0f, 0.5f, 1.0f },
+   };
+   uint32_t packed[4];
+
+   powervr_get_hw_clear_color(PIPE_FORMAT_R8G8B8A8_UNORM, &color, packed);
+
+   /* RGBA accumulation order, regardless of the memory format. */
+   CHECK_EQ(packed[0], 0xff8000ff);
+   CHECK_EQ(((uint8_t *)packed)[0], 255);
+   CHECK_EQ(((uint8_t *)packed)[1], 0);
+   CHECK_EQ(((uint8_t *)packed)[2], 128);
+   CHECK_EQ(((uint8_t *)packed)[3], 255);
+}
+
+static void
+test_ppp_terminate(void)
+{
+   uint32_t words[3];
+   uint32_t count;
+   struct ROGUE_TA_STATE_HEADER header;
+   struct ROGUE_TA_STATE_TERMINATE0 term0;
+   struct ROGUE_TA_STATE_TERMINATE1 term1;
+
+   count = powervr_ppp_pack_terminate(words, 5, 4);
+   CHECK_EQ(count, 3);
+
+   ROGUE_TA_STATE_HEADER_unpack(&words[0], &header);
+   CHECK(header.pres_terminate);
+
+   ROGUE_TA_STATE_TERMINATE0_unpack(&words[1], &term0);
+   CHECK_EQ(term0.clip_right, 4);
+   CHECK_EQ(term0.clip_bottom, 3);
+
+   ROGUE_TA_STATE_TERMINATE1_unpack(&words[2], &term1);
+   CHECK_EQ(term1.render_target, 0);
+   CHECK_EQ(term1.clip_left, 0);
+}
+
+static void
+test_geom_stream(const struct pvr_device_info *info)
+{
+   uint32_t stream[48 / 4] = { 0 };
+   uint32_t len;
+
+   pvr_rogue_geom_state_stream_init(info,
+                                    &(struct pvr_rogue_geom_state_params){
+                                       .ctrl_stream_addr =
+                                          PVR_DEV_ADDR(0x1000),
+                                       .border_colour_table_addr =
+                                          PVR_DEV_ADDR(0x2000),
+                                       .rgn_headers_stride = 128,
+                                       .geometry_terminate = true,
+                                       .force_new_state = false,
+                                       .max_shared_registers = 8,
+                                       .view_index = 0,
+                                    },
+                                    (uint8_t *)stream,
+                                    sizeof(stream),
+                                    &len);
+   CHECK_EQ(len, 40);
+
+   pvr_rogue_geom_state_stream_ext_init(info,
+                                         (uint8_t *)stream,
+                                         sizeof(stream),
+                                         &len);
+   CHECK_EQ(len, 48);
+
+   {
+      struct ROGUE_KMD_STREAM_HDR hdr;
+
+      ROGUE_KMD_STREAM_HDR_unpack((uint64_t *)&stream[0], &hdr);
+      CHECK_EQ(hdr.length, 40);
+   }
+
+   CHECK_EQ(stream[6], 0x202);
+
+   {
+      struct ROGUE_CR_TE_PSG psg;
+
+      ROGUE_CR_TE_PSG_unpack(&stream[7], &psg);
+      CHECK(psg.completeonterminate);
+      CHECK_EQ(psg.region_stride, 0);
+      CHECK_EQ(stream[7], 0x20000);
+   }
+
+   {
+      struct ROGUE_KMD_STREAM_EXTHDR_GEOM0 ext;
+
+      ROGUE_KMD_STREAM_EXTHDR_GEOM0_unpack(&stream[10], &ext);
+      CHECK(ext.has_brn49927);
+      CHECK_EQ(stream[10], 1);
+   }
+
+   {
+      struct ROGUE_CR_TPU tpu;
+
+      ROGUE_CR_TPU_unpack(&stream[11], &tpu);
+      CHECK(tpu.tag_cem_4k_face_packing);
+      CHECK_EQ(stream[11], 0x20);
+   }
+}
+
+static void
+test_index_list(void)
+{
+   struct util_dynarray vdm;
+
+   util_dynarray_init(&vdm, NULL);
+
+   /* Non-indexed, start = 4, count = 3. */
+   powervr_vdm_emit_index(&vdm,
+                          &(struct powervr_vdm_index){
+                             .indexed = false,
+                             .index_count = 3,
+                             .instance_count = 1,
+                             .start = 4,
+                          });
+
+   {
+      const uint32_t *w = vdm.data;
+
+      CHECK_EQ(vdm.size / sizeof(uint32_t), 3);
+      CHECK_EQ(w[0], 0x6a000600);
+      CHECK_EQ(w[1], 3);
+      CHECK_EQ(w[2], 4);
+   }
+
+   util_dynarray_clear(&vdm);
+
+   /* Indexed u16, first_index = 2, bias = -1. */
+   powervr_vdm_emit_index(&vdm,
+                          &(struct powervr_vdm_index){
+                             .indexed = true,
+                             .index_count = 3,
+                             .instance_count = 1,
+                             .index_bias = -1,
+                             .first_index = 2,
+                             .index_addr = PVR_DEV_ADDR(0x1004),
+                          });
+
+   {
+      const uint32_t *w = vdm.data;
+
+      CHECK_EQ(vdm.size / sizeof(uint32_t), 4);
+      CHECK_EQ(w[0], 0x7a020600);
+      CHECK_EQ(w[1], 0x1004);
+      CHECK_EQ(w[2], 3);
+      CHECK_EQ(w[3], 0xffffffff);
+   }
+
+   util_dynarray_clear(&vdm);
+
+   /* Indexed u32. */
+   powervr_vdm_emit_index(&vdm,
+                          &(struct powervr_vdm_index){
+                             .indexed = true,
+                             .index_u32 = true,
+                             .index_count = 3,
+                             .instance_count = 1,
+                             .index_bias = -1,
+                             .first_index = 2,
+                             .index_addr = PVR_DEV_ADDR(0x1008),
+                          });
+
+   {
+      const uint32_t *w = vdm.data;
+
+      CHECK_EQ(vdm.size / sizeof(uint32_t), 4);
+      CHECK_EQ(w[0], 0x7a040600);
+      CHECK_EQ(w[1], 0x1008);
+      CHECK_EQ(w[2], 3);
+      CHECK_EQ(w[3], 0xffffffff);
+   }
+
+   util_dynarray_clear(&vdm);
+
+   powervr_vdm_emit_terminate(&vdm);
+   CHECK_EQ(*(uint32_t *)vdm.data, 0xc0000000);
+
+   util_dynarray_fini(&vdm);
+}
+
+static void
+test_scissor(void)
+{
+   uint32_t words[2];
+   struct ROGUE_IPF_SCISSOR_WORD_0 word0;
+   struct ROGUE_IPF_SCISSOR_WORD_1 word1;
+
+   powervr_vdm_pack_scissor(words, 65, 49);
+
+   ROGUE_IPF_SCISSOR_WORD_0_unpack(&words[0], &word0);
+   CHECK_EQ(word0.scw0_xmin, 0);
+   CHECK_EQ(word0.scw0_xmax, 65);
+
+   ROGUE_IPF_SCISSOR_WORD_1_unpack(&words[1], &word1);
+   CHECK_EQ(word1.scw1_ymin, 0);
+   CHECK_EQ(word1.scw1_ymax, 49);
+}
+
+static void
+test_frag_stream(const struct pvr_device_info *info)
+{
+   uint8_t stream[POWERVR_FRAG_STREAM_SIZE];
+   struct pvr_device_runtime_info runtime = {
+      .total_reserved_partition_size = 1024 * 1024,
+      .num_phantoms = 1,
+   };
+   uint32_t isp_ctl, pixel_ctl;
+   struct powervr_frag_params params;
+   uint32_t len;
+
+   pvr_rogue_calc_tiles_in_flight(info,
+                                   &runtime,
+                                   ROGUE_CR_ISP_AA_MODE_TYPE_AA_NONE,
+                                   2,
+                                   false,
+                                   0,
+                                   &isp_ctl,
+                                   &pixel_ctl);
+
+   params = (struct powervr_frag_params){
+      .scissor_addr = PVR_DEV_ADDR(0x3000),
+      .border_table_addr = PVR_DEV_ADDR(0x4000),
+      .pixel_ctl = pixel_ctl,
+      .isp_ctl_bits = isp_ctl,
+      .eot_pds_data_offset = 0x80,
+      .enable_bg_tag = true,
+      .process_empty_tiles = true,
+   };
+
+   memset(stream, 0, sizeof(stream));
+   len = powervr_vdm_pack_frag_stream(stream, &params, info);
+
+   CHECK_EQ(len, 384);
+
+   {
+      struct ROGUE_KMD_STREAM_HDR hdr;
+
+      ROGUE_KMD_STREAM_HDR_unpack((uint64_t *)&stream[0], &hdr);
+      CHECK_EQ(hdr.length, 376);
+   }
+
+   {
+      struct ROGUE_CR_ISP_SCISSOR_BASE base;
+
+      ROGUE_CR_ISP_SCISSOR_BASE_unpack((uint64_t *)&stream[8], &base);
+      CHECK_EQ(base.addr.addr, 0x3000);
+   }
+
+   {
+      uint32_t word;
+
+      memcpy(&word, &stream[344], sizeof(word));
+      CHECK_EQ(word, 0x3ff);
+   }
+
+   {
+      uint32_t word;
+      struct ROGUE_CR_USC_PIXEL_OUTPUT_CTRL ctrl;
+
+      memcpy(&word, &stream[336], sizeof(word));
+      ROGUE_CR_USC_PIXEL_OUTPUT_CTRL_unpack(&word, &ctrl);
+      CHECK_EQ(ctrl.width, ROGUE_CR_PIXEL_WIDTH_2REGISTERS);
+      CHECK(ctrl.enable_4th_partition);
+   }
+
+   {
+      uint32_t word;
+      struct ROGUE_CR_ISP_CTL ctl;
+
+      memcpy(&word, &stream[352], sizeof(word));
+      ROGUE_CR_ISP_CTL_unpack(&word, &ctl);
+      CHECK(ctl.sample_pos);
+      CHECK(ctl.process_empty_tiles);
+      CHECK(ctl.pipe_enable != 0);
+   }
+
+   {
+      uint32_t word;
+      struct ROGUE_CR_EVENT_PIXEL_PDS_DATA data;
+
+      memcpy(&word, &stream[364], sizeof(word));
+      ROGUE_CR_EVENT_PIXEL_PDS_DATA_unpack(&word, &data);
+      CHECK_EQ(data.addr.addr, 0x80);
+   }
+
+   {
+      uint32_t word;
+      struct ROGUE_KMD_STREAM_EXTHDR_FRAG0 ext;
+
+      memcpy(&word, &stream[376], sizeof(word));
+      ROGUE_KMD_STREAM_EXTHDR_FRAG0_unpack(&word, &ext);
+      CHECK(ext.has_brn49927);
+   }
+
+   {
+      uint32_t word;
+      struct ROGUE_CR_TPU tpu;
+
+      memcpy(&word, &stream[380], sizeof(word));
+      ROGUE_CR_TPU_unpack(&word, &tpu);
+      CHECK(tpu.tag_cem_4k_face_packing);
+      CHECK_EQ(word, 0x20);
+   }
+}
+
+static void
+test_vs_limits(const struct pvr_device_info *info)
+{
+   uint32_t cam_size, max_instances;
+
+   /* 9 outputs: 4 position + 4 color + default PSIZ. */
+   pvr_rogue_calc_vertex_cam_size(info, 9, true, &cam_size,
+                                       &max_instances);
+   CHECK_EQ(cam_size, 15);
+   CHECK_EQ(max_instances, 16);
+
+   /* 8 outputs without PSIZ. */
+   pvr_rogue_calc_vertex_cam_size(info, 8, true, &cam_size,
+                                       &max_instances);
+   CHECK_EQ(cam_size, 31);
+   CHECK_EQ(max_instances, 16);
+}
+
+static void
+test_tiles_in_flight(const struct pvr_device_info *info)
+{
+   struct pvr_device_runtime_info runtime = {
+      .total_reserved_partition_size = 1024 * 1024,
+      .num_phantoms = 1,
+   };
+   uint32_t isp_ctl, pixel_ctl;
+   struct ROGUE_CR_USC_PIXEL_OUTPUT_CTRL pixel;
+   struct ROGUE_CR_ISP_CTL isp;
+
+   pvr_rogue_calc_tiles_in_flight(info,
+                                   &runtime,
+                                   ROGUE_CR_ISP_AA_MODE_TYPE_AA_NONE,
+                                   2,
+                                   false,
+                                   0,
+                                   &isp_ctl,
+                                   &pixel_ctl);
+
+   ROGUE_CR_USC_PIXEL_OUTPUT_CTRL_unpack(&pixel_ctl, &pixel);
+   CHECK_EQ(pixel.width, ROGUE_CR_PIXEL_WIDTH_2REGISTERS);
+   CHECK(pixel.enable_4th_partition);
+   CHECK(pixel.partition_mask != 0);
+
+   ROGUE_CR_ISP_CTL_unpack(&isp_ctl, &isp);
+   CHECK(isp.pipe_enable != 0);
+}
+
+int main(void)
+{
+   struct pvr_device_info info;
+
+   CHECK_EQ(pvr_device_info_init(&info, PVR_BVNC_PACK(22, 87, 104, 18)), 0);
+
+   test_rt_geometry(&info);
+   test_pbe(&info);
+   test_clear_color();
+   test_ppp_terminate();
+   test_scissor();
+   test_geom_stream(&info);
+   test_index_list();
+   test_frag_stream(&info);
+   test_vs_limits(&info);
+   test_tiles_in_flight(&info);
+
+   if (failures) {
+      fprintf(stderr, "%u checks failed\n", failures);
+      return 1;
+   }
+
+   return 0;
+}

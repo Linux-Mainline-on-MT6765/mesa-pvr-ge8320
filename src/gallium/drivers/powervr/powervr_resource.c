@@ -22,29 +22,6 @@
 #include "powervr_screen.h"
 #include "powervr_resource.h"
 
-/* The only layout implemented so far is a single linear level. */
-struct powervr_resource {
-   struct pipe_resource base;
-
-   struct pvr_drm_bo *bo;
-   struct pvr_drm_vma *vma;
-   struct renderonly_scanout *scanout;
-
-   uint64_t modifier;
-
-   struct {
-      uint64_t offset;
-      unsigned stride;
-      uint64_t layer_stride;
-   } level[PIPE_MAX_TEXTURE_LEVELS];
-};
-
-static inline struct powervr_resource *
-powervr_resource(struct pipe_resource *pres)
-{
-   return (struct powervr_resource *)pres;
-}
-
 static bool
 powervr_resource_layout(struct pipe_screen *pscreen,
                         const struct pipe_resource *templat,
@@ -54,7 +31,7 @@ powervr_resource_layout(struct pipe_screen *pscreen,
 
    if (templat->target == PIPE_BUFFER) {
       res->level[0].offset = 0;
-      res->level[0].stride = templat->width0;
+      res->level[0].pitch = templat->width0;
       res->level[0].layer_stride = templat->width0;
       *size = MAX2(templat->width0, 1);
       return true;
@@ -69,18 +46,18 @@ powervr_resource_layout(struct pipe_screen *pscreen,
       return false;
 
    if (!pscreen->is_format_supported(pscreen, templat->format,
-                                    templat->target, templat->nr_samples,
-                                    templat->nr_samples, templat->bind))
+                                     templat->target, templat->nr_samples,
+                                     templat->nr_samples, templat->bind))
       return false;
 
    /* Linear only for now; keep the pitch 64-byte aligned so the buffer can
-    * be shared and reused for scanout.
+    * be shared, reused for scanout and used directly by the PBE.
     */
    stride = align(util_format_get_stride(templat->format, templat->width0), 64);
    height = templat->height0;
 
    res->level[0].offset = 0;
-   res->level[0].stride = stride;
+   res->level[0].pitch = stride;
    res->level[0].layer_stride = (uint64_t)stride * height;
    *size = (uint64_t)stride * height;
 
@@ -156,7 +133,7 @@ powervr_resource_create(struct pipe_screen *pscreen,
       if (ret)
          goto err_scanout;
 
-      res->level[0].stride = handle.stride;
+      res->level[0].pitch = handle.stride;
       res->level[0].layer_stride = (uint64_t)handle.stride * templat->height0;
       size = res->level[0].layer_stride;
    } else {
@@ -167,11 +144,13 @@ powervr_resource_create(struct pipe_screen *pscreen,
          goto err_free;
    }
 
+   res->size = size;
+
    ret = pvr_drm_vma_alloc(heap, size, page_size, &res->vma);
    if (ret)
       goto err_bo;
 
-   ret = pvr_drm_vma_map(res->vma, res->bo, 0, size, NULL);
+   ret = pvr_drm_vma_map(res->vma, res->bo, 0, size, &res->dev_addr);
    if (ret)
       goto err_vma;
 
@@ -179,9 +158,11 @@ powervr_resource_create(struct pipe_screen *pscreen,
 
 err_vma:
    pvr_drm_vma_free(res->vma);
+   res->vma = NULL;
 
 err_bo:
    pvr_drm_bo_unref(res->bo);
+   res->bo = NULL;
 
 err_scanout:
    if (res->scanout)
@@ -236,8 +217,8 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
       return NULL;
 
    if (!pscreen->is_format_supported(pscreen, templat->format, templat->target,
-                                    templat->nr_samples, templat->nr_samples,
-                                    templat->bind))
+                                     templat->nr_samples, templat->nr_samples,
+                                     templat->bind))
       return NULL;
 
    modifier = handle->modifier == DRM_FORMAT_MOD_INVALID
@@ -251,6 +232,15 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
        handle->stride % 4)
       return NULL;
 
+   /* Direct PBE stores need an even pixel pitch and a 4-byte aligned
+    * surface address.
+    */
+   if (templat->bind & PIPE_BIND_RENDER_TARGET) {
+      if (handle->stride % (2 * util_format_get_blocksize(templat->format)) ||
+          (handle->offset % 4))
+         return NULL;
+   }
+
    res = CALLOC_STRUCT(powervr_resource);
    if (!res)
       return NULL;
@@ -259,9 +249,10 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    res->base.screen = pscreen;
    pipe_reference_init(&res->base.reference, 1);
    res->modifier = modifier;
+   res->is_imported = true;
 
    res->level[0].offset = handle->offset;
-   res->level[0].stride = handle->stride;
+   res->level[0].pitch = handle->stride;
    res->level[0].layer_stride = (uint64_t)handle->stride * templat->height0;
    size = res->level[0].layer_stride;
 
@@ -276,9 +267,16 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    if (ret)
       goto err_bo;
 
-   ret = pvr_drm_vma_map(res->vma, res->bo, handle->offset, size, NULL);
+   /* The kernel places the physical page offset itself and only adds the
+    * intra-page offset, so capture the returned address instead of adding
+    * the full physical offset a second time.
+    */
+   ret = pvr_drm_vma_map(res->vma, res->bo, handle->offset, size,
+                         &res->dev_addr);
    if (ret)
       goto err_vma;
+
+   res->size = size;
 
    if (screen->ro) {
       /* Give renderonly a handle in the display fd. Importing a
@@ -292,9 +290,11 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
 
 err_vma:
    pvr_drm_vma_free(res->vma);
+   res->vma = NULL;
 
 err_bo:
    pvr_drm_bo_unref(res->bo);
+   res->bo = NULL;
 
 err_free:
    FREE(res);
@@ -322,7 +322,7 @@ powervr_resource_get_handle(struct pipe_screen *pscreen,
       return false;
 
    handle->handle = fd;
-   handle->stride = res->level[0].stride;
+   handle->stride = res->level[0].pitch;
    handle->offset = res->level[0].offset;
    handle->modifier = res->modifier;
 
@@ -344,7 +344,7 @@ powervr_resource_get_param(UNUSED struct pipe_screen *pscreen,
 
    switch (param) {
    case PIPE_RESOURCE_PARAM_STRIDE:
-      *value = res->level[level].stride;
+      *value = res->level[level].pitch;
       return true;
 
    case PIPE_RESOURCE_PARAM_OFFSET:
@@ -362,6 +362,11 @@ powervr_resource_get_param(UNUSED struct pipe_screen *pscreen,
    default:
       return false;
    }
+}
+
+struct pvr_drm_bo *powervr_resource_bo(struct pipe_resource *pres)
+{
+   return powervr_resource(pres)->bo;
 }
 
 void

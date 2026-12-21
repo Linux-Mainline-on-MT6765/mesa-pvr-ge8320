@@ -1,0 +1,115 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef POWERVR_FB_H
+#define POWERVR_FB_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pipe/p_state.h"
+
+#include "pvr_types.h"
+
+struct pvr_drm_bo;
+struct pvr_drm_fl;
+struct pvr_drm_hwrt;
+struct pvr_drm_vma;
+struct powervr_screen;
+
+/* One hardware render target dataset. GE8320 datasets are GPU metadata, not
+ * images, so geometry can only be repurposed when no batch is using it.
+ */
+struct powervr_dataset {
+   struct powervr_screen *screen;
+   unsigned refcount;
+
+   uint32_t width;
+   uint32_t height;
+   uint32_t samples;
+   uint32_t layers;
+
+   struct pvr_drm_fl *local_fl;
+   struct pvr_drm_vma *local_fl_vma;
+   struct pvr_drm_hwrt *hwrt;
+
+   struct pvr_drm_bo *mlist_bo;
+   struct pvr_drm_vma *mlist_vma;
+
+   struct pvr_drm_bo *tpc_bo;
+   struct pvr_drm_vma *tpc_vma;
+
+   struct pvr_drm_bo *vheap_bo;
+   struct pvr_drm_vma *vheap_vma;
+
+   struct pvr_drm_bo *rgn_bo;
+   struct pvr_drm_vma *rgn_vma;
+
+   uint64_t mlist_size;
+   uint64_t tpc_size;
+   uint64_t rgn_stride;
+   uint32_t tpc_stride;
+
+   pvr_dev_addr_t vheap_addr;
+   pvr_dev_addr_t tpc_addr;
+   pvr_dev_addr_t mlist_addr[2];
+   pvr_dev_addr_t rgn_addr[2];
+
+   /* Two data slots; rotate only after an accepted submit with a final
+    * fragment job.
+    */
+   uint32_t rt_data_index;
+   bool need_frag;
+};
+
+struct powervr_attachment {
+   enum pipe_format format;
+   uint32_t level;
+   uint32_t first_layer;
+   uint32_t last_layer;
+
+   pvr_dev_addr_t addr;
+   uint32_t pitch;
+   uint32_t width;
+   uint32_t height;
+
+   /* Memory channel order is BGRA rather than RGBA. */
+   bool bgra;
+   bool is_x8;
+};
+
+struct powervr_framebuffer_state {
+   struct pipe_framebuffer_state base;
+   unsigned refcount;
+
+   struct powervr_dataset *rt;
+   struct powervr_attachment att[PIPE_MAX_COLOR_BUFS];
+   unsigned nr_atts;
+};
+
+struct powervr_dataset *
+powervr_dataset_create(struct powervr_screen *screen,
+                       uint32_t width,
+                       uint32_t height,
+                       uint32_t samples,
+                       uint32_t layers);
+void powervr_dataset_ref(struct powervr_dataset *rt);
+void powervr_dataset_unref(struct powervr_dataset *rt);
+
+void powervr_framebuffer_state_set(struct pipe_context *pctx,
+                                   const struct pipe_framebuffer_state *fb);
+struct powervr_framebuffer_state *
+powervr_framebuffer_state_create(struct powervr_screen *screen,
+                                 const struct pipe_framebuffer_state *fb);
+void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
+void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
+
+static inline struct powervr_framebuffer_state *
+powervr_framebuffer(struct pipe_framebuffer_state *fb)
+{
+   return (struct powervr_framebuffer_state *)fb;
+}
+
+#endif /* POWERVR_FB_H */
