@@ -85,7 +85,6 @@ struct zink_query {
    unsigned result_check_counter; //incremented for nowait checks
 
    struct list_head buffers;
-   unsigned buffer_count;
    union {
       struct zink_query_buffer *curr_qbo;
       struct pipe_fence_handle *fence; //PIPE_QUERY_GPU_FINISHED
@@ -388,7 +387,6 @@ qbo_append(struct pipe_screen *screen, struct zink_query *query)
          goto fail;
    }
    list_addtail(&qbo->list, &query->buffers);
-   query->buffer_count++;
 
    return true;
 fail:
@@ -1175,15 +1173,26 @@ zink_get_query_result(struct pipe_context *pctx,
    if (!wait && !zink_screen_usage_check_completion_fast(screen, query->batch_uses)) {
       if (query->result_check_counter++ < NOWAIT_CHECK_THRESHOLD)
          return false;
-      /* simple queries can use the "fast" path which (probably) avoids directly accessing a syncobj */
-      if (query->buffer_count == 1 && get_num_results(query) == 1 && query->type != PIPE_QUERY_TIME_ELAPSED) {
+      /* One query buffer may contain several VkQuery slots after a batch or
+       * render-pass split. Reading the last slot alone loses earlier draws.
+       */
+      if (get_num_starts(query) == 1 && get_num_results(query) == 1 &&
+          query->type != PIPE_QUERY_TIME_ELAPSED) {
          struct zink_query_start *start = util_dynarray_top_ptr(&query->starts, struct zink_query_start);
          unsigned query_id = start->vkq[0]->query_id;
+         uint64_t raw_result = 0;
          VkResult ret = VKCTX(GetQueryPoolResults)(screen->dev, start->vkq[0]->pool->query_pool, query_id, 1,
-                                 sizeof(result->u64), &result->u64, 0, VK_QUERY_RESULT_64_BIT);
+                                 sizeof(raw_result), &raw_result, 0, VK_QUERY_RESULT_64_BIT);
+         if (ret != VK_SUCCESS)
+            return false;
+         /* Decode this slot exactly as the mapped query buffer would,
+          * including boolean and emulated line-loop statistics.
+          */
+         util_query_clear_result(result, query->type);
+         check_query_results(query, result, 1, &raw_result, NULL);
          if (is_time_query(query))
             timestamp_to_nanoseconds(screen, &result->u64);
-         return ret == VK_SUCCESS;
+         return true;
       }
       /* other queries have to check the syncobj */
       if (!zink_screen_usage_check_completion(screen, query->batch_uses))

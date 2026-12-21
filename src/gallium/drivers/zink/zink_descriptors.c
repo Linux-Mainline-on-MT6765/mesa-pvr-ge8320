@@ -681,6 +681,16 @@ zink_descriptor_program_init(struct zink_context *ctx, struct zink_program *pg)
       &ctx->dd.compute_push_entry,
       ctx->dd.mesh_push_entries,
    };
+   VkDescriptorUpdateTemplateEntry active_push_entries[ZINK_GFX_SHADER_COUNT + 1];
+   if (push_count && have_push && pidx == ZINK_PIPELINE_GFX) {
+      /* Keep the shared set layout, but only update UBOs the program uses. */
+      wd_count[0] = 0;
+      u_foreach_bit(stage, pg->dd.push_usage)
+         active_push_entries[wd_count[0]++] = ctx->dd.push_entries[stage];
+      if (ctx->dd.has_fbfetch)
+         active_push_entries[wd_count[0]++] = ctx->dd.push_entries[ZINK_GFX_SHADER_COUNT];
+      push_entries[pidx] = active_push_entries;
+   }
    for (unsigned i = 0; i < pg->num_dsl; i++) {
       bool is_push = i == 0;
       /* no need for empty templates */
@@ -1346,12 +1356,15 @@ zink_descriptors_update(struct zink_context *ctx, enum zink_pipeline_idx pidx)
    struct zink_program *pg = is_compute ? &ctx->curr_compute->base : pidx == ZINK_PIPELINE_GFX ? &ctx->curr_program->base : &ctx->mesh_program->base;
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    bool have_KHR_push_descriptor = screen->info.have_KHR_push_descriptor;
+   bool gfx_push = have_KHR_push_descriptor && pidx == ZINK_PIPELINE_GFX;
+   bool uses_push = pg->dd.push_usage || (gfx_push && pg->dd.fbfetch);
 
-   bool batch_changed = !bs->dd.pg[pidx];
+   const struct zink_program *prev = bs->dd.pg[pidx];
+   bool batch_changed = !prev;
    if (batch_changed) {
       /* update all sets and bind null sets */
       ctx->dd.state_changed[pidx] = pg->dd.binding_usage & BITFIELD_MASK(ZINK_DESCRIPTOR_TYPE_UNIFORMS);
-      ctx->dd.push_state_changed[pidx] = !!pg->dd.push_usage || ctx->dd.has_fbfetch != bs->dd.has_fbfetch;
+      ctx->dd.push_state_changed[pidx] = uses_push || ctx->dd.has_fbfetch != bs->dd.has_fbfetch;
    }
 
    if (!is_compute) {
@@ -1371,7 +1384,7 @@ zink_descriptors_update(struct zink_context *ctx, enum zink_pipeline_idx pidx)
       }
    }
 
-   if (pg != bs->dd.pg[pidx]) {
+   if (pg != prev) {
       /* if we don't already know that we have to update all sets,
        * check to see if any dsls changed
        *
@@ -1383,8 +1396,15 @@ zink_descriptors_update(struct zink_context *ctx, enum zink_pipeline_idx pidx)
              ctx->dd.state_changed[pidx] |= BITFIELD_BIT(i);
           bs->dd.dsl[pidx][i] = pg->dsl[i + 1];
        }
-       ctx->dd.push_state_changed[pidx] |= bs->dd.push_usage[pidx] != pg->dd.push_usage;
-       bs->dd.push_usage[pidx] = pg->dd.push_usage;
+      ctx->dd.push_state_changed[pidx] |= bs->dd.push_usage[pidx] != pg->dd.push_usage;
+      bs->dd.push_usage[pidx] = pg->dd.push_usage;
+      /* Repush when set 0 is incompatible or fbfetch becomes active, even
+       * if the UBO usage mask did not change.
+       */
+      if (gfx_push && prev && (prev->dsl[0] != pg->dsl[0] ||
+                               prev->uses_shobj != pg->uses_shobj ||
+                               (!prev->dd.fbfetch && pg->dd.fbfetch)))
+         ctx->dd.push_state_changed[pidx] = true;
    }
 
    uint8_t changed_sets = pg->dd.binding_usage & ctx->dd.state_changed[pidx];
@@ -1415,7 +1435,7 @@ zink_descriptors_update(struct zink_context *ctx, enum zink_pipeline_idx pidx)
          zink_batch_bind_db(ctx);
    }
 
-   if (pg->dd.push_usage && (ctx->dd.push_state_changed[pidx] || bind_sets)) {
+   if (uses_push && (ctx->dd.push_state_changed[pidx] || bind_sets)) {
       if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB) {
          uint32_t index = 0;
          uint64_t offset = ctx->dd.push_state_changed[pidx] ?
