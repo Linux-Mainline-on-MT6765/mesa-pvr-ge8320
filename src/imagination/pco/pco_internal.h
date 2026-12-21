@@ -103,6 +103,11 @@ extern bool pco_color;
 
 void pco_debug_init(void);
 
+static inline bool pco_coissue_enabled(void)
+{
+   return debug_get_bool_option("PCO_COISSUE", false);
+}
+
 typedef struct _pco_cf_node pco_cf_node;
 typedef struct _pco_func pco_func;
 typedef struct _pco_block pco_block;
@@ -1602,7 +1607,7 @@ static inline pco_igrp *pco_next_igrp(pco_igrp *igrp)
    if (igrp != pco_last_igrp(igrp->parent_block))
       return list_entry(igrp->link.next, pco_igrp, link);
 
-   pco_block *block = pco_next_block(igrp->parent_block);
+   pco_block *block = pco_next_block_nonempty(igrp->parent_block);
    return !block ? NULL : pco_first_igrp(block);
 }
 
@@ -1621,7 +1626,7 @@ static inline pco_igrp *pco_prev_igrp(pco_igrp *igrp)
    if (igrp != pco_first_igrp(igrp->parent_block))
       return list_entry(igrp->link.prev, pco_igrp, link);
 
-   pco_block *block = pco_prev_block(igrp->parent_block);
+   pco_block *block = pco_prev_block_nonempty(igrp->parent_block);
    return !block ? NULL : pco_last_igrp(block);
 }
 

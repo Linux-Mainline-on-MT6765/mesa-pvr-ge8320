@@ -61,6 +61,7 @@
 #include "util/mesa-blake3.h"
 #include "util/ralloc.h"
 #include "util/shader_stats.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -480,7 +481,7 @@ lookup_ycbcr_conversion(const void *_state,
  ******************************************************************************/
 
 /* Bump this whenever the key layout or the cached compilation inputs change. */
-#define PVR_PIPELINE_CACHE_VERSION 1u
+#define PVR_PIPELINE_CACHE_VERSION 3u
 
 static void pvr_pipeline_destroy_shader_data(pco_data *data, bool vs);
 static void
@@ -782,6 +783,7 @@ pvr_compute_pipeline_cache_key(const VkComputePipelineCreateInfo *const info,
 
    _mesa_blake3_update(&ctx, magic, sizeof(magic) - 1);
    pvr_pipeline_cache_update_u32(&ctx, version);
+   pvr_pipeline_cache_update_u32(&ctx, pco_get_perf_options());
 
    pipeline_flags = pvr_pipeline_cache_compile_flags(pipeline_flags);
    pvr_pipeline_cache_update_u64(&ctx, pipeline_flags);
@@ -3088,6 +3090,7 @@ pvr_graphics_pipeline_cache_key(
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, magic, sizeof(magic) - 1);
    pvr_pipeline_cache_update_u32(&ctx, version);
+   pvr_pipeline_cache_update_u32(&ctx, pco_get_perf_options());
 
    pipeline_flags = pvr_pipeline_cache_compile_flags(pipeline_flags);
    pvr_pipeline_cache_update_u64(&ctx, pipeline_flags);

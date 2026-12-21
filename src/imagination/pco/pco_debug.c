@@ -100,3 +100,8 @@ void pco_debug_init(void)
    static util_once_flag flag = UTIL_ONCE_FLAG_INIT;
    util_call_once(&flag, pco_debug_init_once);
 }
+
+uint32_t pco_get_perf_options(void)
+{
+   return pco_coissue_enabled();
+}

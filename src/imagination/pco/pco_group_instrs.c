@@ -10,6 +10,7 @@
  * \brief PCO instruction grouping pass.
  */
 
+#include "common/pvr_device_info.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pco.h"
 #include "pco_builder.h"
@@ -171,22 +172,200 @@ static inline void calc_align_padding(pco_igrp *last_igrp,
    }
 }
 
-/**
- * \brief Converts a PCO instruction to an instruction group.
- *
- * \param[in] b PCO builder.
- * \param[in] instr PCO instruction.
- * \param[out] igrp PCO instruction group.
- * \param[in,out] offset_bytes The cumulative shader offset (in bytes).
- */
-static void pco_instr_to_igrp(pco_builder *b,
-                              pco_instr *instr,
-                              pco_igrp *igrp,
-                              unsigned *offset_bytes)
+static void emit_igrp(pco_builder *b, pco_igrp *igrp, unsigned *offset_bytes)
 {
-   pco_map_igrp(igrp, instr);
+   igrp->variant.hdr = pco_igrp_hdr_variant(igrp);
+   igrp->variant.lower_src = pco_igrp_src_variant(igrp, false);
+   igrp->variant.upper_src = pco_igrp_src_variant(igrp, true);
+   igrp->variant.iss = pco_igrp_iss_variant(igrp);
+   igrp->variant.dest = pco_igrp_dest_variant(igrp);
+
    calc_lengths(igrp, offset_bytes);
    pco_builder_insert_igrp(b, igrp);
+}
+
+/* Only sources in the wide matcher may use read-only input banks. */
+static bool is_coissue_reg(pco_ref ref, unsigned num_temps, unsigned slot,
+                           bool allow_banks)
+{
+   if (!pco_ref_is_hwreg(ref) || pco_ref_get_bits(ref) != 32 ||
+       !pco_ref_is_scalar(ref) || ref.val > ROGUE_MAX_REG_OFFSET)
+      return false;
+
+   switch (ref.reg_class) {
+   case PCO_REG_CLASS_TEMP:
+      return ref.val < num_temps;
+   case PCO_REG_CLASS_CONST:
+   case PCO_REG_CLASS_SHARED:
+   case PCO_REG_CLASS_VTXIN:
+   case PCO_REG_CLASS_COEFF:
+      /* Fit the widest records of either half. B and C have at most
+       * two bank bits and eight index bits in the upper half. */
+      return allow_banks &&
+             (slot == 0 || (pco_map_reg_bank_bits(ref) <= 2 && ref.val < 256));
+   default:
+      return false;
+   }
+}
+
+/* Both phases accept ABS on all inputs. NEG and FLR depend on the op. */
+static const struct coissue_op {
+   uint8_t src_count, neg, flr;
+   bool wide_only;
+} coissue_ops[_PCO_OP_COUNT] = {
+   [PCO_OP_FADD] = { 2, 0b001, 0b001 },
+   [PCO_OP_FMUL] = { 2, 0b001, 0b001 },
+   [PCO_OP_FMAD] = { 3, 0b111, 0b100, true },
+   [PCO_OP_MBYP] = { 1, 0b001, 0b000, true },
+};
+
+/* A zero wide_temps count selects the narrow scalar fallback. */
+static bool is_coissue_alu_candidate(const pco_instr *instr,
+                                     unsigned wide_temps)
+{
+   if (!instr || instr->num_dests != 1)
+      return false;
+
+   const struct coissue_op *op = &coissue_ops[instr->op];
+   if (!op->src_count || (!wide_temps && op->wide_only) ||
+       (instr->op == PCO_OP_FMAD && pco_instr_get_lp(instr)) ||
+       instr->num_srcs != op->src_count ||
+       pco_instr_get_olchk(instr) ||
+       pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
+       pco_instr_get_end(instr) || pco_instr_get_atom(instr) ||
+       pco_instr_get_rpt(instr) != 1 || (!wide_temps && pco_instr_get_sat(instr)))
+      return false;
+
+   unsigned num_temps = wide_temps ? wide_temps : 32;
+   if (!is_coissue_reg(instr->dest[0], num_temps, 0, false) ||
+       pco_ref_has_mods_set(instr->dest[0]))
+      return false;
+
+   for (unsigned j = 0; j < instr->num_srcs; ++j) {
+      pco_ref src = instr->src[j];
+      if (!is_coissue_reg(src, num_temps, j, wide_temps != 0))
+         return false;
+      if (wide_temps ? src.elem || src.oneminus || src.clamp ||
+                       (src.neg && !(op->neg & BITFIELD_BIT(j))) ||
+                       (src.flr && !(op->flr & BITFIELD_BIT(j)))
+                     : pco_ref_has_mods_set(src))
+         return false;
+   }
+   return true;
+}
+
+/* Only call for instructions accepted by is_coissue_alu_candidate(). */
+static bool coissue_independent(const pco_instr *a, const pco_instr *b)
+{
+   /* All destinations are direct scalar TEMP. Reject WAW, RAW, and WAR;
+    * the read-only input banks cannot alias a TEMP. */
+   if (a->dest[0].val == b->dest[0].val)
+      return false;
+
+   for (unsigned j = 0; j < b->num_srcs; ++j)
+      if (b->src[j].reg_class == PCO_REG_CLASS_TEMP &&
+          b->src[j].val == a->dest[0].val)
+         return false;
+
+   for (unsigned j = 0; j < a->num_srcs; ++j)
+      if (a->src[j].reg_class == PCO_REG_CLASS_TEMP &&
+          a->src[j].val == b->dest[0].val)
+         return false;
+
+   return true;
+}
+
+static bool can_coissue_p0_p1(const pco_instr *a, const pco_instr *b,
+                              unsigned wide_temps)
+{
+   return is_coissue_alu_candidate(a, wide_temps) &&
+          is_coissue_alu_candidate(b, wide_temps) &&
+          coissue_independent(a, b);
+}
+
+/* With no adjacent pair at the head, try A/C + B/D or A/D + B/C in a
+ * four-instruction window. Require two pairs rather than moving an issue
+ * merely to steal an adjacent pairing opportunity. Only the instruction
+ * pulled into P1 moves: it must commute with every instruction it crosses.
+ * Using the pair whitelist for the whole window excludes implicit state,
+ * waits and side effects, as well as unencodable sources in either phase.
+ */
+static bool find_coissue_window(const struct list_head *pending,
+                                pco_instr *window[4], unsigned wide_temps)
+{
+   const struct list_head *link = pending->next;
+   for (unsigned i = 0; i < 4; ++i, link = link->next) {
+      if (link == pending)
+         return false;
+      window[i] = list_entry(link, pco_instr, link);
+      if (!is_coissue_alu_candidate(window[i], wide_temps))
+         return false;
+   }
+
+   pco_instr *a = window[0], *b = window[1], *c = window[2], *d = window[3];
+   if (coissue_independent(a, c) && coissue_independent(b, c) &&
+       coissue_independent(b, d)) {
+      SWAP(window[1], window[2]);
+      return true;
+   }
+
+   if (coissue_independent(a, d) && coissue_independent(b, d) &&
+       coissue_independent(c, d) && coissue_independent(b, c)) {
+      window[1] = d;
+      window[2] = b;
+      window[3] = c;
+      return true;
+   }
+
+   return false;
+}
+
+static void pco_map_pair_phase(pco_igrp *igrp, pco_instr *instr, unsigned slot)
+{
+   enum pco_op_phase phase = slot ? PCO_OP_PHASE_1 : PCO_OP_PHASE_0;
+   enum pco_io ft = slot ? PCO_IO_FT1 : PCO_IO_FT0;
+
+   /* The matcher already requires default execution modifiers. */
+   list_del(&instr->link);
+   igrp->instrs[phase] = instr;
+   instr->phase = phase;
+   instr->parent_igrp = igrp;
+   ralloc_steal(igrp, instr);
+
+   for (unsigned j = 0; j < instr->num_srcs; ++j) {
+      unsigned s = 3 * slot + j;
+      igrp->srcs.s[s] = instr->src[j];
+      instr->src[j] = pco_ref_io(PCO_IO_S0 + s);
+      pco_ref_xfer_mods(&instr->src[j], &igrp->srcs.s[s], true);
+   }
+
+   igrp->iss.is[4 + slot] = pco_ref_io(ft);
+   igrp->dests.w[slot] = instr->dest[0];
+   instr->dest[0] = pco_ref_io(ft);
+
+   switch (instr->op) {
+   case PCO_OP_FADD: igrp->variant.instr[phase].main = pco_fadd_variant(instr); break;
+   case PCO_OP_FMUL: igrp->variant.instr[phase].main = pco_fmul_variant(instr); break;
+   case PCO_OP_FMAD: igrp->variant.instr[phase].main = pco_fmad_variant(instr); break;
+   case PCO_OP_MBYP: igrp->variant.instr[phase].main = pco_mbyp_variant(instr); break;
+   default: UNREACHABLE("Not a co-issue ALU op");
+   }
+}
+
+static pco_igrp *emit_coissue_pair(pco_builder *b, pco_instr *first,
+                                   pco_instr *second, unsigned *offset_bytes)
+{
+   pco_igrp *igrp = pco_igrp_create(b->func);
+   igrp->hdr.oporg = PCO_OPORG_P0_P1;
+   igrp->hdr.w1p = true;
+   igrp->hdr.w0p = true;
+   igrp->hdr.cc = pco_map_exec_cnd_to_cc(PCO_EXEC_CND_E1_ZX);
+   igrp->hdr.rpt = 1;
+   igrp->hdr.alutype = PCO_ALUTYPE_MAIN;
+   pco_map_pair_phase(igrp, first, 0);
+   pco_map_pair_phase(igrp, second, 1);
+   emit_igrp(b, igrp, offset_bytes);
+   return igrp;
 }
 
 /**
@@ -200,18 +379,53 @@ bool pco_group_instrs(pco_shader *shader)
    pco_builder b;
    pco_igrp *igrp = NULL;
    unsigned offset_bytes = 0;
+   const bool enable_coissue = pco_coissue_enabled();
+   unsigned wide_temps = 0;
+   if (enable_coissue && shader->is_legalized && !shader->is_internal &&
+       (shader->stage == MESA_SHADER_FRAGMENT ||
+        shader->stage == MESA_SHADER_VERTEX) && shader->ctx &&
+       shader->ctx->dev_info &&
+       pvr_get_packed_bvnc(shader->ctx->dev_info) == PVR_BVNC_PACK(22, 87, 104, 18))
+      wide_temps = rogue_get_temps(shader->ctx->dev_info);
 
    assert(!shader->is_grouped);
 
    pco_foreach_func_in_shader (func, shader) {
+      const unsigned func_temps =
+         func->type == PCO_FUNC_TYPE_ENTRYPOINT ? wide_temps : 0;
+      bool skip_next_pending = false;
+
       /* TODO: double check that *start* alignment is satisfied by
        * calc_align_padding when having multiple functions?
        */
       pco_foreach_block_in_func (block, func) {
-         b = pco_builder_create(func, pco_cursor_before_block(block));
-         pco_foreach_instr_in_block_safe (instr, block) {
-            igrp = pco_igrp_create(func);
-            pco_instr_to_igrp(&b, instr, igrp, &offset_bytes);
+         struct list_head pending_instrs;
+         list_replace(&block->instrs, &pending_instrs);
+         list_inithead(&block->instrs);
+         b = pco_builder_create(func, pco_cursor_after_block(block));
+
+         while (!list_is_empty(&pending_instrs)) {
+            pco_instr *instr =
+               list_first_entry(&pending_instrs, pco_instr, link);
+            pco_instr *next =
+               list_is_singular(&pending_instrs)
+                  ? NULL
+                  : list_entry(instr->link.next, pco_instr, link);
+
+            pco_instr *window[4];
+            if (enable_coissue && !skip_next_pending &&
+                can_coissue_p0_p1(instr, next, func_temps)) {
+               igrp = emit_coissue_pair(&b, instr, next, &offset_bytes);
+            } else if (func_temps && !skip_next_pending &&
+                       find_coissue_window(&pending_instrs, window, func_temps)) {
+               emit_coissue_pair(&b, window[0], window[1], &offset_bytes);
+               igrp = emit_coissue_pair(&b, window[2], window[3], &offset_bytes);
+            } else {
+               skip_next_pending = (instr->op == PCO_OP_BR_SKIP_NEXT);
+               igrp = pco_igrp_create(func);
+               pco_map_igrp(igrp, instr);
+               emit_igrp(&b, igrp, &offset_bytes);
+            }
          }
       }
 

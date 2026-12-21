@@ -5,6 +5,10 @@
 #include "common/pvr_device_info.h"
 #include "pco_builder.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 static const char *test_case;
 
 #define CHECK(expr)                                                         \
@@ -51,6 +55,52 @@ static inline pco_ref
 temp(unsigned index)
 {
    return pco_ref_hwreg(index, PCO_REG_CLASS_TEMP);
+}
+
+static inline void
+set_test_option(const char *name, const char *value)
+{
+   CHECK((value ? setenv(name, value, 1) : unsetenv(name)) == 0);
+}
+
+static inline unsigned
+count_igrps(pco_func *func)
+{
+   unsigned count = 0;
+   pco_foreach_igrp_in_func (group, func)
+      count++;
+   return count;
+}
+
+struct test_binary {
+   uint8_t bytes[256];
+   size_t size;
+};
+
+static inline void
+capture_binary(struct test_binary *out, pco_shader *shader)
+{
+   out->size = pco_shader_binary_size(shader);
+   CHECK(out->size <= sizeof(out->bytes));
+   memcpy(out->bytes, pco_shader_binary_data(shader), out->size);
+}
+
+static inline void
+check_binary(const struct test_binary *ref, pco_shader *shader)
+{
+   CHECK(pco_shader_binary_size(shader) == ref->size);
+   CHECK(memcmp(pco_shader_binary_data(shader), ref->bytes, ref->size) == 0);
+}
+
+static inline void
+check_skip_offset(pco_shader *shader, const pco_igrp *branch,
+                  const pco_igrp *target)
+{
+   const uint8_t *binary = pco_shader_binary_data(shader);
+   const uint8_t *ctrl = binary + branch->enc.offset + branch->enc.len.hdr;
+   const uint32_t offset = (ctrl[1] & 0xfe) | (ctrl[2] << 8) | (ctrl[3] << 16) |
+                           ((uint32_t)ctrl[4] << 24);
+   CHECK(branch->enc.offset + offset == target->enc.offset);
 }
 
 #endif
