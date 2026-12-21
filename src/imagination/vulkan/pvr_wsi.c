@@ -99,11 +99,21 @@ VkResult pvr_QueuePresentKHR(VkQueue _queue,
                              const VkPresentInfoKHR *pPresentInfo)
 {
    VK_FROM_HANDLE(pvr_queue, queue, _queue);
-   VkResult result;
+   enum wsi_present_submit_policy policy = WSI_PRESENT_SUBMIT_FORCE_QUEUE;
 
-   result = wsi_common_queue_present(&queue->device->pdevice->wsi_device,
-                                     &queue->vk,
-                                     pPresentInfo);
+   /* Assisted timelines can start a submit thread on demand. Only read the
+    * frontier while submits are still synchronous on this queue. Forward only
+    * when one final fragment fence covers all work and no waits are dormant.
+    */
+   if (queue->device->vk.copy_sync_payloads &&
+       queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+       !queue->needs_submit_drain &&
+       queue->async_tail_mask == PVR_PIPELINE_STAGE_FRAG_BIT &&
+       !pvr_queue_has_pending_waits(queue))
+      policy = WSI_PRESENT_SUBMIT_WINDOWED_FENCE_FORWARD;
+
+   VkResult result = wsi_common_queue_present_with_policy(
+      &queue->device->pdevice->wsi_device, &queue->vk, pPresentInfo, policy);
    if (result != VK_SUCCESS)
       return result;
 

@@ -45,6 +45,7 @@
 #include "pvr_usc.h"
 #include "util/os_misc.h"
 #include "util/u_debug.h"
+#include "vk_drm_syncobj.h"
 
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
 #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
@@ -890,6 +891,25 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    result = pvr_arch_queues_create(device, pCreateInfo);
    if (result != VK_SUCCESS)
       goto err_pvr_finish_tile_buffer_state;
+
+#if !defined(__ANDROID__) && !defined(VK_USE_PLATFORM_ANDROID_KHR)
+   const struct vk_sync_type *const *sync_types = pdevice->vk.supported_sync_types;
+   const enum vk_sync_features present_features = VK_SYNC_FEATURE_TIMELINE |
+      VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_WAIT_PENDING;
+
+   /* Install the DRM transfer hook only for the opt-in WSI policy. The
+    * single-queue render chain must cover the work behind the present wait.
+    */
+   if (debug_get_bool_option("PVR_ASYNC_PRESENT", false) &&
+       device->queue_count == 1 &&
+       device->queues[0].async_submit_boundary_enabled &&
+       !device->queues[0].vk.internally_synchronized &&
+       device->queues[0].vk.submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+       sync_types && sync_types[0] && !sync_types[1] &&
+       vk_sync_type_is_drm_syncobj(sync_types[0]) &&
+       (sync_types[0]->features & present_features) == present_features)
+      device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+#endif
 
    pvr_device_init_default_sampler_state(device);
 

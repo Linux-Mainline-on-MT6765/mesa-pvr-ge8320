@@ -226,6 +226,7 @@ struct wsi_swapchain {
 
    const struct wsi_device *wsi;
 
+   VkIcdWsiPlatform platform;
    VkSwapchainCreateFlagsKHR create_flags;
 
    VkDevice device;
