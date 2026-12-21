@@ -36,6 +36,7 @@
 #include "pvr_types.h"
 #include "vk_log.h"
 
+struct pvr_drm;
 struct pvr_winsys;
 struct pvr_winsys_heap;
 struct pvr_winsys_static_data_offsets;
@@ -82,6 +83,10 @@ pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
                                      struct pvr_winsys_vma *const general_vma,
                                      struct pvr_winsys_vma *const pds_vma,
                                      struct pvr_winsys_vma *const usc_vma);
+
+VkResult
+pvr_winsys_helper_fill_drm_static_memory(struct pvr_drm *const drm,
+                                         const struct pvr_device_info *dev_info);
 
 static inline VkResult pvr_mmap(void *addr,
                                 const size_t len,

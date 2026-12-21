@@ -188,6 +188,7 @@ libvulkan_powervr_mesa = shared_library(
   link_with : [
     libpowervr_common,
     libpowervr_compiler,
+    libpowervr_drm,
     libpowervr_pds,
     libpowervr_pdsc,
     libpowervr_pdsc_precomp,

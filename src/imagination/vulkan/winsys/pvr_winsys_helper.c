@@ -37,6 +37,7 @@
 #include "pvr_ycbcr.h"
 #include "util/u_atomic.h"
 #include "vk_log.h"
+#include "winsys/pvr_drm.h"
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_precomp_programs.h"
@@ -372,4 +373,58 @@ err_pvr_srv_winsys_buffer_unmap_general:
 
 err_out:
    return result;
+}
+
+VkResult
+pvr_winsys_helper_fill_drm_static_memory(struct pvr_drm *const drm,
+                                         const struct pvr_device_info *dev_info)
+{
+   struct pvr_drm_vma *const general_vma =
+      pvr_drm_static_vma(drm, DRM_PVR_HEAP_GENERAL);
+   struct pvr_drm_vma *const pds_vma =
+      pvr_drm_static_vma(drm, DRM_PVR_HEAP_PDS_CODE_DATA);
+   struct pvr_drm_vma *const usc_vma =
+      pvr_drm_static_vma(drm, DRM_PVR_HEAP_USC_CODE);
+   struct pvr_drm_bo *const general_bo = pvr_drm_vma_bo(general_vma);
+   struct pvr_drm_bo *const pds_bo = pvr_drm_vma_bo(pds_vma);
+   struct pvr_drm_bo *const usc_bo = pvr_drm_vma_bo(usc_vma);
+   void *general_map, *pds_map, *usc_map;
+   int ret;
+
+   ret = pvr_drm_bo_map(general_bo, NULL, &general_map);
+   if (ret)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   ret = pvr_drm_bo_map(pds_bo, NULL, &pds_map);
+   if (ret) {
+      pvr_drm_bo_unmap(general_bo, false);
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+   }
+
+   ret = pvr_drm_bo_map(usc_bo, NULL, &usc_map);
+   if (ret) {
+      pvr_drm_bo_unmap(pds_bo, false);
+      pvr_drm_bo_unmap(general_bo, false);
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+   }
+
+   pvr_setup_static_vdm_sync(
+      pds_map,
+      pvr_drm_heap_static_data(pvr_drm_vma_heap(pds_vma))->vdm_sync,
+      usc_map,
+      pvr_drm_heap_static_data(pvr_drm_vma_heap(usc_vma))->vdm_sync);
+
+   pvr_setup_static_pixel_event_program(
+      pds_map, pvr_drm_heap_static_data(pvr_drm_vma_heap(pds_vma))->eot);
+
+   pvr_setup_static_yuv_csc_table(
+      general_map,
+      pvr_drm_heap_static_data(pvr_drm_vma_heap(general_vma))->yuv_csc,
+      PVR_HAS_FEATURE(dev_info, tpu_yuv_csc_13bit));
+
+   pvr_drm_bo_unmap(usc_bo, false);
+   pvr_drm_bo_unmap(pds_bo, false);
+   pvr_drm_bo_unmap(general_bo, false);
+
+   return VK_SUCCESS;
 }
