@@ -3500,29 +3500,18 @@ pvr_arch_get_hw_subpass(const struct pvr_render_pass *pass,
    return &pass->hw_setup->renders[map->render].subpasses[map->subpass];
 }
 
-static void
-pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
-                                             uint32_t layers,
-                                             uint32_t index,
-                                             bool is_depth_stencil,
-                                             uint32_t *index_list_clear_mask,
-                                             bool resume_render)
+static bool
+pvr_perform_start_of_render_attachment_clear(
+   struct pvr_cmd_buffer *cmd_buffer,
+   const struct pvr_renderpass_hwsetup_render *hw_render,
+   uint32_t index,
+   bool is_depth_stencil)
 {
    ASSERTED static const VkImageAspectFlags dsc_aspect_flags =
       VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT |
       VK_IMAGE_ASPECT_COLOR_BIT;
    struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
-   const struct pvr_render_pass *pass = info->pass;
-   const struct pvr_renderpass_hwsetup *hw_setup = pass ? pass->hw_setup : NULL;
-   const uint32_t hw_render_idx =
-      hw_setup ? hw_setup->subpass_map[info->subpass_idx].render : 0;
-   const struct pvr_renderpass_hwsetup_render *hw_render =
-      pvr_arch_pass_info_get_hw_render(info, hw_render_idx);
    VkImageAspectFlags image_aspect;
-   VkImageAspectFlags format_aspects;
-   const struct pvr_image *image;
-   struct pvr_image_view *iview;
-   VkFormat vk_format;
    uint32_t iview_idx;
 
    if (is_depth_stencil) {
@@ -3535,11 +3524,12 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
 
    assert(iview_idx != VK_ATTACHMENT_UNUSED);
 
-   iview = info->attachments[iview_idx];
-   image = pvr_image_view_get_image(iview);
-   vk_format = image->vk.format;
-
-   format_aspects = vk_format_aspects(vk_format);
+   const struct pvr_image_view *iview = info->attachments[iview_idx];
+   /* A color attachment may be a view of one plane; the render sees COLOR,
+    * not the backing image's PLANE_n aspects. */
+   const VkFormat format = is_depth_stencil ?
+      pvr_image_view_get_image(iview)->vk.format : iview->vk.format;
+   const VkImageAspectFlags format_aspects = vk_format_aspects(format);
    image_aspect = format_aspects;
 
    if (is_depth_stencil) {
@@ -3549,11 +3539,11 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
          image_aspect &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
       if (hw_render->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR)
          image_aspect &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
-      if (image_aspect == VK_IMAGE_ASPECT_NONE)
-         return;
    } else if (hw_render->color_init[index].op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
-      return;
+      return false;
    }
+   if (image_aspect == VK_IMAGE_ASPECT_NONE)
+      return false;
 
    /* FIXME: It would be nice if this function and pvr_sub_cmd_gfx_job_init()
     * were doing the same check (even if it's just an assert) to determine if a
@@ -3566,39 +3556,26 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
     * tiles, so make the depth/stencil clear explicit there (same static clear
     * draw used for non-tile-aligned render areas).
     */
-   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1 &&
+   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) &&
+       info->rstate->layers == 1 &&
        !(is_depth_stencil &&
          PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
-                         explicit_ds_clear_draw))) {
-      return;
-   }
+                         explicit_ds_clear_draw)))
+      return false;
 
    assert((format_aspects & ~dsc_aspect_flags) == 0);
-
-   if (image_aspect != VK_IMAGE_ASPECT_NONE && !resume_render) {
-      VkClearAttachment clear_attachment = {
-         .aspectMask = image_aspect,
-         .colorAttachment = index,
-         .clearValue = info->clear_values[iview_idx],
-      };
-      VkClearRect rect = {
-         .rect = info->render_area,
-         .baseArrayLayer = 0,
-         /* TODO:
-          *
-          * Verify where layers should come from, info->framebuffer
-          * vs layers (function argument). Aren't they the same?
-          * If they are, drop the argument altogether.
-          */
-         .layerCount = info->rstate->layers,
-      };
-
-      assert(iview_idx < info->clear_value_count);
-
-      pvr_clear_attachments_render_init(cmd_buffer, &clear_attachment, &rect);
-
-      *index_list_clear_mask |= (1 << index);
-   }
+   assert(iview_idx < info->clear_value_count);
+   const VkClearAttachment clear_attachment = {
+      .aspectMask = image_aspect,
+      .colorAttachment = index,
+      .clearValue = info->clear_values[iview_idx],
+   };
+   const VkClearRect rect = {
+      .rect = info->render_area,
+      .layerCount = info->rstate->layers,
+   };
+   pvr_clear_attachments_render_init(cmd_buffer, &clear_attachment, &rect);
+   return true;
 }
 
 static void
@@ -3606,54 +3583,26 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
                                    bool resume_render)
 {
    struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
-   const struct pvr_renderpass_hwsetup_render *hw_render;
-   const struct pvr_render_pass *pass = info->pass;
+   const unsigned render = info->pass ?
+      info->pass->hw_setup->subpass_map[info->subpass_idx].render : 0;
+   const struct pvr_renderpass_hwsetup_render *hw_render =
+      pvr_arch_pass_info_get_hw_render(info, render);
+   unsigned explicit_color_clears = 0;
 
-   if (pass) {
-      const struct pvr_renderpass_hwsetup *hw_setup = pass->hw_setup;
-
-      hw_render =
-         &hw_setup->renders[hw_setup->subpass_map[info->subpass_idx].render];
-   } else {
-      hw_render = pvr_arch_pass_info_get_hw_render(info, 0);
+   if (!resume_render) {
+      for (uint32_t i = 0; i < hw_render->color_init_count; i++)
+         explicit_color_clears +=
+            pvr_perform_start_of_render_attachment_clear(cmd_buffer, hw_render,
+                                                         i, false);
    }
 
-   /* Mask of attachment clears using index lists instead of background object
-    * to clear.
-    */
-   uint32_t index_list_clear_mask = 0;
+   /* A color load or a clear not drawn explicitly requires the background
+    * object even on empty tiles. */
+   info->enable_bg_tag = hw_render->color_init_count != 0;
+   info->process_empty_tiles = explicit_color_clears != hw_render->color_init_count;
 
-   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
-      pvr_perform_start_of_render_attachment_clear(cmd_buffer,
-                                                   info->rstate->layers,
-                                                   i,
-                                                   false,
-                                                   &index_list_clear_mask,
-                                                   resume_render);
-   }
-
-   info->enable_bg_tag = !!hw_render->color_init_count;
-
-   /* If we're not using index list for all clears/loads then we need to run
-    * the background object on empty tiles.
-    */
-   if (hw_render->color_init_count &&
-       index_list_clear_mask != ((1u << hw_render->color_init_count) - 1u)) {
-      info->process_empty_tiles = true;
-   } else {
-      info->process_empty_tiles = false;
-   }
-
-   if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
-      uint32_t ds_index_list = 0;
-
-      pvr_perform_start_of_render_attachment_clear(cmd_buffer,
-                                                   info->rstate->layers,
-                                                   0,
-                                                   true,
-                                                   &ds_index_list,
-                                                   resume_render);
-   }
+   if (!resume_render && hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED)
+      pvr_perform_start_of_render_attachment_clear(cmd_buffer, hw_render, 0, true);
 }
 
 static void pvr_stash_depth_format(struct pvr_cmd_buffer_state *state,
@@ -10142,8 +10091,9 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
    current_map = &pass->hw_setup->subpass_map[rp_info->subpass_idx];
    next_map = &pass->hw_setup->subpass_map[rp_info->subpass_idx + 1];
    next_hw_render = &pass->hw_setup->renders[next_map->render];
+   const bool starts_render = current_map->render != next_map->render;
 
-   if (current_map->render != next_map->render) {
+   if (starts_render) {
       result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
       if (result != VK_SUCCESS)
          return;
@@ -10159,45 +10109,16 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       if (result != VK_SUCCESS)
          return;
 
-      rp_info->enable_bg_tag = false;
-      rp_info->process_empty_tiles = false;
-
-      /* If this subpass contains any load ops the HW Background Object must be
-       * run to do the clears/loads.
-       */
-      if (next_hw_render->color_init_count > 0) {
-         rp_info->enable_bg_tag = true;
-
-         if (pass->multiview_enabled) {
-            /* TODO: A more optimized fix would be to selectively enable empty
-             * tile processing for renders depending on whether the render is
-             * the first use of a particular view in a renderpass. This would be
-             * a much larger and more invasive change but could be considered if
-             * empty tile processing in multiview workloads becomes a
-             * performance issue.
-             */
-            rp_info->process_empty_tiles = true;
-         } else {
-            for (uint32_t i = 0; i < next_hw_render->color_init_count; i++) {
-               /* Empty tiles need to be cleared too. */
-               if (next_hw_render->color_init[i].op ==
-                   VK_ATTACHMENT_LOAD_OP_CLEAR) {
-                  rp_info->process_empty_tiles = true;
-                  break;
-               }
-            }
-         }
-      }
-
-      /* Set isp_userpass to zero for new hw_render. This will be used to set
-       * ROGUE_CR_ISP_CTL::upass_start.
-       */
+      /* Start-of-render draws belong to user pass zero of the new render. */
       rp_info->isp_userpass = 0;
-      rp_info->subpass_idx++;
+   }
 
+   rp_info->subpass_idx++;
+   pvr_stash_depth_format(state, &state->current_sub_cmd->gfx);
+   if (starts_render) {
       pvr_perform_start_of_render_clears(cmd_buffer, false);
-   } else {
-      rp_info->subpass_idx++;
+      if (pass->multiview_enabled && rp_info->enable_bg_tag)
+         rp_info->process_empty_tiles = true;
    }
 
    hw_subpass = &next_hw_render->subpasses[next_map->subpass];
@@ -10235,24 +10156,6 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
 
    rp_info->pipeline_bind_point =
       pass->subpasses[rp_info->subpass_idx].pipeline_bind_point;
-
-   pvr_stash_depth_format(state, &state->current_sub_cmd->gfx);
-
-   /* GE8320 needs the explicit DS clear draw at every hardware render start,
-    * including those introduced when a render pass is split across subpasses.
-    */
-   if (current_map->render != next_map->render &&
-       next_hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
-       PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
-                       explicit_ds_clear_draw)) {
-      uint32_t ds_clear_mask = 0;
-      pvr_perform_start_of_render_attachment_clear(cmd_buffer,
-                                                   rp_info->rstate->layers,
-                                                   0,
-                                                   true,
-                                                   &ds_clear_mask,
-                                                   false);
-   }
 }
 
 static bool
