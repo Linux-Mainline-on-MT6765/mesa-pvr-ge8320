@@ -208,6 +208,14 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_const_buffers = 1;
    caps->max_temps = 64;
 
+   /* ES2 requires at least one texture image unit in every stage even when
+    * the shader has no samplers. Texture sampling itself is not implemented
+    * yet; the units are only reservable so a context can be created and
+    * shaders that actually sample fail in PCO instead of asserting here.
+    */
+   caps->max_texture_samplers = 16;
+   caps->max_sampler_views = 16;
+
    caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_FRAGMENT];
    caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
    caps->max_instructions = 16384;
@@ -219,6 +227,9 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_const_buffer0_size = 4096;
    caps->max_const_buffers = 1;
    caps->max_temps = 64;
+
+   caps->max_texture_samplers = 16;
+   caps->max_sampler_views = 16;
 }
 
 static void
@@ -246,6 +257,13 @@ powervr_init_caps(struct powervr_screen *screen)
     * is not wired up yet, so don't advertise native fence fds.
     */
    caps->native_fence_fd = false;
+
+   /* A GLES2 context cannot be created without this extension. The M1
+    * fragment shader always blends with ONE/ZERO, so the separate equation
+    * entry points are accepted but have no effect until M2 lowers the real
+    * blend state.
+    */
+   caps->blend_equation_separate = true;
 
    screen->max_render_size = 4096;
 }

@@ -291,6 +291,7 @@ powervr_set_sampler_views(struct pipe_context *pctx,
                           mesa_shader_stage shader,
                           unsigned start_slot,
                           unsigned num_views,
+                          unsigned unbind_num_trailing_slots,
                           struct pipe_sampler_view **views)
 {
    struct powervr_context *ctx = powervr_context(pctx);
@@ -298,6 +299,12 @@ powervr_set_sampler_views(struct pipe_context *pctx,
    for (unsigned i = 0; i < num_views; i++) {
       pipe_sampler_view_reference(&ctx->sampler_views[shader][start_slot + i],
                                   views ? views[i] : NULL);
+   }
+
+   for (unsigned i = 0; i < unbind_num_trailing_slots; i++) {
+      pipe_sampler_view_reference(&ctx->sampler_views[shader]
+                                                   [start_slot + num_views + i],
+                                  NULL);
    }
 }
 
@@ -318,6 +325,13 @@ void powervr_state_init(struct pipe_context *pctx)
    pctx->create_vertex_elements_state = powervr_create_vertex_elements_state;
    pctx->bind_vertex_elements_state = powervr_bind_vertex_elements_state;
    pctx->delete_vertex_elements_state = powervr_delete_vertex_elements_state;
+
+   pctx->create_sampler_state = powervr_create_sampler_state;
+   pctx->bind_sampler_states = powervr_bind_sampler_states;
+   pctx->delete_sampler_state = powervr_delete_sampler_state;
+   pctx->create_sampler_view = powervr_create_sampler_view;
+   pctx->sampler_view_destroy = powervr_sampler_view_destroy;
+   pctx->set_sampler_views = powervr_set_sampler_views;
 
    pctx->set_vertex_buffers = powervr_set_vertex_buffers;
    pctx->set_constant_buffer = powervr_set_constant_buffer;
