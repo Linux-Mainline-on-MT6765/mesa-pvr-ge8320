@@ -3833,6 +3833,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    screen->instance_info = &instance_info;
    simple_mtx_unlock(&instance_lock);
 
+   vk_instance_uncompacted_dispatch_table_load(&screen->vk.instance,
+                                                screen->vk_GetInstanceProcAddr,
+                                                screen->instance);
+
    if (zink_debug & ZINK_DEBUG_VALIDATION) {
       if (!screen->instance_info->have_layer_KHRONOS_validation &&
           !screen->instance_info->have_layer_LUNARG_standard_validation) {
@@ -3842,9 +3846,6 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       }
    }
 
-   vk_instance_uncompacted_dispatch_table_load(&screen->vk.instance,
-                                                screen->vk_GetInstanceProcAddr,
-                                                screen->instance);
    vk_physical_device_uncompacted_dispatch_table_load(&screen->vk.physical_device,
                                                       screen->vk_GetInstanceProcAddr,
                                                       screen->instance);

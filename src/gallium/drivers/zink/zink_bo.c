@@ -313,7 +313,10 @@ bo_create_internal(struct zink_screen *screen,
             screen->vis_vram_full = true;
          goto fail;
       }
-      mesa_loge("zink: couldn't allocate memory: heap=%u size=%" PRIu64, heap, size);
+      mesa_loge("zink: couldn't allocate memory: heap=%u size=%" PRIu64
+                " (VkMemoryType %u, VkMemoryHeap %u): %s",
+                heap, mai.allocationSize, mem_type_idx, vk_heap_idx,
+                vk_Result_to_str(ret));
       if (zink_debug & ZINK_DEBUG_MEM) {
          zink_debug_mem_print_stats(screen);
          /* abort with mem debug to allow debugging */
@@ -357,7 +360,8 @@ bo_create_internal(struct zink_screen *screen,
    return bo;
 
 fail:
-   bo_destroy(screen, (void*)bo);
+   /* The BO lock and export state are only initialized after allocation. */
+   FREE(bo);
    return NULL;
 }
 
