@@ -71,7 +71,13 @@ bool powervr_fence_wait(struct powervr_screen *screen,
    if (!f || !f->point.handle)
       return true;
 
-   timeout = timeout_ns == OS_TIMEOUT_INFINITE ? -1 : (int64_t)timeout_ns;
+   /* The syncobj wait UAPI takes an absolute CLOCK_MONOTONIC deadline
+    * (drm_timeout_abs_to_jiffies), so -1 is already in the past and returns
+    * ETIME immediately. The far future is an infinite wait under both the
+    * absolute and the older relative interpretation.
+    */
+   timeout = timeout_ns == OS_TIMEOUT_INFINITE ? INT64_MAX
+                                               : (int64_t)timeout_ns;
    fd = pvr_drm_fd(screen->drm);
 
    if (f->point.timeline) {
