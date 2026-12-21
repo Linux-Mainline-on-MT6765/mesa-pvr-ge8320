@@ -1,8 +1,6 @@
 # Copyright © 2022 Imagination Technologies Ltd.
 # SPDX-License-Identifier: MIT
 
-subdir('pds')
-
 pvr_entrypoints = custom_target(
   'pvr_entrypoints',
   input : [vk_entrypoints_gen, vk_api_xml],
