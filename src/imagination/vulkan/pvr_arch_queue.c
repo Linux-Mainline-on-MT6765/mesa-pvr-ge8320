@@ -32,6 +32,8 @@
 #include "pvr_queue.h"
 
 #include <assert.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -50,6 +52,8 @@
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 
+#include "util/os_time.h"
+#include "util/u_debug.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
@@ -61,6 +65,60 @@
 #include "vk_sync.h"
 #include "vk_sync_dummy.h"
 #include "vk_util.h"
+
+DEBUG_GET_ONCE_BOOL_OPTION(pvr_submit_stats, "PVR_SUBMIT_STATS", false)
+
+static _Atomic uint64_t clear_calls, clear_wait_ns, chained_submits;
+enum pvr_submit_fallback {
+   SUBMIT_ASYNC,
+   SUBMIT_FALLBACK_NOT_FULL_RENDER,
+   SUBMIT_FALLBACK_SPLIT_OR_SPM,
+   SUBMIT_FALLBACK_OTHER,
+   SUBMIT_FALLBACK_DISABLED,
+   SUBMIT_FALLBACK_MULTI_QUEUE,
+   SUBMIT_FALLBACK_EVENT,
+   SUBMIT_FALLBACK_SUSPEND_RESUME,
+   SUBMIT_FALLBACK_IDLE,
+   SUBMIT_FALLBACK_PREVIOUS,
+   SUBMIT_FALLBACK_ERROR,
+   SUBMIT_FALLBACK_COUNT,
+};
+
+static _Atomic uint64_t fallback_counts[SUBMIT_FALLBACK_COUNT];
+static const char *const fallback_names[] = {
+   [SUBMIT_FALLBACK_NOT_FULL_RENDER] = "not_full_render",
+   [SUBMIT_FALLBACK_SPLIT_OR_SPM] = "split_or_spm",
+   [SUBMIT_FALLBACK_OTHER] = "other",
+   [SUBMIT_FALLBACK_DISABLED] = "disabled",
+   [SUBMIT_FALLBACK_MULTI_QUEUE] = "multi_queue",
+   [SUBMIT_FALLBACK_EVENT] = "event",
+   [SUBMIT_FALLBACK_SUSPEND_RESUME] = "suspend_resume",
+   [SUBMIT_FALLBACK_IDLE] = "idle",
+   [SUBMIT_FALLBACK_PREVIOUS] = "previous",
+   [SUBMIT_FALLBACK_ERROR] = "error",
+};
+
+#define SUBMIT_STAT_ADD(counter, value) do { \
+   if (debug_get_option_pvr_submit_stats()) \
+      atomic_fetch_add_explicit(&(counter), (value), memory_order_relaxed); \
+} while (0)
+
+void PVR_PER_ARCH(dump_submit_stats)(void)
+{
+   if (!debug_get_option_pvr_submit_stats())
+      return;
+
+#define LOAD_STAT(name) atomic_load_explicit(&(name), memory_order_relaxed)
+   fprintf(stderr, "PVR submit stats: clear_calls=%" PRIu64
+           " clear_wait_ns=%" PRIu64 " chained_submits=%" PRIu64,
+           LOAD_STAT(clear_calls), LOAD_STAT(clear_wait_ns),
+           LOAD_STAT(chained_submits));
+   for (unsigned i = SUBMIT_ASYNC + 1; i < SUBMIT_FALLBACK_COUNT; i++)
+      fprintf(stderr, " fallback_%s=%" PRIu64, fallback_names[i],
+              LOAD_STAT(fallback_counts[i]));
+   fputc('\n', stderr);
+#undef LOAD_STAT
+}
 
 static inline enum pvr_winsys_ctx_priority
 pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
@@ -143,6 +201,9 @@ static VkResult pvr_queue_init(struct pvr_device *device,
       goto err_query_ctx_destroy;
 
    queue->device = device;
+   queue->async_submit_boundary_enabled =
+      device->ws->features.supports_async_submit_boundary &&
+      debug_get_bool_option("PVR_ASYNC_SUBMIT", false);
    queue->gfx_ctx = gfx_ctx;
    queue->compute_ctx = compute_ctx;
    queue->query_ctx = query_ctx;
@@ -211,24 +272,34 @@ err_queues_finish:
    return result;
 }
 
+static void pvr_destroy_owned_sync(struct pvr_device *device,
+                                   struct vk_sync **slot)
+{
+   if (*slot) {
+      vk_sync_destroy(&device->vk, *slot);
+      *slot = NULL;
+   }
+}
+
+static void pvr_clear_queue_syncs(struct pvr_queue *queue)
+{
+   for (unsigned i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+      pvr_destroy_owned_sync(queue->device, &queue->next_job_wait_sync[i]);
+      pvr_destroy_owned_sync(queue->device, &queue->last_job_signal_sync[i]);
+   }
+   pvr_destroy_owned_sync(queue->device, &queue->completion_wait_sync);
+}
+
 static void pvr_queue_finish(struct pvr_queue *queue)
 {
-   for (uint32_t i = 0; i < ARRAY_SIZE(queue->next_job_wait_sync); i++) {
-      if (queue->next_job_wait_sync[i])
-         vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
-   }
-
-   for (uint32_t i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
-      if (queue->last_job_signal_sync[i])
-         vk_sync_destroy(&queue->device->vk, queue->last_job_signal_sync[i]);
-   }
+   /* Join any submit worker before destroying its frontier and contexts. */
+   vk_queue_finish(&queue->vk);
+   pvr_clear_queue_syncs(queue);
 
    pvr_arch_render_ctx_destroy(queue->gfx_ctx);
    pvr_arch_compute_ctx_destroy(queue->query_ctx);
    pvr_arch_compute_ctx_destroy(queue->compute_ctx);
    pvr_arch_transfer_ctx_destroy(queue->transfer_ctx);
-
-   vk_queue_finish(&queue->vk);
 }
 
 void pvr_arch_queues_destroy(struct pvr_device *device)
@@ -246,161 +317,249 @@ void pvr_arch_queues_destroy(struct pvr_device *device)
    vk_free(&device->vk.alloc, device->queues);
 }
 
-static void pvr_update_job_syncs(struct pvr_device *device,
-                                 struct pvr_queue *queue,
-                                 struct vk_sync *new_signal_sync,
-                                 enum pvr_job_type submitted_job_type)
+struct pvr_submit_boundary {
+   struct vk_sync *borrowed_tail;
+   struct vk_sync *owned;
+   uint32_t submitted_mask;
+};
+
+static struct vk_sync *
+pvr_boundary_sync(const struct pvr_submit_boundary *boundary)
 {
-   if (queue->next_job_wait_sync[submitted_job_type]) {
-      vk_sync_destroy(&device->vk,
-                      queue->next_job_wait_sync[submitted_job_type]);
-      queue->next_job_wait_sync[submitted_job_type] = NULL;
-   }
-
-   if (queue->last_job_signal_sync[submitted_job_type]) {
-      vk_sync_destroy(&device->vk,
-                      queue->last_job_signal_sync[submitted_job_type]);
-   }
-
-   queue->last_job_signal_sync[submitted_job_type] = new_signal_sync;
+   return boundary->owned ? boundary->owned : boundary->borrowed_tail;
 }
 
-static VkResult
-pvr_process_graphics_cmd_for_view(struct pvr_device *device,
-                                  struct pvr_queue *queue,
-                                  struct pvr_cmd_buffer *cmd_buffer,
-                                  struct pvr_sub_cmd_gfx *sub_cmd,
-                                  pvr_dev_addr_t depth_bias_table_addr,
-                                  uint32_t view_index)
+static struct vk_sync_wait pvr_binary_wait(struct vk_sync *sync)
 {
-   pvr_dev_addr_t original_ctrl_stream_addr = { 0 };
-   struct pvr_render_job *job = &sub_cmd->job;
-   struct vk_sync *geom_signal_sync;
-   struct vk_sync *frag_signal_sync = NULL;
-   VkResult result;
+   return (struct vk_sync_wait){ .sync = sync, .stage_mask = UINT64_MAX };
+}
 
-   job->ds.addr = PVR_DEV_ADDR_OFFSET(job->ds.addr, job->ds.layer_size *
-      (view_index + job->ds.base_array_layer));
-   job->view_state.view_index = view_index;
+static void
+pvr_add_binary_wait(struct vk_sync_wait *waits, uint32_t *count, struct vk_sync *sync)
+{
+   if (sync)
+      waits[(*count)++] = pvr_binary_wait(sync);
+}
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &geom_signal_sync);
+/* Signal and boundary order: tails first, dormant waits next, completion last.
+ * The drain and barrier use different (interleaved) orders.
+ */
+static uint32_t
+pvr_collect_waits(const struct pvr_queue *queue, struct vk_sync_wait *waits,
+                   uint32_t tails_mask, uint32_t pending_mask, bool with_completion)
+{
+   uint32_t count = 0;
+   u_foreach_bit(stage, tails_mask)
+      pvr_add_binary_wait(waits, &count, queue->last_job_signal_sync[stage]);
+   u_foreach_bit(stage, pending_mask)
+      pvr_add_binary_wait(waits, &count, queue->next_job_wait_sync[stage]);
+   if (with_completion)
+      pvr_add_binary_wait(waits, &count, queue->completion_wait_sync);
+   return count;
+}
+
+static struct vk_sync **
+pvr_pending_slot(struct pvr_queue *queue, unsigned stage)
+{
+   return stage == PVR_JOB_TYPE_MAX ? &queue->completion_wait_sync :
+                                      &queue->next_job_wait_sync[stage];
+}
+
+static void pvr_append_binary_wait(struct vk_sync_wait *waits,
+                                   uint32_t *count,
+                                   struct vk_sync *sync)
+{
+   if (!sync)
+      return;
+   for (uint32_t i = 0; i < *count; i++) {
+      if (waits[i].sync == sync)
+         return;
+   }
+   waits[(*count)++] = pvr_binary_wait(sync);
+}
+
+static VkResult pvr_create_private_sync(struct pvr_device *device,
+                                        struct vk_sync **sync)
+{
+   /* The runtime selects private fences by the physical winsys type. */
+   return vk_sync_create(&device->vk, &device->pdevice->ws->syncobj_type,
+                         0, 0, sync);
+}
+
+/* Snapshot every input before publishing the replacement. The DRM ioctl
+ * captures fence references, so destroying the inputs later is safe.
+ */
+static VkResult pvr_join_waits(struct pvr_queue *queue,
+                              struct vk_sync_wait *waits,
+                              uint32_t count,
+                              struct vk_sync **joined)
+{
+   struct pvr_device *device = queue->device;
+   struct vk_sync *sync;
+   VkResult result = pvr_create_private_sync(device, &sync);
    if (result != VK_SUCCESS)
       return result;
 
-   if (job->run_frag) {
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &frag_signal_sync);
-      if (result != VK_SUCCESS)
-         goto err_destroy_geom_sync;
+   struct vk_sync_signal signal = { .sync = sync, .stage_mask = UINT64_MAX };
+   result = device->ws->ops->null_job_submit(device->ws, waits, count, &signal);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(&device->vk, sync);
+      return result;
    }
 
-   /* FIXME: DoShadowLoadOrStore() */
-
-   /* Perform two render submits when using multiple framebuffer layers. The
-    * first submit contains just geometry, while the second only terminates
-    * (and triggers the fragment render if originally specified). This is needed
-    * because the render target cache gets cleared on terminating submits, which
-    * could result in missing primitives.
-    */
-   if (pvr_sub_cmd_gfx_requires_split_submit(sub_cmd)) {
-      /* If fragment work shouldn't be run there's no need for a split,
-       * and if geometry_terminate is false this kick can't have a fragment
-       * stage without another terminating geometry kick.
-       */
-      assert(job->geometry_terminate && job->run_frag);
-
-      /* First submit must not touch fragment work. */
-      job->geometry_terminate = false;
-      job->run_frag = false;
-
-      result = pvr_arch_render_job_submit(
-         queue->gfx_ctx,
-         &sub_cmd->job,
-         depth_bias_table_addr,
-         queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
-         NULL,
-         NULL,
-         NULL);
-
-      job->geometry_terminate = true;
-      job->run_frag = true;
-
-      if (result != VK_SUCCESS)
-         goto err_destroy_frag_sync;
-
-      original_ctrl_stream_addr = job->ctrl_stream_addr;
-
-      /* Second submit contains only a trivial control stream to terminate the
-       * geometry work.
-       */
-      assert(sub_cmd->terminate_ctrl_stream);
-      job->ctrl_stream_addr = sub_cmd->terminate_ctrl_stream->vma->dev_addr;
-   } else if (sub_cmd->view_index_wanted) {
-      original_ctrl_stream_addr = job->ctrl_stream_addr;
-      job->ctrl_stream_addr.addr =
-         sub_cmd->multiview_ctrl_stream->vma->dev_addr.addr +
-         (view_index * PVR_DW_TO_BYTES(sub_cmd->multiview_ctrl_stream_stride));
-   }
-
-   result =
-      pvr_arch_render_job_submit(queue->gfx_ctx,
-                                 &sub_cmd->job,
-                                 depth_bias_table_addr,
-                                 queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
-                                 queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG],
-                                 geom_signal_sync,
-                                 frag_signal_sync);
-
-   if (original_ctrl_stream_addr.addr > 0)
-      job->ctrl_stream_addr = original_ctrl_stream_addr;
-
-   if (result != VK_SUCCESS)
-      goto err_destroy_frag_sync;
-
-   pvr_update_job_syncs(device, queue, geom_signal_sync, PVR_JOB_TYPE_GEOM);
-
-   if (job->run_frag)
-      pvr_update_job_syncs(device, queue, frag_signal_sync, PVR_JOB_TYPE_FRAG);
-
-   /* FIXME: DoShadowLoadOrStore() */
-
+   *joined = sync;
    return VK_SUCCESS;
+}
 
-err_destroy_frag_sync:
-   if (frag_signal_sync)
-      vk_sync_destroy(&device->vk, frag_signal_sync);
-err_destroy_geom_sync:
-   vk_sync_destroy(&device->vk, geom_signal_sync);
+static VkResult pvr_prepare_job_wait(struct pvr_queue *queue,
+                                     const struct pvr_submit_boundary *boundary,
+                                     enum pvr_job_type stage,
+                                     struct vk_sync **wait)
+{
+   struct vk_sync **pending = &queue->next_job_wait_sync[stage];
+   *wait = *pending;
+   struct vk_sync *seed = pvr_boundary_sync(boundary);
+   if (!seed || (boundary->submitted_mask & BITFIELD_BIT(stage)))
+      return VK_SUCCESS;
+
+   /* Seed each context lazily, once per submit. A single tail is borrowed,
+    * never aliased into an owning next[] slot. Subsequent jobs in the same
+    * context inherit this dependency through FIFO ordering.
+    */
+   if (!*pending) {
+      *wait = seed;
+      return VK_SUCCESS;
+   }
+
+   struct vk_sync_wait waits[] = {
+      pvr_binary_wait(*pending), pvr_binary_wait(seed),
+   };
+   VkResult result = pvr_join_waits(queue, waits, ARRAY_SIZE(waits), wait);
+   if (result == VK_SUCCESS) {
+      pvr_destroy_owned_sync(queue->device, pending);
+      *pending = *wait;
+   }
 
    return result;
 }
 
-static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
-                                         struct pvr_queue *queue,
-                                         struct pvr_cmd_buffer *cmd_buffer,
-                                         struct pvr_sub_cmd_gfx *sub_cmd,
+static void pvr_update_job_syncs(struct pvr_queue *queue,
+                                 struct pvr_submit_boundary *boundary,
+                                 enum pvr_job_type stage,
+                                 struct vk_sync *signal,
+                                 bool consumed_wait)
+{
+   struct vk_sync **pending = &queue->next_job_wait_sync[stage];
+   struct vk_sync **tail = &queue->last_job_signal_sync[stage];
+
+   if (consumed_wait)
+      pvr_destroy_owned_sync(queue->device, pending);
+
+   if (*tail && *tail == boundary->borrowed_tail) {
+      /* Other contexts in this batch may still need the old tail. */
+      boundary->owned = *tail;
+      boundary->borrowed_tail = NULL;
+   } else {
+      pvr_destroy_owned_sync(queue->device, tail);
+   }
+
+   *tail = signal;
+   boundary->submitted_mask |= BITFIELD_BIT(stage);
+}
+
+static VkResult pvr_submit_render_job(struct pvr_queue *queue,
+                                      struct pvr_submit_boundary *boundary,
+                                      const struct pvr_sub_cmd_gfx *sub_cmd,
+                                      const struct pvr_render_job *job,
+                                      pvr_dev_addr_t depth_bias_table_addr)
+{
+   struct pvr_device *device = queue->device;
+   struct vk_sync *geom_wait;
+   struct vk_sync *geom_signal;
+   struct vk_sync *frag_signal = NULL;
+   VkResult result = pvr_prepare_job_wait(queue, boundary, PVR_JOB_TYPE_GEOM,
+                                          &geom_wait);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_create_private_sync(device, &geom_signal);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* On this DRM winsys there is a PR kick even without a final fragment
+    * kick. Track its completion on fallback paths too, including a split
+    * render that fails after the first kick.
+    */
+   if (job->run_frag || device->ws->features.supports_async_submit_boundary) {
+      result = pvr_create_private_sync(device, &frag_signal);
+      if (result != VK_SUCCESS)
+         goto err_geom;
+   }
+
+   /* The boundary reaches FRAG through GEOM -> PR -> final FRAG. Keep the
+    * existing scoped fragment wait on the final kick, not on the paired PR.
+    */
+   result = pvr_arch_render_job_submit(
+      queue->gfx_ctx, job, sub_cmd, depth_bias_table_addr, geom_wait,
+      job->run_frag ? queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG] : NULL,
+      geom_signal, frag_signal);
+   if (result != VK_SUCCESS)
+      goto err_frag;
+
+   pvr_update_job_syncs(queue, boundary, PVR_JOB_TYPE_GEOM, geom_signal, true);
+   if (frag_signal)
+      pvr_update_job_syncs(queue, boundary, PVR_JOB_TYPE_FRAG, frag_signal,
+                           job->run_frag);
+   return VK_SUCCESS;
+
+err_frag:
+   if (frag_signal)
+      vk_sync_destroy(&device->vk, frag_signal);
+err_geom:
+   vk_sync_destroy(&device->vk, geom_signal);
+   return result;
+}
+
+static VkResult pvr_process_graphics_cmd(struct pvr_queue *queue,
+                                         struct pvr_submit_boundary *boundary,
+                                         const struct pvr_sub_cmd_gfx *sub_cmd,
                                          pvr_dev_addr_t depth_bias_table_addr)
 {
-   const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
-
    u_foreach_bit (view_idx, sub_cmd->view_mask) {
+      /* The recorded job can still be pending (SIMULTANEOUS_USE_BIT).
+       * Submit-time view and split adjustments belong in a local snapshot.
+       */
+      struct pvr_render_job job = sub_cmd->job;
       VkResult result;
 
-      result = pvr_process_graphics_cmd_for_view(device,
-                                                 queue,
-                                                 cmd_buffer,
-                                                 sub_cmd,
-                                                 depth_bias_table_addr,
-                                                 view_idx);
-      sub_cmd->job.ds.addr = ds_addr;
+      job.ds.addr = PVR_DEV_ADDR_OFFSET(job.ds.addr, job.ds.layer_size *
+                                      (view_idx + job.ds.base_array_layer));
+      job.view_state.view_index = view_idx;
 
+      /* Terminating geometry clears the render target cache. For split
+       * submits, emit the real geometry first and terminate separately.
+       */
+      if (pvr_sub_cmd_gfx_requires_split_submit(sub_cmd)) {
+         assert(job.geometry_terminate && job.run_frag);
+         job.geometry_terminate = false;
+         job.run_frag = false;
+         result = pvr_submit_render_job(queue, boundary, sub_cmd, &job,
+                                        depth_bias_table_addr);
+         if (result != VK_SUCCESS)
+            return result;
+
+         job.geometry_terminate = true;
+         job.run_frag = true;
+         assert(sub_cmd->terminate_ctrl_stream);
+         job.ctrl_stream_addr = sub_cmd->terminate_ctrl_stream->vma->dev_addr;
+      } else if (sub_cmd->view_index_wanted) {
+         job.ctrl_stream_addr.addr =
+            sub_cmd->multiview_ctrl_stream->vma->dev_addr.addr +
+            (view_idx * PVR_DW_TO_BYTES(sub_cmd->multiview_ctrl_stream_stride));
+      }
+
+      result = pvr_submit_render_job(queue, boundary, sub_cmd, &job,
+                                     depth_bias_table_addr);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -408,112 +567,64 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
-static VkResult pvr_process_compute_cmd(struct pvr_device *device,
-                                        struct pvr_queue *queue,
-                                        struct pvr_sub_cmd_compute *sub_cmd)
+static VkResult pvr_submit_simple_job(struct pvr_queue *queue,
+                                     struct pvr_submit_boundary *boundary,
+                                     struct pvr_sub_cmd *sub,
+                                     enum pvr_job_type stage)
 {
-   struct vk_sync *sync;
-   VkResult result;
+   const bool transfer = stage == PVR_JOB_TYPE_TRANSFER;
+   struct vk_sync *wait, *signal;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
+   /* An empty transfer list produces no ioctl or completion fence. */
+   if (transfer && list_is_empty(sub->transfer.transfer_cmds))
+      return VK_SUCCESS;
+
+   VkResult result = pvr_prepare_job_wait(queue, boundary, stage, &wait);
+   if (result != VK_SUCCESS)
+      return result;
+   result = pvr_create_private_sync(queue->device, &signal);
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_arch_compute_job_submit(
-      queue->compute_ctx,
-      sub_cmd,
-      queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
-      sync);
-   if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
-      return result;
+   if (transfer) {
+      result = pvr_arch_transfer_job_submit(queue->transfer_ctx, &sub->transfer,
+                                            wait, signal);
+   } else {
+      struct pvr_compute_ctx *ctx = stage == PVR_JOB_TYPE_QUERY ? queue->query_ctx :
+                                                                  queue->compute_ctx;
+      result = pvr_arch_compute_job_submit(ctx, &sub->compute, wait, signal);
    }
 
-   pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
-
+   if (result == VK_SUCCESS)
+      pvr_update_job_syncs(queue, boundary, stage, signal, true);
+   else
+      vk_sync_destroy(&queue->device->vk, signal);
    return result;
 }
 
-static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
-                                          struct pvr_queue *queue,
-                                          struct pvr_sub_cmd_transfer *sub_cmd)
+/* Publish a batch of private waits only after every join has succeeded.
+ * Sources and destinations may overlap, so the old slots remain live
+ * until the final ioctl has captured its inputs. */
+static void
+pvr_finish_waits(struct pvr_queue *queue,
+                 struct vk_sync *pending[PVR_JOB_TYPE_MAX + 1],
+                 uint32_t destinations, VkResult result)
 {
-   struct vk_sync *sync;
-   VkResult result;
-
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result = pvr_arch_transfer_job_submit(
-      queue->transfer_ctx,
-      sub_cmd,
-      queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER],
-      sync);
-   if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
-      return result;
+   u_foreach_bit (stage, destinations) {
+      if (result == VK_SUCCESS)
+         SWAP(*pvr_pending_slot(queue, stage), pending[stage]);
+      pvr_destroy_owned_sync(queue->device, &pending[stage]);
    }
-
-   pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_TRANSFER);
-
-   return result;
-}
-
-static VkResult pvr_process_query_cmd(struct pvr_device *device,
-                                      struct pvr_queue *queue,
-                                      struct pvr_sub_cmd_compute *sub_cmd)
-{
-   struct vk_sync *sync;
-   VkResult result;
-
-   /* TODO: Currently we add barrier event sub commands to handle the sync
-    * necessary for the different query types. Would we get any speed
-    * up in processing the queue by doing that sync here without using event sub
-    * commands?
-    */
-
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result =
-      pvr_arch_compute_job_submit(queue->query_ctx,
-                                  sub_cmd,
-                                  queue->next_job_wait_sync[PVR_JOB_TYPE_QUERY],
-                                  sync);
-   if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
-      return result;
-   }
-
-   pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_QUERY);
-
-   return result;
 }
 
 static VkResult
-pvr_process_event_cmd_barrier(struct pvr_device *device,
-                              struct pvr_queue *queue,
-                              struct pvr_sub_cmd_event_barrier *sub_cmd)
+pvr_submit_barrier(struct pvr_queue *queue, uint32_t src_mask, uint32_t dst_mask)
 {
-   const uint32_t src_mask = sub_cmd->wait_for_stage_mask;
-   const uint32_t dst_mask = sub_cmd->wait_at_stage_mask;
-   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX + 1];
-   uint32_t src_wait_count = 0;
-   VkResult result;
+   struct pvr_device *device = queue->device;
+   struct vk_sync_wait waits[2 * PVR_JOB_TYPE_MAX + 1];
+   struct vk_sync *pending[PVR_JOB_TYPE_MAX + 1] = { 0 };
+   uint32_t src_count = 0;
+   VkResult result = VK_SUCCESS;
 
    assert(!(src_mask &
             ~(PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT)));
@@ -521,62 +632,26 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
             ~(PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT)));
 
    u_foreach_bit (stage, src_mask) {
-      if (queue->last_job_signal_sync[stage]) {
-         wait_syncs[src_wait_count++] = (struct vk_sync_wait){
-            .sync = queue->last_job_signal_sync[stage],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
+      pvr_append_binary_wait(waits, &src_count, queue->last_job_signal_sync[stage]);
+      if (queue->async_submit_boundary_enabled && device->queue_count == 1)
+         pvr_append_binary_wait(waits, &src_count, queue->next_job_wait_sync[stage]);
    }
-
-   /* No previous src jobs that need finishing so no need for a barrier. */
-   if (src_wait_count == 0)
+   if (src_count == 0)
       return VK_SUCCESS;
 
+   /* The masks can overlap. Snapshot all destinations before replacing
+    * any slot that also supplied an input to the barrier.
+    */
    u_foreach_bit (stage, dst_mask) {
-      uint32_t wait_count = src_wait_count;
-      struct vk_sync_signal signal;
-      struct vk_sync *signal_sync;
-
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &signal_sync);
+      uint32_t count = src_count;
+      pvr_append_binary_wait(waits, &count, queue->next_job_wait_sync[stage]);
+      result = pvr_join_waits(queue, waits, count, &pending[stage]);
       if (result != VK_SUCCESS)
-         return result;
-
-      signal = (struct vk_sync_signal){
-         .sync = signal_sync,
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-         .signal_value = 0,
-      };
-
-      if (queue->next_job_wait_sync[stage]) {
-         wait_syncs[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->next_job_wait_sync[stage],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
-
-      result = device->ws->ops->null_job_submit(device->ws,
-                                                wait_syncs,
-                                                wait_count,
-                                                &signal);
-      if (result != VK_SUCCESS) {
-         vk_sync_destroy(&device->vk, signal_sync);
-         return result;
-      }
-
-      if (queue->next_job_wait_sync[stage])
-         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[stage]);
-
-      queue->next_job_wait_sync[stage] = signal_sync;
+         break;
    }
 
-   return VK_SUCCESS;
+   pvr_finish_waits(queue, pending, dst_mask, result);
+   return result;
 }
 
 static VkResult
@@ -589,75 +664,19 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
     * PVR_JOB_TYPE_QUERY so no stage in the src mask.
     */
    struct vk_sync_wait waits[PVR_NUM_SYNC_PIPELINE_STAGES];
-   struct vk_sync_signal signal;
    struct vk_sync *signal_sync;
-
-   uint32_t wait_count = 0;
-   VkResult result;
-
    assert(!(sub_cmd->wait_for_stage_mask & ~PVR_PIPELINE_STAGE_ALL_BITS));
-
-   u_foreach_bit (stage, sub_cmd->wait_for_stage_mask) {
-      if (!queue->last_job_signal_sync[stage])
-         continue;
-
-      waits[wait_count++] = (struct vk_sync_wait){
-         .sync = queue->last_job_signal_sync[stage],
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-         .wait_value = 0,
-      };
-   }
-
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &signal_sync);
+   uint32_t count = pvr_collect_waits(queue, waits, sub_cmd->wait_for_stage_mask,
+                                      0, false);
+   VkResult result = pvr_join_waits(queue, waits, count, &signal_sync);
    if (result != VK_SUCCESS)
       return result;
 
-   signal = (struct vk_sync_signal){
-      .sync = signal_sync,
-      .stage_mask = ~(VkPipelineStageFlags2)0,
-      .signal_value = 0,
-   };
-
-   result =
-      device->ws->ops->null_job_submit(device->ws, waits, wait_count, &signal);
-   if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, signal_sync);
-      return result;
-   }
-
-   if (sub_cmd->event->sync)
-      vk_sync_destroy(&device->vk, sub_cmd->event->sync);
-
+   pvr_destroy_owned_sync(device, &sub_cmd->event->sync);
    sub_cmd->event->sync = signal_sync;
    sub_cmd->event->state = new_event_state;
 
    return VK_SUCCESS;
-}
-
-static inline VkResult
-pvr_process_event_cmd_set(struct pvr_device *device,
-                          struct pvr_queue *queue,
-                          struct pvr_sub_cmd_event_set_reset *sub_cmd)
-{
-   return pvr_process_event_cmd_set_or_reset(device,
-                                             queue,
-                                             sub_cmd,
-                                             PVR_EVENT_STATE_SET_BY_DEVICE);
-}
-
-static inline VkResult
-pvr_process_event_cmd_reset(struct pvr_device *device,
-                            struct pvr_queue *queue,
-                            struct pvr_sub_cmd_event_set_reset *sub_cmd)
-{
-   return pvr_process_event_cmd_set_or_reset(device,
-                                             queue,
-                                             sub_cmd,
-                                             PVR_EVENT_STATE_RESET_BY_DEVICE);
 }
 
 /**
@@ -692,60 +711,34 @@ pvr_process_event_cmd_wait(struct pvr_device *device,
       dst_mask |= sub_cmd->wait_at_stage_masks[i];
 
    u_foreach_bit (stage, dst_mask) {
-      struct vk_sync_signal signal;
       struct vk_sync *signal_sync;
       uint32_t wait_count = 0;
 
       for (uint32_t i = 0; i < sub_cmd->count; i++) {
-         if (sub_cmd->wait_at_stage_masks[i] & BITFIELD_BIT(stage)) {
-            waits[wait_count++] = (struct vk_sync_wait){
-               .sync = sub_cmd->events[i]->sync,
-               .stage_mask = ~(VkPipelineStageFlags2)0,
-               .wait_value = 0,
-            };
+         if (!(sub_cmd->wait_at_stage_masks[i] & BITFIELD_BIT(stage)))
+            continue;
+         struct pvr_event *event = sub_cmd->events[i];
+         if (!event->sync && event->state != PVR_EVENT_STATE_SET_BY_HOST) {
+            result = vk_errorf(device, VK_ERROR_DEVICE_LOST,
+                               "Device event wait has no fence payload");
+            goto err_free_waits;
          }
+         pvr_append_binary_wait(waits, &wait_count, event->sync);
       }
 
       if (!wait_count)
          continue;
 
-      if (queue->next_job_wait_sync[stage]) {
-         waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->next_job_wait_sync[stage],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
+      if (queue->next_job_wait_sync[stage])
+         waits[wait_count++] = pvr_binary_wait(queue->next_job_wait_sync[stage]);
+      assert(wait_count <= sub_cmd->count + 1);
 
-      assert(wait_count <= (sub_cmd->count + 1));
-
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &signal_sync);
+      result = pvr_join_waits(queue, waits, wait_count, &signal_sync);
       if (result != VK_SUCCESS)
          goto err_free_waits;
 
-      signal = (struct vk_sync_signal){
-         .sync = signal_sync,
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-         .signal_value = 0,
-      };
-
-      result = device->ws->ops->null_job_submit(device->ws,
-                                                waits,
-                                                wait_count,
-                                                &signal);
-      if (result != VK_SUCCESS) {
-         vk_sync_destroy(&device->vk, signal.sync);
-         goto err_free_waits;
-      }
-
-      if (queue->next_job_wait_sync[stage])
-         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[stage]);
-
-      queue->next_job_wait_sync[stage] = signal.sync;
+      pvr_destroy_owned_sync(device, &queue->next_job_wait_sync[stage]);
+      queue->next_job_wait_sync[stage] = signal_sync;
    }
 
    STACK_ARRAY_FINISH(waits);
@@ -764,13 +757,16 @@ static VkResult pvr_process_event_cmd(struct pvr_device *device,
 {
    switch (sub_cmd->type) {
    case PVR_EVENT_TYPE_SET:
-      return pvr_process_event_cmd_set(device, queue, &sub_cmd->set_reset);
    case PVR_EVENT_TYPE_RESET:
-      return pvr_process_event_cmd_reset(device, queue, &sub_cmd->set_reset);
+      return pvr_process_event_cmd_set_or_reset(
+         device, queue, &sub_cmd->set_reset,
+         sub_cmd->type == PVR_EVENT_TYPE_SET ? PVR_EVENT_STATE_SET_BY_DEVICE :
+                                              PVR_EVENT_STATE_RESET_BY_DEVICE);
    case PVR_EVENT_TYPE_WAIT:
       return pvr_process_event_cmd_wait(device, queue, &sub_cmd->wait);
    case PVR_EVENT_TYPE_BARRIER:
-      return pvr_process_event_cmd_barrier(device, queue, &sub_cmd->barrier);
+      return pvr_submit_barrier(queue, sub_cmd->barrier.wait_for_stage_mask,
+                                sub_cmd->barrier.wait_at_stage_mask);
    default:
       UNREACHABLE("Invalid event sub-command type.");
    };
@@ -787,6 +783,7 @@ struct pvr_suspended_data {
 
 static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                                        struct pvr_queue *queue,
+                                       struct pvr_submit_boundary *boundary,
                                        struct pvr_cmd_buffer *cmd_buffer,
                                        struct pvr_suspended_data *suspended_data)
 {
@@ -807,105 +804,82 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
           * it needs to wait for the query to be processed.
           */
          if (sub_cmd->gfx.has_query) {
-            struct pvr_sub_cmd_event_barrier barrier = {
-               .wait_for_stage_mask = PVR_PIPELINE_STAGE_QUERY_BIT,
-               .wait_at_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT,
-            };
-
-            result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+            result = pvr_submit_barrier(queue, PVR_PIPELINE_STAGE_QUERY_BIT,
+                                        PVR_PIPELINE_STAGE_FRAG_BIT);
             if (result != VK_SUCCESS)
                break;
          }
 
          if (sub_cmd->gfx.wait_on_previous_transfer) {
-            struct pvr_sub_cmd_event_barrier barrier = {
-               .wait_for_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
-               .wait_at_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT,
-            };
-
-            result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+            result = pvr_submit_barrier(queue, PVR_PIPELINE_STAGE_TRANSFER_BIT,
+                                        PVR_PIPELINE_STAGE_FRAG_BIT);
             if (result != VK_SUCCESS)
                break;
          }
 
+         const struct pvr_sub_cmd_gfx *gfx = &sub_cmd->gfx;
+         struct pvr_sub_cmd_gfx resumed_gfx;
          if (sub_cmd->is_resume) {
-            sub_cmd->gfx.job.view_state.rt_datasets = suspended_data->rts;
-            sub_cmd->gfx.job.frag_uses_atomic_ops |=
+            resumed_gfx = *gfx;
+            resumed_gfx.job.view_state.rt_datasets = suspended_data->rts;
+            resumed_gfx.job.frag_uses_atomic_ops |=
                suspended_data->frag_uses_atomic_ops;
-            sub_cmd->gfx.job.disable_compute_overlap |=
+            resumed_gfx.job.disable_compute_overlap |=
                suspended_data->disable_compute_overlap;
-            sub_cmd->gfx.job.get_vis_results |= suspended_data->get_vis_results;
-            if (!sub_cmd->gfx.query_pool) {
-               sub_cmd->gfx.query_pool = suspended_data->query_pool;
+            resumed_gfx.job.get_vis_results |= suspended_data->get_vis_results;
+            if (!resumed_gfx.query_pool) {
+               resumed_gfx.query_pool = suspended_data->query_pool;
             } else if (suspended_data->query_pool &&
-                       sub_cmd->gfx.query_pool != suspended_data->query_pool) {
+                       resumed_gfx.query_pool != suspended_data->query_pool) {
                pvr_finishme(
                   "Emit a barrier between suspending and resuming jobs with different query pools");
             }
+            gfx = &resumed_gfx;
          }
 
          if (sub_cmd->is_suspend) {
-            suspended_data->depth_bias_table_addr = depth_bias_table_addr;
-            suspended_data->rts = sub_cmd->gfx.job.view_state.rt_datasets;
-            suspended_data->frag_uses_atomic_ops =
-               sub_cmd->gfx.job.frag_uses_atomic_ops;
-            suspended_data->disable_compute_overlap =
-               sub_cmd->gfx.job.disable_compute_overlap;
-            suspended_data->get_vis_results = sub_cmd->gfx.job.get_vis_results;
-            suspended_data->query_pool = sub_cmd->gfx.query_pool;
+            *suspended_data = (struct pvr_suspended_data){
+               .depth_bias_table_addr = depth_bias_table_addr,
+               .rts = gfx->job.view_state.rt_datasets,
+               .frag_uses_atomic_ops = gfx->job.frag_uses_atomic_ops,
+               .disable_compute_overlap = gfx->job.disable_compute_overlap,
+               .get_vis_results = gfx->job.get_vis_results,
+               .query_pool = gfx->query_pool,
+            };
          } else {
-            suspended_data->depth_bias_table_addr = PVR_DEV_ADDR_INVALID;
-            suspended_data->rts = NULL;
-            suspended_data->frag_uses_atomic_ops = false;
-            suspended_data->disable_compute_overlap = false;
-            suspended_data->get_vis_results = false;
-            suspended_data->query_pool = NULL;
+            *suspended_data = (struct pvr_suspended_data){ 0 };
          }
 
-         assert(sub_cmd->gfx.job.view_state.rt_datasets);
-         result =
-            pvr_process_graphics_cmd(device, queue, cmd_buffer, &sub_cmd->gfx,
-                                     depth_bias_table_addr);
+         assert(gfx->job.view_state.rt_datasets);
+         result = pvr_process_graphics_cmd(queue, boundary, gfx,
+                                           depth_bias_table_addr);
          break;
       }
 
       case PVR_SUB_CMD_TYPE_COMPUTE:
-         result = pvr_process_compute_cmd(device, queue, &sub_cmd->compute);
+         result = pvr_submit_simple_job(queue, boundary, sub_cmd, PVR_JOB_TYPE_COMPUTE);
          break;
 
       case PVR_SUB_CMD_TYPE_TRANSFER: {
          const bool serialize_with_frag = sub_cmd->transfer.serialize_with_frag;
 
          if (serialize_with_frag) {
-            struct pvr_sub_cmd_event_barrier barrier = {
-               .wait_for_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT,
-               .wait_at_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
-            };
-
-            result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+            result = pvr_submit_barrier(queue, PVR_PIPELINE_STAGE_FRAG_BIT,
+                                        PVR_PIPELINE_STAGE_TRANSFER_BIT);
             if (result != VK_SUCCESS)
                break;
          }
 
-         result = pvr_process_transfer_cmds(device, queue, &sub_cmd->transfer);
-
-         if (serialize_with_frag) {
-            struct pvr_sub_cmd_event_barrier barrier = {
-               .wait_for_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
-               .wait_at_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT,
-            };
-
-            if (result != VK_SUCCESS)
-               break;
-
-            result = pvr_process_event_cmd_barrier(device, queue, &barrier);
-         }
+         result = pvr_submit_simple_job(queue, boundary, sub_cmd, PVR_JOB_TYPE_TRANSFER);
+         if (result == VK_SUCCESS && serialize_with_frag)
+            result = pvr_submit_barrier(queue, PVR_PIPELINE_STAGE_TRANSFER_BIT,
+                                        PVR_PIPELINE_STAGE_FRAG_BIT);
 
          break;
       }
 
       case PVR_SUB_CMD_TYPE_QUERY:
-         result = pvr_process_query_cmd(device, queue, &sub_cmd->compute);
+         result = pvr_submit_simple_job(queue, boundary, sub_cmd, PVR_JOB_TYPE_QUERY);
          break;
 
       case PVR_SUB_CMD_TYPE_EVENT:
@@ -928,197 +902,329 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
 
 static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)
 {
-   struct vk_sync_wait waits[PVR_JOB_TYPE_MAX * 2];
+   struct vk_sync_wait waits[PVR_JOB_TYPE_MAX * 2 + 1];
    uint32_t wait_count = 0;
    VkResult result;
+   const bool stats = debug_get_option_pvr_submit_stats();
+   uint64_t start = 0;
+
+   if (stats)
+      atomic_fetch_add_explicit(&clear_calls, 1, memory_order_relaxed);
 
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-      if (queue->next_job_wait_sync[i]) {
-         waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->next_job_wait_sync[i],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
-
-      if (queue->last_job_signal_sync[i]) {
-         waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->last_job_signal_sync[i],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
-      }
+      pvr_add_binary_wait(waits, &wait_count, queue->next_job_wait_sync[i]);
+      pvr_add_binary_wait(waits, &wait_count, queue->last_job_signal_sync[i]);
    }
+   pvr_add_binary_wait(waits, &wait_count, queue->completion_wait_sync);
 
+   if (stats)
+      start = os_time_get_nano();
    result = vk_sync_wait_many(&queue->device->vk,
                               wait_count,
                               waits,
                               VK_SYNC_WAIT_COMPLETE,
                               UINT64_MAX);
+   if (stats)
+      atomic_fetch_add_explicit(&clear_wait_ns, os_time_get_nano() - start,
+                                memory_order_relaxed);
 
    if (result != VK_SUCCESS)
       return vk_error(queue, result);
 
-   for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-      if (queue->next_job_wait_sync[i]) {
-         vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
-         queue->next_job_wait_sync[i] = NULL;
-      }
-
-      if (queue->last_job_signal_sync[i]) {
-         vk_sync_destroy(&queue->device->vk, queue->last_job_signal_sync[i]);
-         queue->last_job_signal_sync[i] = NULL;
-      }
-   }
-
+   pvr_clear_queue_syncs(queue);
+   queue->async_tail_mask = 0;
+   queue->needs_submit_drain = false;
    return VK_SUCCESS;
+}
+
+static bool pvr_share_signal_join(const struct pvr_queue *queue,
+                                  const struct vk_queue_submit *submit)
+{
+   if (submit->signal_count < 2 || queue->needs_submit_drain ||
+       util_bitcount(queue->async_tail_mask) < 2 ||
+       !debug_get_bool_option("PVR_SHARED_SIGNAL_JOIN", false) ||
+       pvr_queue_has_pending_waits(queue))
+      return false;
+
+   unsigned all_commands = 0;
+   for (uint32_t i = 0; i < submit->signal_count; i++) {
+      if ((submit->signals[i].stage_mask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) &&
+          ++all_commands == 2)
+         return true;
+   }
+   return false;
 }
 
 static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
-                                          struct vk_sync_signal *signals,
-                                          uint32_t signal_count)
+                                          const struct vk_queue_submit *submit)
 {
-   struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX];
    struct pvr_device *device = queue->device;
-   VkResult result;
+   struct pvr_winsys *ws = device->ws;
+   const bool share = pvr_share_signal_join(queue, submit);
+   struct vk_sync *joined = NULL;
+   VkResult result = VK_SUCCESS;
 
-   for (uint32_t signal_idx = 0; signal_idx < signal_count; signal_idx++) {
-      struct vk_sync_signal *signal = &signals[signal_idx];
-      const enum pvr_pipeline_stage_bits signal_stage_src =
-         pvr_stage_mask_src(signal->stage_mask);
-      uint32_t wait_count = 0;
-
-      for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-         /* Exception for query jobs since that's something internal,
-          * so the user provided syncs won't ever have it as a source stage.
-          */
-         if (!(signal_stage_src & BITFIELD_BIT(i)) && i != PVR_JOB_TYPE_QUERY)
-            continue;
-
-         if (!queue->last_job_signal_sync[i])
-            continue;
-
-         signal_waits[wait_count++] = (struct vk_sync_wait){
-            .sync = queue->last_job_signal_sync[i],
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = 0,
-         };
+   for (uint32_t i = 0; i < submit->signal_count; i++) {
+      struct vk_sync_signal *signal = &submit->signals[i];
+      struct vk_sync_wait waits[2 * PVR_JOB_TYPE_MAX + 1];
+      uint32_t count;
+      if (share && (signal->stage_mask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) {
+         /* Resolve at the first qualifying signal, not before scoped signals. */
+         if (!joined) {
+            count = pvr_collect_waits(queue, waits, queue->async_tail_mask, 0, false);
+            result = pvr_join_waits(queue, waits, count, &joined);
+            if (result != VK_SUCCESS)
+               break;
+         }
+         waits[0] = pvr_binary_wait(joined);
+         count = 1;
+      } else {
+         const uint32_t scope = pvr_stage_mask_src(signal->stage_mask);
+         const bool all = scope == PVR_PIPELINE_STAGE_ALL_BITS;
+         const uint32_t stages = scope | (scope ? PVR_PIPELINE_STAGE_QUERY_BIT : 0);
+         const uint32_t tails = all && queue->async_tail_mask ?
+                                   queue->async_tail_mask : stages;
+         /* Signals must also see deferred waits with no matching job. */
+         count = pvr_collect_waits(queue, waits, tails, stages, all);
       }
 
-      result = device->ws->ops->null_job_submit(device->ws,
-                                                signal_waits,
-                                                wait_count,
-                                                signal);
+      result = ws->ops->null_job_submit(ws, waits, count, signal);
       if (result != VK_SUCCESS)
-         return result;
+         break;
    }
 
-   return VK_SUCCESS;
+   pvr_destroy_owned_sync(device, &joined);
+   return result;
+}
+
+static uint32_t
+pvr_wait_destinations(const struct vk_sync_wait *wait, uint32_t active_stages)
+{
+   uint32_t stages = pvr_stage_mask_dst(wait->stage_mask);
+   if (!stages)
+      return BITFIELD_BIT(PVR_JOB_TYPE_MAX); /* Completion-only (e.g. NONE). */
+   if (stages == PVR_PIPELINE_STAGE_ALL_BITS)
+      stages |= PVR_PIPELINE_STAGE_QUERY_BIT;
+
+   /* A consuming job covers the wait at the next boundary, including for
+    * dormant contexts. GEOM orders PR and FRAG. For full renders with no
+    * scoped outputs, route binary FRAG waits (e.g. WSI acquire) to GEOM too,
+    * since PR may touch the attachments before final FRAG.
+    */
+   if (!(stages & active_stages))
+      return stages;
+   stages &= active_stages;
+   if (stages & PVR_PIPELINE_STAGE_GEOM_BIT)
+      return stages & ~PVR_PIPELINE_STAGE_FRAG_BIT;
+   if (active_stages == PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS &&
+       stages == PVR_PIPELINE_STAGE_FRAG_BIT &&
+       !(wait->sync->flags & VK_SYNC_IS_TIMELINE))
+      return PVR_PIPELINE_STAGE_GEOM_BIT;
+   return stages;
 }
 
 static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
-                                        struct vk_sync_wait *waits,
-                                        uint32_t wait_count)
+                                        const struct vk_queue_submit *submit,
+                                        uint32_t active_stages)
 {
-   struct pvr_device *device = queue->device;
-   VkResult result;
+   struct vk_sync *pending[PVR_JOB_TYPE_MAX + 1] = { 0 };
+   const uint64_t capacity = (uint64_t)submit->wait_count + 1;
+   /* Preserve the wait array's stack fast path. For large batches, put
+    * the scope bytes after the waits in the same heap allocation. */
+   const bool on_stack = capacity <= STACK_ARRAY_SIZE;
+   const uint64_t storage = capacity + (on_stack ? 0 :
+      DIV_ROUND_UP((uint64_t)submit->wait_count, sizeof(struct vk_sync_wait)));
+   VkResult result = VK_SUCCESS;
 
-   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count);
-   if (!stage_waits)
+   if (capacity > UINT32_MAX || storage > SIZE_MAX / sizeof(struct vk_sync_wait))
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   STACK_ARRAY(struct vk_sync_wait, waits, (size_t)storage);
+   if (!waits)
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-      struct vk_sync_signal next_job_wait_signal_sync;
-      uint32_t stage_wait_count = 0;
-
-      for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
-         if (!(pvr_stage_mask_dst(waits[wait_idx].stage_mask) &
-               BITFIELD_BIT(i))) {
-            continue;
-         }
-
-         stage_waits[stage_wait_count++] = (struct vk_sync_wait){
-            .sync = waits[wait_idx].sync,
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-            .wait_value = waits[wait_idx].wait_value,
-         };
-      }
-
-      if (!stage_wait_count)
-         continue;
-
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &queue->next_job_wait_sync[i]);
-      if (result != VK_SUCCESS)
-         goto err_free_waits;
-
-      next_job_wait_signal_sync = (struct vk_sync_signal){
-         .sync = queue->next_job_wait_sync[i],
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-         .signal_value = 0,
-      };
-
-      result = device->ws->ops->null_job_submit(device->ws,
-                                                stage_waits,
-                                                stage_wait_count,
-                                                &next_job_wait_signal_sync);
-      if (result != VK_SUCCESS)
-         goto err_free_waits;
+   STATIC_ASSERT(ARRAY_SIZE(pending) <= CHAR_BIT);
+   unsigned char local_scopes[STACK_ARRAY_SIZE];
+   unsigned char *scopes = on_stack ? local_scopes : (unsigned char *)(waits + capacity);
+   uint32_t destinations = 0;
+   for (uint32_t j = 0; j < submit->wait_count; j++) {
+      scopes[j] = pvr_wait_destinations(&submit->waits[j], active_stages);
+      destinations |= scopes[j];
    }
 
-   STACK_ARRAY_FINISH(stage_waits);
+   u_foreach_bit (i, destinations) {
+      uint32_t count = 0;
+      for (uint32_t j = 0; j < submit->wait_count; j++) {
+         if (scopes[j] & BITFIELD_BIT(i))
+            waits[count++] = submit->waits[j];
+      }
+      pvr_add_binary_wait(waits, &count, *pvr_pending_slot(queue, i));
+      result = pvr_join_waits(queue, waits, count, &pending[i]);
+      if (result != VK_SUCCESS)
+         break;
+   }
 
-   return VK_SUCCESS;
-
-err_free_waits:
-   STACK_ARRAY_FINISH(stage_waits);
-
+   pvr_finish_waits(queue, pending, destinations, result);
+   STACK_ARRAY_FINISH(waits);
    return result;
+}
+
+static enum pvr_submit_fallback
+pvr_async_submit_check(const struct pvr_queue *queue,
+                        const struct vk_queue_submit *submit,
+                        uint32_t *active_stages)
+{
+   if (submit->is_for_idle)
+      return SUBMIT_FALLBACK_IDLE;
+   if (!queue->async_submit_boundary_enabled)
+      return SUBMIT_FALLBACK_DISABLED;
+   if (queue->device->queue_count != 1)
+      return SUBMIT_FALLBACK_MULTI_QUEUE;
+
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      const struct pvr_cmd_buffer *cb =
+         container_of(submit->command_buffers[i], const struct pvr_cmd_buffer, vk);
+      list_for_each_entry (const struct pvr_sub_cmd, sub, &cb->sub_cmds, link) {
+         if (sub->is_suspend || sub->is_resume)
+            return SUBMIT_FALLBACK_SUSPEND_RESUME;
+
+         switch (sub->type) {
+         case PVR_SUB_CMD_TYPE_GRAPHICS:
+            /* Keep partial/continuation renders and the less common
+             * load/store and SPM paths on the CPU-drained boundary.
+             */
+            if (!sub->gfx.job.run_frag || !sub->gfx.job.geometry_terminate ||
+                !sub->gfx.rstate)
+               return SUBMIT_FALLBACK_NOT_FULL_RENDER;
+            if (pvr_sub_cmd_gfx_requires_split_submit(&sub->gfx) ||
+                sub->gfx.barrier_load || sub->gfx.barrier_store ||
+                sub->gfx.job.requires_spm_scratch_buffer)
+               return SUBMIT_FALLBACK_SPLIT_OR_SPM;
+            if (sub->gfx.view_mask)
+               *active_stages |= PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS;
+            break;
+         case PVR_SUB_CMD_TYPE_COMPUTE:
+            *active_stages |= PVR_PIPELINE_STAGE_COMPUTE_BIT;
+            break;
+         case PVR_SUB_CMD_TYPE_TRANSFER:
+            if (!list_is_empty(sub->transfer.transfer_cmds))
+               *active_stages |= PVR_PIPELINE_STAGE_TRANSFER_BIT;
+            break;
+         case PVR_SUB_CMD_TYPE_QUERY:
+            *active_stages |= PVR_PIPELINE_STAGE_QUERY_BIT;
+            break;
+         case PVR_SUB_CMD_TYPE_EVENT:
+            if (sub->event.type != PVR_EVENT_TYPE_BARRIER)
+               return SUBMIT_FALLBACK_EVENT;
+            break;
+         default:
+            return SUBMIT_FALLBACK_OTHER;
+         }
+      }
+   }
+
+   return SUBMIT_ASYNC;
+}
+
+struct pvr_submit_plan {
+   enum pvr_submit_fallback fallback;
+   uint32_t active_stages;
+   uint32_t wait_stages;
+};
+
+static struct pvr_submit_plan
+pvr_plan_submit(const struct pvr_queue *queue, const struct vk_queue_submit *submit)
+{
+   struct pvr_submit_plan plan = { 0 };
+   plan.fallback = pvr_async_submit_check(queue, submit, &plan.active_stages);
+   if (plan.fallback != SUBMIT_ASYNC || !submit->wait_count)
+      return plan;
+
+   /* A scoped signal may observe a dormant wait even when another
+    * context consumes its own copy of that wait.
+    */
+   for (uint32_t i = 0; i < submit->signal_count && plan.active_stages; i++) {
+      if (pvr_stage_mask_src(submit->signals[i].stage_mask) !=
+          PVR_PIPELINE_STAGE_ALL_BITS)
+         return plan;
+   }
+   plan.wait_stages = plan.active_stages;
+   return plan;
 }
 
 static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
                                         struct vk_queue_submit *submit)
 {
-   struct pvr_queue *driver_queue = container_of(queue, struct pvr_queue, vk);
-   struct pvr_device *device = driver_queue->device;
+   struct pvr_queue *q = container_of(queue, struct pvr_queue, vk);
+   struct pvr_device *device = q->device;
+   struct pvr_submit_boundary boundary = { 0 };
+   struct pvr_suspended_data suspended = { 0 };
+   const struct pvr_submit_plan plan = pvr_plan_submit(q, submit);
+   const bool async = plan.fallback == SUBMIT_ASYNC;
    VkResult result;
 
-   result = pvr_clear_last_submits_syncs(driver_queue);
-   if (result != VK_SUCCESS)
-      return result;
+   if (!async || q->needs_submit_drain) {
+      SUBMIT_STAT_ADD(fallback_counts[async ? SUBMIT_FALLBACK_PREVIOUS : plan.fallback], 1);
+      result = pvr_clear_last_submits_syncs(q);
+      if (result != VK_SUCCESS)
+         goto fail_prepare;
+   }
+
+   if (async && plan.active_stages && q->async_tail_mask) {
+      struct vk_sync_wait waits[PVR_JOB_TYPE_MAX];
+      uint32_t count = pvr_collect_waits(q, waits, q->async_tail_mask, 0, false);
+      assert(count > 0);
+      if (count == 1) {
+         boundary.borrowed_tail = waits[0].sync;
+      } else {
+         result = pvr_join_waits(q, waits, count, &boundary.owned);
+         if (result != VK_SUCCESS)
+            goto fail_prepare;
+      }
+   }
 
    if (submit->wait_count) {
-      result = pvr_process_queue_waits(driver_queue,
-                                       submit->waits,
-                                       submit->wait_count);
+      result = pvr_process_queue_waits(q, submit, plan.wait_stages);
       if (result != VK_SUCCESS)
-         return result;
+         goto fail_prepare;
    }
 
-   struct pvr_suspended_data suspended_data = {0};
-
-   for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       result = pvr_process_cmd_buffer(
-         device,
-         driver_queue,
+         device, q, &boundary,
          container_of(submit->command_buffers[i], struct pvr_cmd_buffer, vk),
-         &suspended_data);
+         &suspended);
       if (result != VK_SUCCESS)
-         return result;
+         goto fail_submit;
    }
+   assert(suspended.rts == NULL && "suspended graphics job never resumed");
 
-   assert(suspended_data.rts == NULL && "suspended graphics job never resumed");
+   if (async && boundary.submitted_mask) {
+      q->async_tail_mask = boundary.submitted_mask;
+      if (q->async_tail_mask & PVR_PIPELINE_STAGE_FRAG_BIT)
+         q->async_tail_mask &= ~PVR_PIPELINE_STAGE_GEOM_BIT;
+   }
+   q->needs_submit_drain = !async && !submit->is_for_idle;
 
-   result = pvr_process_queue_signals(driver_queue,
-                                      submit->signals,
-                                      submit->signal_count);
+   result = pvr_process_queue_signals(q, submit);
    if (result != VK_SUCCESS)
-      return result;
+      goto fail_submit;
 
-   return VK_SUCCESS;
+   if (pvr_boundary_sync(&boundary))
+      SUBMIT_STAT_ADD(chained_submits, 1);
+   goto out;
+
+fail_submit:
+   /* A CB or transfer pass may already be queued, or a public signal
+    * published. Do not retry or wait forever on a partially accepted batch;
+    * keep its published private fences for lost-device teardown.
+    */
+   result = vk_queue_set_lost(queue, "PowerVR queue submission failed (%d)", result);
+fail_prepare:
+   SUBMIT_STAT_ADD(fallback_counts[SUBMIT_FALLBACK_ERROR], 1);
+   q->needs_submit_drain = true;
+out:
+   pvr_destroy_owned_sync(device, &boundary.owned);
+   return result;
 }
 
 VkResult PVR_PER_ARCH(QueueBindSparse)(VkQueue _queue,

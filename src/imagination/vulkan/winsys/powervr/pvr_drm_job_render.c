@@ -487,7 +487,7 @@ VkResult pvr_drm_winsys_render_submit(
    const struct pvr_drm_winsys_rt_dataset *drm_rt_dataset =
       to_pvr_drm_winsys_rt_dataset(submit_info->rt_dataset);
 
-   struct drm_pvr_sync_op geom_sync_ops[2], pr_sync_ops[1], frag_sync_ops[3];
+   struct drm_pvr_sync_op geom_sync_ops[2], pr_sync_ops[2], frag_sync_ops[3];
    unsigned num_geom_syncs = 0, num_pr_syncs = 0, num_frag_syncs = 0;
    uint32_t geom_to_pr_syncobj;
 
@@ -617,6 +617,18 @@ VkResult pvr_drm_winsys_render_submit(
             .value = 0,
          };
       }
+   }
+
+   /* A geometry-only submit still queues a paired PR job. Expose its
+    * completion, not the geometry fence, as the fragment-context tail.
+    */
+   if (!submit_info->has_fragment_job && signal_sync_frag) {
+      assert(!(signal_sync_frag->flags & VK_SYNC_IS_TIMELINE));
+      pr_sync_ops[num_pr_syncs++] = (struct drm_pvr_sync_op){
+         .handle = vk_sync_as_drm_syncobj(signal_sync_frag)->syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+      };
    }
 
    jobs_args[0].sync_ops.count = num_geom_syncs;

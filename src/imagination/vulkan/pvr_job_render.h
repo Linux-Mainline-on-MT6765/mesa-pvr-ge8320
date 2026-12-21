@@ -38,6 +38,7 @@ struct pvr_device;
 struct pvr_device_info;
 struct pvr_render_ctx;
 struct pvr_rt_dataset;
+struct pvr_sub_cmd_gfx;
 struct vk_sync;
 
 /* Macrotile information. */
@@ -192,7 +193,8 @@ VkResult PVR_PER_ARCH(render_target_dataset_create)(
       PVR_PER_ARCH(render_target_dataset_create)
 
 VkResult PVR_PER_ARCH(render_job_submit)(struct pvr_render_ctx *ctx,
-                                         struct pvr_render_job *job,
+                                         const struct pvr_render_job *job,
+                                         const struct pvr_sub_cmd_gfx *sub_cmd,
                                          pvr_dev_addr_t depth_bias_table_addr,
                                          struct vk_sync *wait_geom,
                                          struct vk_sync *wait_frag,

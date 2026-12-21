@@ -746,7 +746,7 @@ err_vk_free_rt_dataset:
 }
 
 static void pvr_geom_state_stream_init(struct pvr_render_ctx *ctx,
-                                       struct pvr_render_job *job,
+                                       const struct pvr_render_job *job,
                                        struct pvr_winsys_geometry_state *state)
 {
    const struct pvr_device *const device = ctx->device;
@@ -818,7 +818,7 @@ static void pvr_geom_state_stream_init(struct pvr_render_ctx *ctx,
 
 static void
 pvr_geom_state_stream_ext_init(struct pvr_render_ctx *ctx,
-                               struct pvr_render_job *job,
+                               const struct pvr_render_job *job,
                                struct pvr_winsys_geometry_state *state)
 {
    const struct pvr_device_info *dev_info = &ctx->device->pdevice->dev_info;
@@ -867,7 +867,7 @@ pvr_geom_state_flags_init(const struct pvr_render_job *const job,
 
 static void
 pvr_render_job_ws_geometry_state_init(struct pvr_render_ctx *ctx,
-                                      struct pvr_render_job *job,
+                                      const struct pvr_render_job *job,
                                       struct vk_sync *wait,
                                       struct pvr_winsys_geometry_state *state)
 {
@@ -953,7 +953,8 @@ static void pvr_pack_pbe_view_regs(const struct pvr_render_job *job,
 }
 
 static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
-                                       struct pvr_render_job *job,
+                                       const struct pvr_render_job *job,
+                                       const struct pvr_query_pool *query_pool,
                                        pvr_dev_addr_t depth_bias_table_addr,
                                        struct pvr_winsys_fragment_state *state)
 {
@@ -999,11 +1000,8 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
    stream_ptr += pvr_cmd_length(CR_ISP_DBIAS_BASE);
 
    pvr_csb_pack ((uint64_t *)stream_ptr, CR_ISP_OCLQRY_BASE, value) {
-      const struct pvr_sub_cmd_gfx *sub_cmd =
-         container_of(job, const struct pvr_sub_cmd_gfx, job);
-
-      if (sub_cmd->query_pool)
-         value.addr = sub_cmd->query_pool->result_buffer->dev_addr;
+      if (query_pool)
+         value.addr = query_pool->result_buffer->dev_addr;
       else
          value.addr = PVR_DEV_ADDR_INVALID;
    }
@@ -1337,7 +1335,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
 
 static void
 pvr_frag_state_stream_ext_init(struct pvr_render_ctx *ctx,
-                               struct pvr_render_job *job,
+                               const struct pvr_render_job *job,
                                struct pvr_winsys_fragment_state *state)
 {
    const struct pvr_device_info *dev_info = &ctx->device->pdevice->dev_info;
@@ -1389,13 +1387,15 @@ pvr_frag_state_flags_init(const struct pvr_render_job *const job,
 
 static void
 pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
-                                      struct pvr_render_job *job,
+                                      const struct pvr_render_job *job,
+                                      const struct pvr_query_pool *query_pool,
                                       pvr_dev_addr_t depth_bias_table_addr,
                                       struct vk_sync *wait,
                                       struct pvr_winsys_fragment_state *state)
 {
    pvr_frag_state_stream_init(ctx,
                               job,
+                              query_pool,
                               depth_bias_table_addr,
                               state);
    pvr_frag_state_stream_ext_init(ctx, job, state);
@@ -1419,7 +1419,7 @@ pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
  */
 static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
    const struct pvr_render_ctx *ctx,
-   struct pvr_render_job *job,
+   const struct pvr_render_job *job,
    struct vk_sync *wait,
    struct pvr_winsys_fragment_state *frag,
    struct pvr_winsys_fragment_state *state)
@@ -1467,7 +1467,8 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
 
 static void pvr_render_job_ws_submit_info_init(
    struct pvr_render_ctx *ctx,
-   struct pvr_render_job *job,
+   const struct pvr_render_job *job,
+   const struct pvr_query_pool *query_pool,
    pvr_dev_addr_t depth_bias_table_addr,
    struct vk_sync *wait_geom,
    struct vk_sync *wait_frag,
@@ -1497,6 +1498,7 @@ static void pvr_render_job_ws_submit_info_init(
     */
    pvr_render_job_ws_fragment_state_init(ctx,
                                          job,
+                                         query_pool,
                                          depth_bias_table_addr,
                                          wait_frag,
                                          &submit_info->fragment);
@@ -1514,7 +1516,8 @@ static void pvr_render_job_ws_submit_info_init(
 }
 
 VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
-                                    struct pvr_render_job *job,
+                                    const struct pvr_render_job *job,
+                                    const struct pvr_sub_cmd_gfx *sub_cmd,
                                     pvr_dev_addr_t depth_bias_table_addr,
                                     struct vk_sync *wait_geom,
                                     struct vk_sync *wait_frag,
@@ -1529,25 +1532,16 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
 
    pvr_render_job_ws_submit_info_init(ctx,
                                       job,
+                                      sub_cmd->query_pool,
                                       depth_bias_table_addr,
                                       wait_geom,
                                       wait_frag,
                                       &submit_info);
 
 #ifdef PVR_BUILD_ARCH_ROGUE
-   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
-      /* FIXME: This isn't an ideal method of accessing the information we
-       * need, but it's considered good enough for a debug code path. It can be
-       * streamlined and made more correct if/when pvr_render_job becomes a
-       * subclass of pvr_sub_cmd.
-       */
-      const struct pvr_sub_cmd *sub_cmd =
-         container_of(job, const struct pvr_sub_cmd, gfx.job);
-
-      pvr_csb_dump(&sub_cmd->gfx.control_stream,
-                   submit_info.frame_num,
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
+      pvr_csb_dump(&sub_cmd->control_stream, submit_info.frame_num,
                    submit_info.job_num);
-   }
 #endif
 
    result = device->ws->ops->render_submit(ctx->ws_ctx,
@@ -1559,9 +1553,8 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
       return result;
 
    if (job->run_frag) {
-      /* Move to the next render target data now that a fragment job has been
-       * successfully submitted. This will allow the next geometry job to be
-       * submitted to been run in parallel with it.
+      /* Move to the next render target data after successful submission.
+       * Queue dependencies still control when the next geometry job can run.
        */
       rt_dataset->rt_data_idx =
          (rt_dataset->rt_data_idx + 1) % ARRAY_SIZE(rt_dataset->rt_datas);

@@ -836,6 +836,8 @@ VkResult pvr_drm_winsys_create(const int render_fd,
       goto err_util_sparse_array_finish_bo_map;
 
    drm_ws->bvnc = gpu_info.gpu_id;
+   drm_ws->base.features.supports_async_submit_boundary =
+      drm_ws->bvnc == PVR_BVNC_PACK(22, 87, 104, 18);
 
    if (pvr_device_info_init(&dev_info, drm_ws->bvnc)) {
       result = vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
