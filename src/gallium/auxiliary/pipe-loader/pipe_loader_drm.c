@@ -423,7 +423,8 @@ pipe_loader_get_compatible_render_capable_device_fds(int kms_only_fd, unsigned i
 }
 
 static const struct driOptionDescription *
-pipe_loader_drm_get_driconf(struct pipe_loader_device *dev, unsigned *count)
+pipe_loader_drm_get_driconf(struct pipe_loader_device *dev, UNUSED bool sw_vk,
+                           unsigned *count)
 {
    struct pipe_loader_drm_device *ddev = pipe_loader_drm_device(dev);
 
