@@ -250,6 +250,9 @@ powervr_init_caps(struct powervr_screen *screen)
    /* SIPF limit of this GPU; only linear 8-bit RGBA formats are enabled. */
    caps->max_texture_2d_size = 4096;
 
+   /* Resources are PIPE_TEXTURE_2D only; PIPE_TEXTURE_RECT is unsupported. */
+   caps->npot_textures = true;
+
    caps->constant_buffer_offset_alignment = 4;
    caps->shader_buffer_offset_alignment = 4;
 
