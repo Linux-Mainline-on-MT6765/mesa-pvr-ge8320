@@ -31,6 +31,7 @@
 #include "pvr_framebuffer.h"
 #include "pvr_free_list.h"
 #include "pvr_instance.h"
+#include "pvr_job_common.h"
 #include "pvr_job_render.h"
 #include "pvr_macros.h"
 #include "pvr_mrt.h"
@@ -41,6 +42,7 @@
 #include "pvr_rt_dataset.h"
 #include "pvr_tex_state.h"
 #include "pvr_utrace.h"
+#include "pvr_usc.h"
 #include "util/os_misc.h"
 
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
@@ -689,6 +691,55 @@ err_pvr_finish_pdsc_precomp_programs:
    return result;
 }
 
+/* Optional immutable program shared by canonical empty render jobs. */
+static void pvr_device_init_empty_eot(struct pvr_device *device)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   uint32_t words[PVR_STATE_PBE_DWORDS] = { 0 };
+   struct pvr_eot_props props = {
+      .emit_count = 1,
+      .state_words = words,
+      .shared_words = false,
+   };
+   struct pvr_suballoc_bo *usc = NULL;
+   struct pvr_pds_upload pds = { 0 };
+   pco_shader *eot;
+   uint32_t temps;
+   VkResult result;
+
+   pvr_arch_pbe_pack_empty_state(words);
+   eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
+   if (!eot)
+      return;
+
+   temps = pco_shader_data(eot)->common.temps;
+   result = pvr_gpu_upload_usc(device,
+                               pco_shader_binary_data(eot),
+                               pco_shader_binary_size(eot),
+                               MAX2(4, pvr_get_slc_cache_line_size(dev_info)),
+                               &usc);
+   ralloc_free(eot);
+   if (result != VK_SUCCESS)
+      return;
+
+   result = pvr_gpu_upload_eot_pds(device, usc, temps, 16, &pds);
+   if (result != VK_SUCCESS) {
+      pvr_bo_suballoc_free(usc);
+      return;
+   }
+
+   device->empty_eot.usc = usc;
+   device->empty_eot.pds = pds;
+}
+
+static void pvr_device_finish_empty_eot(struct pvr_device *device)
+{
+   if (device->empty_eot.pds.pvr_bo)
+      pvr_bo_suballoc_free(device->empty_eot.pds.pvr_bo);
+   if (device->empty_eot.usc)
+      pvr_bo_suballoc_free(device->empty_eot.usc);
+}
+
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -806,6 +857,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_free_list_destroy;
 
+   pvr_device_init_empty_eot(device);
+
    result = pvr_device_init_nop_program(device);
    if (result != VK_SUCCESS)
       goto err_pvr_finish_pdsc_precomp_programs;
@@ -901,6 +954,7 @@ err_pvr_free_nop_program:
    pvr_bo_suballoc_free(device->nop_program.usc);
 
 err_pvr_finish_pdsc_precomp_programs:
+   pvr_device_finish_empty_eot(device);
    pvr_device_finish_pdsc_precomp_programs(device);
 
 err_pvr_free_list_destroy:
@@ -971,6 +1025,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
    pvr_bo_suballoc_free(device->nop_program.pds.pvr_bo);
    pvr_bo_suballoc_free(device->nop_program.usc);
+   pvr_device_finish_empty_eot(device);
    pvr_device_finish_pdsc_precomp_programs(device);
    pvr_free_list_destroy(device->global_free_list);
    pvr_finish_null_pages(device);

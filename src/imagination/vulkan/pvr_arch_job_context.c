@@ -1116,7 +1116,7 @@ static VkResult pvr_transfer_ctx_shaders_init(struct pvr_device *device,
    return VK_SUCCESS;
 
 err_frag_store_fini:
-   pvr_transfer_frag_store_fini(device, &ctx->frag_store);
+   pvr_transfer_frag_store_fini(&ctx->frag_store);
 
 err_out:
    return result;
@@ -1126,7 +1126,7 @@ static void pvr_transfer_ctx_shaders_fini(struct pvr_device *device,
                                           struct pvr_transfer_ctx *ctx)
 {
    pvr_transfer_eot_shaders_fini(device, ctx);
-   pvr_transfer_frag_store_fini(device, &ctx->frag_store);
+   pvr_transfer_frag_store_fini(&ctx->frag_store);
 }
 
 VkResult pvr_arch_transfer_ctx_create(struct pvr_device *const device,

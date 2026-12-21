@@ -92,7 +92,6 @@
 #include "pdsc/programs/pdsc_descriptor.h"
 #include "pdsc/programs/pdsc_draw_indirect.h"
 #include "pdsc/programs/pdsc_kick_usc.h"
-#include "pdsc/programs/pdsc_pixel_event.h"
 #include "pdsc/programs/pdsc_texture_uniform.h"
 
 /* Structure used to pass data into pvr_compute_generate_control_stream()
@@ -691,25 +690,18 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
    if (result != VK_SUCCESS)
       return result;
 
-   pdsc_program *pixel_event = device->pdsc_precomp_programs.pixel_event_eor;
-
-   result = pvr_cmd_buffer_upload_pds_data(cmd_buffer,
-                                           pdsc_program_data(pixel_event),
-                                           pdsc_program_data_size(pixel_event) /
-                                              sizeof(uint32_t),
-                                           16,
-                                           pds_upload_out);
-   if (result != VK_SUCCESS)
+   result = pvr_gpu_upload_eot_pds(device,
+                                   usc_eot_program,
+                                   usc_temp_count,
+                                   16,
+                                   pds_upload_out);
+   if (result != VK_SUCCESS) {
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       goto err_free_usc_pixel_program;
+   }
 
-   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload_out->pvr_bo);
-   pdsc_patch_pixel_event(pixel_event,
-                          usc_temp_count,
-                          usc_eot_program->dev_addr.addr,
-                          0,
-                          NULL,
-                          pds_data);
-   return result;
+   list_add(&pds_upload_out->pvr_bo->link, &cmd_buffer->bo_list);
+   return VK_SUCCESS;
 
 err_free_usc_pixel_program:
    list_del(&usc_eot_program->link);
@@ -1557,11 +1549,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
 
    if (hw_render->eot_surface_count == 0) {
       emit_state->emit_count = 1;
-      pvr_csb_pack (&emit_state->pbe_cs_words[0][1],
-                    PBESTATE_STATE_WORD1,
-                    state) {
-         state.emptytile = true;
-      }
+      pvr_arch_pbe_pack_empty_state(emit_state->pbe_cs_words[0]);
       return;
    }
 
@@ -1725,8 +1713,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          spm_eot_state->pixel_event_program_data_offset;
       job->view_state.force_pds_pixel_event_data_offset_zero = true;
    } else {
+      const unsigned pixel_output_width =
+         pvr_get_pixel_output_width(hw_render, dev_info);
       struct pvr_pds_upload pds_pixel_event_program;
       struct pvr_emit_state emit_state = { 0 };
+
       memset(emit_state.tile_buffer_ids,
              ~0,
              sizeof(emit_state.tile_buffer_ids));
@@ -1738,23 +1729,48 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                               view_idx,
                               &emit_state);
 
-         unsigned pixel_output_width =
-            pvr_get_pixel_output_width(hw_render, dev_info);
+         if (hw_render->eot_surface_count == 0 && hw_render->pbe_emits == 0 &&
+             !hw_render->multiview_enabled && hw_render->view_mask == 1 &&
+             rstate->layers == 1 &&
+             hw_render->sample_count == VK_SAMPLE_COUNT_1_BIT &&
+             hw_render->tile_buffers_count == 0 &&
+             !hw_render->requires_frag_pr && !sub_cmd->barrier_store &&
+             !sub_cmd->barrier_load &&
+             !cmd_buffer->state.current_sub_cmd->is_suspend &&
+             !cmd_buffer->state.current_sub_cmd->is_resume &&
+             !sub_cmd->geom_only && !sub_cmd->view_index_wanted &&
+             hw_render->depth_resolve_mode == VK_RESOLVE_MODE_NONE &&
+             hw_render->stencil_resolve_mode == VK_RESOLVE_MODE_NONE &&
+             cmd_buffer->device->empty_eot.pds.pvr_bo) {
+#ifndef NDEBUG
+            uint32_t words[PVR_STATE_PBE_DWORDS] = { 0 };
+            const struct pvr_emit_state zero = { 0 };
+            pvr_arch_pbe_pack_empty_state(words);
+            assert(emit_state.emit_count == 1);
+            assert(!memcmp(words, emit_state.pbe_cs_words[0], sizeof(words)));
+            assert(emit_state.layer_size[0] == 0);
+            assert(emit_state.tile_buffer_ids[0] == ~0u);
+            assert(emit_state.pbe_3d_slice_mrt_mask == 0);
+            assert(!memcmp(emit_state.pbe_reg_words, zero.pbe_reg_words,
+                           sizeof(zero.pbe_reg_words)));
+#endif
+            job->view_state.view[view_idx].pds_pixel_event_data_offset =
+               cmd_buffer->device->empty_eot.pds.data_offset;
+         } else {
+            result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
+               cmd_buffer,
+               emit_state.emit_count,
+               emit_state.pbe_cs_words[0],
+               emit_state.tile_buffer_ids,
+               emit_state.layer_size,
+               pixel_output_width,
+               &pds_pixel_event_program);
+            if (result != VK_SUCCESS)
+               return result;
 
-         result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
-            cmd_buffer,
-            emit_state.emit_count,
-            emit_state.pbe_cs_words[0],
-            emit_state.tile_buffer_ids,
-            emit_state.layer_size,
-            pixel_output_width,
-            &pds_pixel_event_program);
-         if (result != VK_SUCCESS)
-            return result;
-
-         /* Configure the job view state */
-         job->view_state.view[view_idx].pds_pixel_event_data_offset =
-            pds_pixel_event_program.data_offset;
+            job->view_state.view[view_idx].pds_pixel_event_data_offset =
+               pds_pixel_event_program.data_offset;
+         }
       }
 
       job->z_only_render = !hw_render->eot_surface_count &&
@@ -3860,27 +3876,19 @@ static void pvr_emit_clear_words(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_device *device = cmd_buffer->device;
    struct pvr_csb *csb = &sub_cmd->control_stream;
-   uint32_t vdm_state_size_in_dw;
-   const uint32_t *vdm_state;
    uint32_t *stream;
-
-   vdm_state_size_in_dw =
-      pvr_clear_vdm_state_get_size_in_dw(&device->pdevice->dev_info, 1);
 
    pvr_csb_set_relocation_mark(csb);
 
-   stream = pvr_arch_csb_alloc_dwords(csb, vdm_state_size_in_dw);
+   stream = pvr_arch_csb_alloc_dwords(csb, PVR_CLEAR_SINGLE_LAYER_VDM_DWORDS);
    if (!stream) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, csb->status);
       return;
    }
 
-   if (pvr_is_large_clear_required(cmd_buffer))
-      vdm_state = device->static_clear_state->large_clear_vdm_words;
-   else
-      vdm_state = device->static_clear_state->vdm_words;
-
-   memcpy(stream, vdm_state, PVR_DW_TO_BYTES(vdm_state_size_in_dw));
+   pvr_copy_static_clear_vdm(device->static_clear_state,
+                              pvr_is_large_clear_required(cmd_buffer),
+                              stream);
 
    pvr_csb_clear_relocation_mark(csb);
 }

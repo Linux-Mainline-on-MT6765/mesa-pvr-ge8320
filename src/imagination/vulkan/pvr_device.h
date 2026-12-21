@@ -202,6 +202,11 @@ struct pvr_device {
       pdsc_program *xfb_query_end;
    } pdsc_precomp_programs;
 
+   struct {
+      struct pvr_suballoc_bo *usc;
+      struct pvr_pds_upload pds;
+   } empty_eot;
+
    simple_mtx_t rs_mtx;
    struct list_head render_states;
 
@@ -263,6 +268,12 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
                             uint32_t code_alignment,
                             uint64_t min_alignment,
                             struct pvr_pds_upload *const pds_upload_out);
+VkResult pvr_gpu_upload_eot_pds(struct pvr_device *device,
+                                const struct pvr_suballoc_bo *usc,
+                                uint32_t usc_temps,
+                                uint32_t alignment,
+                                struct pvr_pds_upload *upload);
+
 VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             const void *code,
                             size_t code_size,

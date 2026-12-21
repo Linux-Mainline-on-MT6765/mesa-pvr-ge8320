@@ -50,7 +50,7 @@
 
 struct pvr_transfer_frag_store_entry_data {
    pvr_dev_addr_t kick_usc_pds_offset;
-   struct pvr_bo *kick_usc_pds_upload;
+   struct pvr_suballoc_bo *kick_usc_pds_upload;
 
    struct pvr_suballoc_bo *usc_upload;
    struct pvr_tq_frag_sh_reg_layout sh_reg_layout;
@@ -269,23 +269,23 @@ static VkResult pvr_transfer_frag_store_entry_data_create(
                                            shader_props->full_rate),
    };
 
-   result = pvr_bo_alloc(device,
-                         device->heaps.pds_heap,
-                         pdsc_program_linked_size(p, 32),
-                         16,
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &entry_data->kick_usc_pds_upload);
+   /* This linked program is patched once, before the cache entry is
+    * published. Give it a private slice of the existing PDS heap backing.
+    */
+   const unsigned code_offset = 32;
+   result = pvr_bo_suballoc(&device->suballoc_pds,
+                            pdsc_program_linked_size(p, code_offset),
+                            code_offset,
+                            true,
+                            &entry_data->kick_usc_pds_upload);
    if (result != VK_SUCCESS)
       goto err_free_usc_upload;
 
-   void *patch_addr =
-      pdsc_program_write_linked(p,
-                                entry_data->kick_usc_pds_upload->bo->map,
-                                32);
-
+   void *map = pvr_bo_suballoc_get_map_addr(entry_data->kick_usc_pds_upload);
+   void *patch_addr = pdsc_program_write_linked(p, map, code_offset);
    pdsc_patch_kick_usc(p, &doutu, patch_addr);
 
-   dev_addr = entry_data->kick_usc_pds_upload->vma->dev_addr;
+   dev_addr = entry_data->kick_usc_pds_upload->dev_addr;
    dev_addr.addr -= device->heaps.pds_heap->base_addr.addr;
    entry_data->kick_usc_pds_offset = dev_addr;
 
@@ -303,19 +303,16 @@ err_free_entry:
 }
 
 static void inline pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(
-   struct pvr_device *device,
    const struct pvr_transfer_frag_store_entry_data *entry_data)
 {
-   pvr_bo_free(device, entry_data->kick_usc_pds_upload);
+   pvr_bo_suballoc_free(entry_data->kick_usc_pds_upload);
    pvr_bo_suballoc_free(entry_data->usc_upload);
 }
 
 static void inline pvr_transfer_frag_store_entry_data_destroy(
-   struct pvr_device *device,
    const struct pvr_transfer_frag_store_entry_data *entry_data)
 {
-   pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(device,
-                                                             entry_data);
+   pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(entry_data);
    /* Casting away the const :( */
    ralloc_free((void *)entry_data);
 }
@@ -349,7 +346,7 @@ static VkResult pvr_transfer_frag_store_get_entry(
                                       to_hash_table_key(key),
                                       (void *)entry_data);
       if (!entry) {
-         pvr_transfer_frag_store_entry_data_destroy(device, entry_data);
+         pvr_transfer_frag_store_entry_data_destroy(entry_data);
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
@@ -383,8 +380,7 @@ VkResult pvr_transfer_frag_store_get_shader_info(
    return VK_SUCCESS;
 }
 
-void pvr_transfer_frag_store_fini(struct pvr_device *device,
-                                  struct pvr_transfer_frag_store *store)
+void pvr_transfer_frag_store_fini(struct pvr_transfer_frag_store *store)
 {
    hash_table_foreach_remove(store->hash_table, entry)
    {
@@ -393,7 +389,6 @@ void pvr_transfer_frag_store_fini(struct pvr_device *device,
        * unliking.
        */
       pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(
-         device,
          to_pvr_entry_data(entry));
    }
 
