@@ -752,7 +752,7 @@ st_UnmapTextureImage(struct gl_context *ctx,
 
          if (!map) {
             _mesa_error(ctx, GL_OUT_OF_MEMORY, "compressed fallback map");
-            return;
+            goto clear_transfer;
          }
 
          assert(z == transfer->box.z);
@@ -864,10 +864,10 @@ st_UnmapTextureImage(struct gl_context *ctx,
             log_unmap_time_delta(&itransfer->box, texImage, "CPU",
                                  unmap_start_us);
          }
-
-         memset(&itransfer->box, 0, sizeof(struct pipe_box));
       }
 
+clear_transfer:
+      memset(&itransfer->box, 0, sizeof(itransfer->box));
       itransfer->temp_data = NULL;
       itransfer->temp_stride = 0;
    } else {
