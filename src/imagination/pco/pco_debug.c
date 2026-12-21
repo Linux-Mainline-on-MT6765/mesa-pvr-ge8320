@@ -103,5 +103,7 @@ void pco_debug_init(void)
 
 uint32_t pco_get_perf_options(void)
 {
-   return pco_coissue_enabled();
+   pco_debug_init();
+   return pco_coissue_enabled() | (pco_delay_wdf_enabled() << 1) |
+          (pco_dual_drc_enabled() << 2);
 }

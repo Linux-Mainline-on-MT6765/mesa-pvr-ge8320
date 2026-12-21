@@ -2,8 +2,7 @@
 
 #include "pco_test_helpers.h"
 
-static pco_builder
-make_builder(pco_ctx *ctx)
+static pco_builder make_builder(pco_ctx *ctx)
 {
    static nir_shader nir = { .info.stage = MESA_SHADER_FRAGMENT };
    pco_builder b = test_builder(ctx, &nir);
@@ -11,75 +10,47 @@ make_builder(pco_ctx *ctx)
    return b;
 }
 
-static void
-finish_pair(pco_builder *b)
+static void finish_pair(pco_builder *b)
 {
    /* Keep the pair away from end-of-program/cache-line padding. */
    pco_nop(b);
    pco_nop(b, .end = true);
 }
 
-static void
-set_coissue(bool enabled)
+static void validate_and_encode(pco_shader *shader, const char *label)
+{
+   pco_validate_shader(shader, label);
+   pco_encode_ir(NULL, shader);
+}
+
+static void set_coissue(bool enabled)
 {
    set_test_option("PCO_COISSUE", enabled ? "1" : "0");
 }
 
-enum { ABS = 1, NEG = 2, FLR = 4 };
-
-struct alu {
-   enum pco_op op;
-   unsigned dst;
-   unsigned src[3];
-   unsigned mods[3];
-   bool sat;
+static const struct test_alu scalar_pair[] = {
+   ALU(FADD, 3, 1, 2, 7), ALU(FMUL, 6, 4, 5, 8),
 };
 
-static const struct alu scalar_pair[] = {
-   { PCO_OP_FADD, 3, { 1, 2, 7 } }, { PCO_OP_FMUL, 6, { 4, 5, 8 } },
-};
+static const char scalar_golden[] = "36b6004000c1a2c4a5408346";
 
-static const uint8_t scalar_golden[] = {
-   0x36, 0xb6, 0, 0x40, 0, 0xc1, 0xa2, 0xc4, 0xa5, 0x40, 0x83, 0x46,
-};
-
-static unsigned
-ref_mods(pco_ref ref)
+static unsigned ref_mods(pco_ref ref)
 {
-   return (ref.abs ? ABS : 0) | (ref.neg ? NEG : 0) | (ref.flr ? FLR : 0);
-}
-
-static pco_instr *
-emit_alu(pco_builder *b, const struct alu *alu)
-{
-   pco_ref src[3];
-   for (unsigned j = 0; j < 3; ++j) {
-      src[j] = temp(alu->src[j]);
-      src[j].abs = !!(alu->mods[j] & ABS);
-      src[j].neg = !!(alu->mods[j] & NEG);
-      src[j].flr = !!(alu->mods[j] & FLR);
-   }
-   pco_ref dst = temp(alu->dst);
-   switch (alu->op) {
-   case PCO_OP_FADD: return pco_fadd(b, dst, src[0], src[1], .sat = alu->sat);
-   case PCO_OP_FMUL: return pco_fmul(b, dst, src[0], src[1], .sat = alu->sat);
-   case PCO_OP_FMAD: return pco_fmad(b, dst, src[0], src[1], src[2], .sat = alu->sat);
-   default: UNREACHABLE("Not an ALU test op");
-   }
+   return (ref.abs ? TEST_ABS : 0) | (ref.neg ? TEST_NEG : 0) | (ref.flr ? TEST_FLR : 0);
 }
 
 static pco_shader *
-build_pair(pco_ctx *ctx, const struct alu pair[2], pco_instr *instr[2])
+build_pair(pco_ctx *ctx, const struct test_alu pair[2], pco_instr *instr[2])
 {
    pco_builder b = make_builder(ctx);
    for (unsigned k = 0; k < 2; ++k)
-      instr[k] = emit_alu(&b, &pair[k]);
+      instr[k] = emit_test_alu(&b, &pair[k]);
    finish_pair(&b);
    return b.func->parent_shader;
 }
 
 static pco_igrp *
-encode_pair(pco_ctx *ctx, const struct alu pair[2])
+encode_pair(pco_ctx *ctx, const struct test_alu pair[2])
 {
    pco_instr *instr[2];
    pco_shader *shader = build_pair(ctx, pair, instr);
@@ -107,70 +78,63 @@ encode_pair(pco_ctx *ctx, const struct alu pair[2])
       if (op->num_srcs == 2)
          CHECK(pco_ref_is_null(group->srcs.s[3 * k + 2]));
    }
-   pco_validate_shader(shader, "after co-issue");
-   pco_encode_ir(NULL, shader);
+   validate_and_encode(shader, "after co-issue");
    return group;
 }
 
-static void
-test_goldens(pco_ctx *ctx)
+static void test_goldens(pco_ctx *ctx)
 {
    static const struct {
       const char *name;
-      struct alu pair[2];
-      uint8_t bytes[20];
-      unsigned size;
+      struct test_alu pair[2];
+      const char *hex;
    } cases[] = {
       { "scalar modifiers",
-        { { PCO_OP_FADD, 3, { 1, 2 }, { NEG | ABS, ABS }, true },
-          { PCO_OP_FMUL, 6, { 4, 5 }, { FLR, ABS } } },
-        { 0x36, 0xb6, 0, 0x43, 0x1e, 0xc1, 0xa2, 0xc4, 0xa5, 0x40, 0x83, 0x46 }, 12 },
+        { ALU_MOD(FADD, 3, 1, 2, 0, TEST_NEG | TEST_ABS, TEST_ABS, 0, true),
+          ALU_MOD(FMUL, 6, 4, 5, 0, TEST_FLR, TEST_ABS, 0, false) },
+        "36b600431ec1a2c4a5408346" },
       { "P0 FMAD",
-        { { PCO_OP_FMAD, 3, { 1, 2, 7 }, { NEG | ABS, 0, NEG }, true },
-          { PCO_OP_FMUL, 6, { 4, 5 } } },
-        { 0x37, 0xb6, 0, 0x40, 0xcf, 0xc1, 0x62, 0, 0x47, 0xc4, 0xa5, 0x40, 0x83, 0x46 }, 14 },
+        { ALU_MOD(FMAD, 3, 1, 2, 7, TEST_NEG | TEST_ABS, 0, TEST_NEG, true),
+          ALU(FMUL, 6, 4, 5, 0) },
+        "37b60040cfc1620047c4a5408346" },
       { "P1 FMAD",
-        { { PCO_OP_FADD, 3, { 1, 2 } },
-          { PCO_OP_FMAD, 6, { 4, 5, 8 }, { 0, NEG | ABS, FLR }, true } },
-        { 0x38, 0xb6, 0, 0xd1, 0x0e, 0, 0xc1, 0xa2, 0xc4, 0x65, 0, 0x48,
-          0x40, 0x83, 0x46, 0xff }, 16 },
+        { ALU(FADD, 3, 1, 2, 0),
+          ALU_MOD(FMAD, 6, 4, 5, 8, 0, TEST_NEG | TEST_ABS, TEST_FLR, true) },
+        "38b600d10e00c1a2c4650048408346ff" },
       { "wide binary sources",
-        { { PCO_OP_FADD, 128, { 64, 32 } }, { PCO_OP_FMUL, 65, { 127, 33 } } },
-        { 0x38, 0xb6, 0, 0x40, 0, 0xc0, 0xe0, 5, 0xff, 0xe1, 5, 0x40, 0x80,
-          0xc1, 9, 0xff }, 16 },
+        { ALU(FADD, 128, 64, 32, 0), ALU(FMUL, 65, 127, 33, 0) },
+        "38b6004000c0e005ffe1054080c109ff" },
       { "wide P0 FMAD source 2",
-        { { PCO_OP_FMAD, 3, { 1, 2, 64 } }, { PCO_OP_FMAD, 6, { 4, 5, 63 } } },
-        { 0x39, 0xb6, 0, 0xc0, 0xc0, 0xc1, 0x62, 0x80, 0x40, 0x20, 0xc4, 0x65,
-          0, 0x7f, 0x40, 0x83, 0x46, 0xff }, 18 },
+        { ALU(FMAD, 3, 1, 2, 64), ALU(FMAD, 6, 4, 5, 63) },
+        "39b600c0c0c162804020c465007f408346ff" },
       { "wide P1 FMAD source 2",
-        { { PCO_OP_FMAD, 3, { 1, 2, 63 } }, { PCO_OP_FMAD, 6, { 4, 5, 64 } } },
-        { 0x39, 0xb6, 0, 0xc0, 0xc0, 0xc1, 0x62, 0, 0x7f, 0xc4, 0x65, 0x80,
-          0x40, 0x20, 0x40, 0x83, 0x46, 0xff }, 18 },
+        { ALU(FMAD, 3, 1, 2, 63), ALU(FMAD, 6, 4, 5, 64) },
+        "39b600c0c0c162007fc465804020408346ff" },
       { "highest GE8320 TEMP operands",
-        { { PCO_OP_FMAD, 245, { 247, 246, 243 } },
-          { PCO_OP_FMAD, 244, { 242, 241, 240 } } },
-        { 0x3a, 0xb6, 0, 0xc0, 0xc0, 0xf7, 0x76, 0x87, 0x73, 0x63, 0xf2, 0x71,
-          0x87, 0x70, 0x63, 0x40, 0xf5, 0xf4, 0x19, 0xff }, 20 },
+        { ALU(FMAD, 245, 247, 246, 243),
+          ALU(FMAD, 244, 242, 241, 240) },
+        "3ab600c0c0f776877363f27187706340f5f419ff" },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       test_case = cases[i].name;
       pco_igrp *group = encode_pair(ctx, cases[i].pair);
       pco_shader *shader = group->parent_func->parent_shader;
-      CHECK(group->enc.len.total == cases[i].size);
-      CHECK(group->enc.len.word_padding == (cases[i].bytes[cases[i].size - 1] == 0xff));
-      CHECK(memcmp(pco_shader_binary_data(shader), cases[i].bytes, cases[i].size) == 0);
+      const char *hex = cases[i].hex;
+      const size_t len = strlen(hex);
+      CHECK(group->enc.len.total * 2 == len);
+      CHECK(group->enc.len.word_padding == !strcmp(hex + len - 2, "ff"));
+      check_hex(pco_shader_binary_data(shader), group->enc.len.total, hex);
       ralloc_free(shader);
    }
 }
 
-static void
-test_combos_and_ext(pco_ctx *ctx)
+static void test_combos_and_ext(pco_ctx *ctx)
 {
    static const enum pco_op ops[] = { PCO_OP_FADD, PCO_OP_FMUL, PCO_OP_FMAD };
    test_case = "opcode combinations";
    for (unsigned i = 0; i < ARRAY_SIZE(ops); ++i) {
       for (unsigned j = 0; j < ARRAY_SIZE(ops); ++j) {
-         struct alu pair[2];
+         struct test_alu pair[2];
          memcpy(pair, scalar_pair, sizeof(pair));
          pair[0].op = ops[i];
          pair[1].op = ops[j];
@@ -182,13 +146,13 @@ test_combos_and_ext(pco_ctx *ctx)
    /* Each FMAD extension field in isolation, in both phases. */
    static const struct {
       unsigned src, mod, byte;
-   } cases[] = { { 0, 0, 0 }, { 1, ABS, 8 }, { 1, NEG, 4 },
-                 { 2, FLR, 2 }, { 2, ABS, 1 } };
+   } cases[] = { { 0, 0, 0 }, { 1, TEST_ABS, 8 }, { 1, TEST_NEG, 4 },
+                 { 2, TEST_FLR, 2 }, { 2, TEST_ABS, 1 } };
    test_case = "FMAD extension bits";
    for (unsigned k = 0; k < 2; ++k) {
       enum pco_op_phase phase = k ? PCO_OP_PHASE_1 : PCO_OP_PHASE_0;
       for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-         struct alu pair[2];
+         struct test_alu pair[2];
          memcpy(pair, scalar_pair, sizeof(pair));
          pair[0].op = pair[1].op = PCO_OP_FMAD;
          pair[k].mods[cases[i].src] = cases[i].mod;
@@ -206,11 +170,10 @@ test_combos_and_ext(pco_ctx *ctx)
    }
 }
 
-static void
-test_record_limits(pco_ctx *ctx)
+static void test_record_limits(pco_ctx *ctx)
 {
    /* Record transitions, indexed by class, phase, and side of the edge. */
-   enum { TWO_SMALL, TWO_WIDE, THREE };
+   enum { TWO_SMALL, TWO_WIDE, THREE, DEST };
    static const unsigned variants[][2][2] = {
       [TWO_SMALL] = { { PCO_SRC_2LO_1B6I_1B5I, PCO_SRC_2LO_2B7I_2B7I_2M },
                       { PCO_SRC_2UP_1B6I_1B5I, PCO_SRC_2UP_2B7I_2B7I } },
@@ -222,35 +185,35 @@ test_record_limits(pco_ctx *ctx)
    static const struct { unsigned src, edge, kind; } cases[] = {
       { 0, 63, TWO_SMALL }, { 1, 31, TWO_SMALL },
       { 0, 127, TWO_WIDE }, { 1, 127, TWO_WIDE },
-      { 0, 127, THREE }, { 1, 127, THREE }, { 2, 63, THREE },
+      { 0, 127, THREE }, { 1, 127, THREE }, { 2, 63, THREE }, { 0, 127, DEST },
    };
    for (unsigned k = 0; k < 2; ++k) {
       for (unsigned above = 0; above < 2; ++above) {
          for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-            test_case = "source record boundary";
-            struct alu pair[2];
+            const bool dst = cases[i].kind == DEST;
+            test_case = dst ? "destination record boundary" : "source record boundary";
+            struct test_alu pair[2];
             memcpy(pair, scalar_pair, sizeof(pair));
             if (cases[i].kind == THREE)
                pair[k].op = PCO_OP_FMAD;
-            pair[k].src[cases[i].src] = cases[i].edge + above;
-            pco_igrp *group = encode_pair(ctx, pair);
-            unsigned variant = k ? group->variant.upper_src : group->variant.lower_src;
-            CHECK(variant == variants[cases[i].kind][k][above]);
-            ralloc_free(group->parent_func->parent_shader);
+            if (dst)
+               pair[k].dst = (k ? 63 : cases[i].edge) + above;
+            else
+               pair[k].src[cases[i].src] = cases[i].edge + above;
+            pco_igrp *g = encode_pair(ctx, pair);
+            if (dst) {
+               CHECK(g->variant.dest == (above ? PCO_DST_2_3B8I_3B8I : PCO_DST_2_1B7I_1B6I));
+            } else {
+               unsigned variant = k ? g->variant.upper_src : g->variant.lower_src;
+               CHECK(variant == variants[cases[i].kind][k][above]);
+            }
+            ralloc_free(g->parent_func->parent_shader);
          }
-         test_case = "destination record boundary";
-         struct alu pair[2];
-         memcpy(pair, scalar_pair, sizeof(pair));
-         pair[k].dst = (k ? 63 : 127) + above;
-         pco_igrp *group = encode_pair(ctx, pair);
-         CHECK(group->variant.dest == (above ? PCO_DST_2_3B8I_3B8I : PCO_DST_2_1B7I_1B6I));
-         ralloc_free(group->parent_func->parent_shader);
       }
    }
 }
 
-static void
-test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
+static void test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
 {
    static const struct {
       const char *name;
@@ -266,12 +229,11 @@ test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
       { "narrow other-GPU fallback", MESA_SHADER_FRAGMENT, .other = true },
       { "narrow context-less fallback", MESA_SHADER_FRAGMENT, .no_ctx = true },
    };
-   static const struct alu operands[] = {
-      { PCO_OP_FADD, 3, { 1, 2, 7 } },
-      { PCO_OP_FADD, 32, { 1, 2, 7 } },
-      { PCO_OP_FADD, 3, { 1, 2, 7 }, { ABS } },
-      { PCO_OP_FMAD, 3, { 1, 2, 7 } },
-      { PCO_OP_FADD, 3, { 1, 2, 7 }, .sat = true },
+   static const struct test_alu operands[] = {
+      ALU(FADD, 3, 1, 2, 7), ALU(FADD, 32, 1, 2, 7),
+      ALU_MOD(FADD, 3, 1, 2, 7, TEST_ABS, 0, 0, false),
+      ALU(FMAD, 3, 1, 2, 7),
+      ALU_MOD(FADD, 3, 1, 2, 7, 0, 0, 0, true),
    };
    char label[80];
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -292,8 +254,8 @@ test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
             snprintf(label, sizeof(label), "%s: operand row %u, option %s",
                      cases[i].name, kind, modes[mode] ? modes[mode] : "unset");
             test_case = label;
-            emit_alu(&b, &operands[kind]);
-            emit_alu(&b, &scalar_pair[1]);
+            emit_test_alu(&b, &operands[kind]);
+            emit_test_alu(&b, &scalar_pair[1]);
             finish_pair(&b);
             CHECK(pco_group_instrs(shader));
             const bool paired = enabled && (!kind || cases[i].wide);
@@ -304,9 +266,9 @@ test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
             } else if (!paired) {
                check_binary(&baseline, shader);
             } else if (!kind) {
-               CHECK(pco_shader_binary_size(shader) >= sizeof(scalar_golden));
-               CHECK(memcmp(pco_shader_binary_data(shader), scalar_golden,
-                            sizeof(scalar_golden)) == 0);
+               const unsigned size = (sizeof(scalar_golden) - 1) / 2;
+               CHECK(pco_shader_binary_size(shader) >= size);
+               check_hex(pco_shader_binary_data(shader), size, scalar_golden);
             }
             ralloc_free(shader);
          }
@@ -315,8 +277,16 @@ test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
    test_case = "coissue dispatch";
 }
 
-static void
-test_hazards(pco_ctx *ctx)
+static pco_shader *
+check_pairing(pco_instr *const instr[2], bool paired)
+{
+   pco_shader *shader = instr[0]->parent_func->parent_shader;
+   CHECK(pco_group_instrs(shader));
+   CHECK((instr[0]->parent_igrp == instr[1]->parent_igrp) == paired);
+   return shader;
+}
+
+static void test_hazards(pco_ctx *ctx)
 {
    static const struct {
       const char *name;
@@ -329,21 +299,18 @@ test_hazards(pco_ctx *ctx)
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       test_case = cases[i].name;
-      struct alu pair[] = {
-         { PCO_OP_FMAD, 3, { 1, 2, 7 }, { 0, 0, NEG } },
+      struct test_alu pair[] = {
+         { PCO_OP_FMAD, 3, { 1, 2, 7 }, { 0, 0, TEST_NEG } },
          { PCO_OP_FMAD, cases[i].dst, { cases[i].src0, 5, cases[i].src2 },
-           { 0, 0, ABS } },
+           { 0, 0, TEST_ABS } },
       };
       pco_instr *instr[2];
-      pco_shader *shader = build_pair(ctx, pair, instr);
-      CHECK(pco_group_instrs(shader));
-      CHECK((instr[0]->parent_igrp == instr[1]->parent_igrp) == cases[i].paired);
-      ralloc_free(shader);
+      build_pair(ctx, pair, instr);
+      ralloc_free(check_pairing(instr, cases[i].paired));
    }
 }
 
-static void
-test_rejections(pco_ctx *ctx)
+static void test_rejections(pco_ctx *ctx)
 {
    static const struct {
       const char *name;
@@ -355,17 +322,16 @@ test_rejections(pco_ctx *ctx)
       { "exec condition", PCO_OP_MOD_EXEC_CND, PCO_EXEC_CND_E1_Z1 },
       { "FMAD LP", PCO_OP_MOD_LP, 1 },
    };
-   static const struct alu pair[] = {
-      { PCO_OP_FMAD, 3, { 1, 2, 7 } }, { PCO_OP_FMAD, 6, { 4, 5, 8 } },
+   static const struct test_alu pair[] = {
+      ALU(FMAD, 3, 1, 2, 7), ALU(FMAD, 6, 4, 5, 8),
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       test_case = cases[i].name;
       pco_instr *instr[2];
-      pco_shader *shader = build_pair(ctx, pair, instr);
-      pco_instr *a = instr[0], *c = instr[1];
+      build_pair(ctx, pair, instr);
+      pco_instr *a = instr[0];
       pco_instr_set_mod(a, cases[i].mod, cases[i].value);
-      CHECK(pco_group_instrs(shader));
-      CHECK(a->parent_igrp != c->parent_igrp);
+      pco_shader *shader = check_pairing(instr, false);
       if (cases[i].mod == PCO_OP_MOD_LP) {
          CHECK(a->parent_igrp->variant.instr[PCO_OP_PHASE_0].main == PCO_MAIN_FMAD_EXT);
          pco_encode_ir(NULL, shader);
@@ -382,19 +348,16 @@ test_rejections(pco_ctx *ctx)
       for (unsigned j = 0; j < 4; ++j) {
          for (unsigned above = 0; above < 2; ++above) {
             pco_instr *instr[2];
-            pco_shader *shader = build_pair(ctx, pair, instr);
+            build_pair(ctx, pair, instr);
             pco_ref *ref = j ? &instr[k]->src[j - 1] : &instr[k]->dest[0];
             *ref = temp(temps - 1 + above);
-            CHECK(pco_group_instrs(shader));
-            CHECK((instr[0]->parent_igrp == instr[1]->parent_igrp) == !above);
-            ralloc_free(shader);
+            ralloc_free(check_pairing(instr, !above));
          }
       }
    }
 }
 
-static void
-test_skip_next(pco_ctx *ctx)
+static void test_skip_next(pco_ctx *ctx)
 {
    static const struct { const char *name; bool wide, split; } cases[] = {
       { "cross-block skip target through empty blocks", false, true },
@@ -411,7 +374,7 @@ test_skip_next(pco_ctx *ctx)
          b = add_block(func);
       }
       pco_instr *skip = wide ? pco_fmad(&b, temp(3), temp(1), temp(2), temp(7)) :
-                               emit_alu(&b, &scalar_pair[0]);
+                               emit_test_alu(&b, &scalar_pair[0]);
       pco_instr *target, *paired = NULL;
       if (wide) {
          target = pco_fmad(&b, temp(6), temp(4), temp(5), temp(8));
@@ -438,8 +401,7 @@ test_skip_next(pco_ctx *ctx)
    }
 }
 
-static void
-test_banked_bypass(pco_ctx *ctx)
+static void test_banked_bypass(pco_ctx *ctx)
 {
    enum { PAIR, OFF, INTERNAL, RAW, UPPER_C };
    static const char *const names[] = {
@@ -474,8 +436,7 @@ test_banked_bypass(pco_ctx *ctx)
          CHECK(group->srcs.s[3].reg_class == PCO_REG_CLASS_SHARED);
          CHECK(!pco_ref_has_mods_set(group->srcs.s[3]));
       }
-      pco_validate_shader(shader, "after banked bypass");
-      pco_encode_ir(NULL, shader);
+      validate_and_encode(shader, "after banked bypass");
       ralloc_free(shader);
    }
 }
@@ -521,19 +482,18 @@ lookahead_fixture(pco_ctx *ctx, enum lookahead_fixture fixture, bool enabled,
             pco_fmad(&b, temp(i), w[i], rows[i].src1, rows[i].src2);
       }
       /* Consumers keep the windows separate. */
-      pco_fadd(&b, temp(0), temp(1), temp(3));
-      pco_fadd(&b, temp(1), temp(0), temp(2));
+      static const struct test_alu consumers[] = { ALU(FADD, 0, 1, 3, 0), ALU(FADD, 1, 0, 2, 0) };
+      for (unsigned i = 0; i < ARRAY_SIZE(consumers); i++)
+         emit_test_alu(&b, &consumers[i]);
    }
    finish_pair(&b);
    pco_validate_shader(shader, "before lookahead");
    CHECK(pco_group_instrs(shader));
-   pco_validate_shader(shader, "after lookahead");
-   pco_encode_ir(NULL, shader);
+   validate_and_encode(shader, "after lookahead");
    return b.func;
 }
 
-static unsigned
-count_fixture_temps(pco_func *func)
+static unsigned count_fixture_temps(pco_func *func)
 {
    /* The post-RA footprint is the highest encoded TEMP plus one. */
    unsigned temps = 0;
@@ -552,8 +512,7 @@ count_fixture_temps(pco_func *func)
    return temps;
 }
 
-static void
-test_lookahead(pco_ctx *ctx)
+static void test_lookahead(pco_ctx *ctx)
 {
    static const struct {
       const char *name;
@@ -563,26 +522,25 @@ test_lookahead(pco_ctx *ctx)
                  [VERTEX] = { "vertex rows", 120, 4 } };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       test_case = cases[i].name;
-      pco_func *off = lookahead_fixture(ctx, i, false, false);
-      pco_func *on = lookahead_fixture(ctx, i, true, false);
-      pco_func *reference = lookahead_fixture(ctx, i, true, true);
-      pco_shader *base = off->parent_shader, *wide = on->parent_shader;
-      pco_shader *ref = reference->parent_shader;
+      pco_func *func[3];
+      for (unsigned mode = 0; mode < ARRAY_SIZE(func); mode++)
+         func[mode] = lookahead_fixture(ctx, i, mode != 0, mode == 2);
+      pco_shader *base = func[0]->parent_shader, *wide = func[1]->parent_shader;
+      pco_shader *ref = func[2]->parent_shader;
       const unsigned size = pco_shader_binary_size(wide);
       CHECK(pco_shader_binary_size(base) > size);
       CHECK(size == cases[i].bytes && size == pco_shader_binary_size(ref));
       CHECK(memcmp(pco_shader_binary_data(wide), pco_shader_binary_data(ref), size) == 0);
-      CHECK(count_fixture_temps(off) == cases[i].temps);
-      CHECK(count_fixture_temps(on) == cases[i].temps);
-      CHECK(count_igrps(off) == 14 && count_igrps(on) == 10);
-      ralloc_free(base);
-      ralloc_free(wide);
-      ralloc_free(ref);
+      for (unsigned mode = 0; mode < 2; mode++) {
+         CHECK(count_fixture_temps(func[mode]) == cases[i].temps);
+         CHECK(count_igrps(func[mode]) == (mode ? 10 : 14));
+      }
+      for (unsigned mode = 0; mode < ARRAY_SIZE(func); mode++)
+         ralloc_free(func[mode]->parent_shader);
    }
 }
 
-static void
-test_lookahead_barriers(pco_ctx *ctx)
+static void test_lookahead_barriers(pco_ctx *ctx)
 {
    enum { RAW, WAR, WAW, WAIT, SAMPLE, REPEAT, BRANCH, SKIP_TARGET, BLOCK };
    static const char *const names[] = {
@@ -600,11 +558,7 @@ test_lookahead_barriers(pco_ctx *ctx)
       pco_instr *mid = pco_fadd(&b, temp(1), temp(0), temp(6),
                                .rpt = mode == REPEAT ? 2 : 1);
       if (mode == SAMPLE) {
-         pco_smp(&b, temp(10), pco_ref_drc(PCO_DRC_0),
-                 pco_ref_hwreg_vec(10, PCO_REG_CLASS_SHARED, 4),
-                 pco_ref_chans(temp(4), 2),
-                 pco_ref_hwreg_vec(20, PCO_REG_CLASS_SHARED, 4),
-                 pco_ref_null(), pco_ref_imm32(1), .dim = PCO_DIM_2D);
+         emit_test_sample(&b, PCO_DRC_0, 10, 4, 10, 20, 1, false);
       }
       if (mode == WAIT || mode == SAMPLE)
          pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
@@ -619,8 +573,7 @@ test_lookahead_barriers(pco_ctx *ctx)
       CHECK(pco_group_instrs(shader));
       CHECK(a->parent_igrp != c->parent_igrp);
       CHECK(pco_next_igrp(a->parent_igrp) == mid->parent_igrp);
-      pco_validate_shader(shader, "after lookahead barrier");
-      pco_encode_ir(NULL, shader);
+      validate_and_encode(shader, "after lookahead barrier");
       ralloc_free(shader);
    }
 }

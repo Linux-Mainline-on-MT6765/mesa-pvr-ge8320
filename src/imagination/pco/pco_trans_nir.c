@@ -2221,6 +2221,8 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    if (!smp_flags.wrt)
       smp->dest[0] = *dest;
 
+   /* Start with a single counter. The opt-in post-RA scheduler can prove
+    * physical independence and retarget both the sample and its wait. */
    smp->src[0] = pco_ref_drc(PCO_DRC_0);
    smp->src[1] = tex_state;
    smp->src[2] = data;

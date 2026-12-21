@@ -272,6 +272,7 @@ typedef struct _pco_instr {
    /** Instruction flags/modifiers. */
    uint32_t mod[_PCO_OP_MAX_MODS];
 
+   bool delayable_smp_wdf; /** Wait inserted by pco_schedule for direct SMP. */
    unsigned index; /** Instruction index. */
    char *comment; /** Comment string. */
 } pco_instr;
@@ -1850,6 +1851,10 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
+bool pco_dual_drc(pco_shader *shader);
+bool pco_dual_drc_shader(const pco_shader *shader);
+bool pco_dual_drc_sample_op(const pco_instr *smp);
+bool pco_delay_wdf(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
 
 typedef enum {
@@ -3212,6 +3217,20 @@ static inline unsigned pco_branch_rel_offset_next_igrp(pco_igrp *br, bool skip_n
 static inline bool pco_should_skip_pass(const char *pass)
 {
    return comma_separated_list_contains(pco_skip_passes, pass);
+}
+
+static inline bool pco_delay_wdf_enabled(void)
+{
+   return debug_get_bool_option("PCO_DELAY_WDF", false) &&
+          !pco_should_skip_pass("pco_delay_wdf");
+}
+
+static inline bool pco_dual_drc_enabled(void)
+{
+   /* The debug DMA override can mask coherent/volatile load qualifiers. */
+   return !PCO_DEBUG(NO_DMA_CACHE) &&
+          debug_get_bool_option("PCO_DUAL_DRC", false) &&
+          !pco_should_skip_pass("pco_dual_drc");
 }
 
 #define PCO_PASS(progress, shader, pass, ...)                 \

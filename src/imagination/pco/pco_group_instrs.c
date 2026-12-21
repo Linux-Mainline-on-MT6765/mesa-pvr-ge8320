@@ -210,30 +210,27 @@ static bool is_coissue_reg(pco_ref ref, unsigned num_temps, unsigned slot,
 
 /* Both phases accept ABS on all inputs. NEG and FLR depend on the op. */
 static const struct coissue_op {
-   uint8_t src_count, neg, flr;
-   bool wide_only;
+   uint8_t neg, flr;
+   bool allowed, wide_only;
 } coissue_ops[_PCO_OP_COUNT] = {
-   [PCO_OP_FADD] = { 2, 0b001, 0b001 },
-   [PCO_OP_FMUL] = { 2, 0b001, 0b001 },
-   [PCO_OP_FMAD] = { 3, 0b111, 0b100, true },
-   [PCO_OP_MBYP] = { 1, 0b001, 0b000, true },
+   [PCO_OP_FADD] = { 0b001, 0b001, true },
+   [PCO_OP_FMUL] = { 0b001, 0b001, true },
+   [PCO_OP_FMAD] = { 0b111, 0b100, true, true },
+   [PCO_OP_MBYP] = { 0b001, 0b000, true, true },
 };
 
 /* A zero wide_temps count selects the narrow scalar fallback. */
 static bool is_coissue_alu_candidate(const pco_instr *instr,
                                      unsigned wide_temps)
 {
-   if (!instr || instr->num_dests != 1)
+   if (!instr)
       return false;
 
    const struct coissue_op *op = &coissue_ops[instr->op];
-   if (!op->src_count || (!wide_temps && op->wide_only) ||
+   if (!op->allowed || (!wide_temps && op->wide_only) ||
        (instr->op == PCO_OP_FMAD && pco_instr_get_lp(instr)) ||
-       instr->num_srcs != op->src_count ||
-       pco_instr_get_olchk(instr) ||
-       pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
-       pco_instr_get_end(instr) || pco_instr_get_atom(instr) ||
-       pco_instr_get_rpt(instr) != 1 || (!wide_temps && pco_instr_get_sat(instr)))
+       !pco_instr_has_plain_scalar_alu_shape(instr) ||
+       (!wide_temps && pco_instr_get_sat(instr)))
       return false;
 
    unsigned num_temps = wide_temps ? wide_temps : 32;
@@ -254,33 +251,21 @@ static bool is_coissue_alu_candidate(const pco_instr *instr,
    return true;
 }
 
-/* Only call for instructions accepted by is_coissue_alu_candidate(). */
-static bool coissue_independent(const pco_instr *a, const pco_instr *b)
+static bool coissue_reads_temp(const pco_instr *instr, unsigned temp)
 {
-   /* All destinations are direct scalar TEMP. Reject WAW, RAW, and WAR;
-    * the read-only input banks cannot alias a TEMP. */
-   if (a->dest[0].val == b->dest[0].val)
-      return false;
-
-   for (unsigned j = 0; j < b->num_srcs; ++j)
-      if (b->src[j].reg_class == PCO_REG_CLASS_TEMP &&
-          b->src[j].val == a->dest[0].val)
-         return false;
-
-   for (unsigned j = 0; j < a->num_srcs; ++j)
-      if (a->src[j].reg_class == PCO_REG_CLASS_TEMP &&
-          a->src[j].val == b->dest[0].val)
-         return false;
-
-   return true;
+   pco_foreach_instr_src (src, instr) {
+      if (src->reg_class == PCO_REG_CLASS_TEMP && src->val == temp)
+         return true;
+   }
+   return false;
 }
 
-static bool can_coissue_p0_p1(const pco_instr *a, const pco_instr *b,
-                              unsigned wide_temps)
+/* The matcher guarantees scalar TEMP destinations and direct sources. */
+static bool coissue_independent(const pco_instr *a, const pco_instr *b)
 {
-   return is_coissue_alu_candidate(a, wide_temps) &&
-          is_coissue_alu_candidate(b, wide_temps) &&
-          coissue_independent(a, b);
+   return a->dest[0].val != b->dest[0].val &&
+          !coissue_reads_temp(b, a->dest[0].val) &&
+          !coissue_reads_temp(a, b->dest[0].val);
 }
 
 /* With no adjacent pair at the head, try A/C + B/D or A/D + B/C in a
@@ -293,8 +278,9 @@ static bool can_coissue_p0_p1(const pco_instr *a, const pco_instr *b,
 static bool find_coissue_window(const struct list_head *pending,
                                 pco_instr *window[4], unsigned wide_temps)
 {
-   const struct list_head *link = pending->next;
-   for (unsigned i = 0; i < 4; ++i, link = link->next) {
+   /* The caller already checked the first two instructions. */
+   const struct list_head *link = window[1]->link.next;
+   for (unsigned i = 2; i < 4; ++i, link = link->next) {
       if (link == pending)
          return false;
       window[i] = list_entry(link, pco_instr, link);
@@ -303,14 +289,15 @@ static bool find_coissue_window(const struct list_head *pending,
    }
 
    pco_instr *a = window[0], *b = window[1], *c = window[2], *d = window[3];
-   if (coissue_independent(a, c) && coissue_independent(b, c) &&
-       coissue_independent(b, d)) {
+   if (!coissue_independent(b, c) || !coissue_independent(b, d))
+      return false;
+
+   if (coissue_independent(a, c)) {
       SWAP(window[1], window[2]);
       return true;
    }
 
-   if (coissue_independent(a, d) && coissue_independent(b, d) &&
-       coissue_independent(c, d) && coissue_independent(b, c)) {
+   if (coissue_independent(a, d) && coissue_independent(c, d)) {
       window[1] = d;
       window[2] = b;
       window[3] = c;
@@ -412,11 +399,13 @@ bool pco_group_instrs(pco_shader *shader)
                   ? NULL
                   : list_entry(instr->link.next, pco_instr, link);
 
-            pco_instr *window[4];
-            if (enable_coissue && !skip_next_pending &&
-                can_coissue_p0_p1(instr, next, func_temps)) {
+            const bool pair_candidates = enable_coissue && !skip_next_pending &&
+               is_coissue_alu_candidate(instr, func_temps) &&
+               is_coissue_alu_candidate(next, func_temps);
+            pco_instr *window[4] = { instr, next };
+            if (pair_candidates && coissue_independent(instr, next)) {
                igrp = emit_coissue_pair(&b, instr, next, &offset_bytes);
-            } else if (func_temps && !skip_next_pending &&
+            } else if (pair_candidates && func_temps &&
                        find_coissue_window(&pending_instrs, window, func_temps)) {
                emit_coissue_pair(&b, window[0], window[1], &offset_bytes);
                igrp = emit_coissue_pair(&b, window[2], window[3], &offset_bytes);
