@@ -1,0 +1,343 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "drm-uapi/drm_fourcc.h"
+
+#include "renderonly/renderonly.h"
+#include "util/log.h"
+#include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/u_math.h"
+#include "util/u_memory.h"
+#include "util/u_screen.h"
+
+#include "common/pvr_device_info.h"
+#include "pco/pco.h"
+#include "pco_uscgen_programs.h"
+#include "winsys/pvr_drm.h"
+
+#include "powervr_context.h"
+#include "powervr_fence.h"
+#include "powervr_public.h"
+#include "powervr_resource.h"
+#include "powervr_screen.h"
+
+#define POWERVR_DRM_ALLOC_SCOPE PVR_DRM_ALLOC_SCOPE_INSTANCE
+
+static void *
+powervr_drm_alloc_cb(UNUSED void *cookie, size_t size, size_t align,
+                     UNUSED unsigned scope)
+{
+   void *ptr;
+
+   if (align <= sizeof(void *))
+      return malloc(size);
+
+   if (posix_memalign(&ptr, align, size))
+      return NULL;
+
+   return ptr;
+}
+
+static void
+powervr_drm_free_cb(UNUSED void *cookie, void *ptr)
+{
+   free(ptr);
+}
+
+static const struct pvr_drm_alloc powervr_drm_alloc = {
+   .alloc = powervr_drm_alloc_cb,
+   .free = powervr_drm_free_cb,
+};
+
+static const char *
+powervr_screen_get_name(UNUSED struct pipe_screen *pscreen)
+{
+   return "powervr";
+}
+
+static const char *
+powervr_screen_get_vendor(UNUSED struct pipe_screen *pscreen)
+{
+   return "Mesa";
+}
+
+static const char *
+powervr_screen_get_device_vendor(UNUSED struct pipe_screen *pscreen)
+{
+   return "Imagination Technologies";
+}
+
+static int
+powervr_screen_get_fd(struct pipe_screen *pscreen)
+{
+   return powervr_screen(pscreen)->drm_fd;
+}
+
+static bool
+powervr_format_supported(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_X8R8G8B8_UNORM:
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_X8B8G8R8_UNORM:
+   case PIPE_FORMAT_A8B8G8R8_UNORM:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+static bool
+powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
+                            enum pipe_format format,
+                            enum pipe_texture_target target,
+                            unsigned sample_count,
+                            unsigned storage_sample_count,
+                            unsigned bind)
+{
+   if (MAX2(sample_count, 1) != MAX2(storage_sample_count, 1))
+      return false;
+
+   /* Multisampling is not implemented yet. */
+   if (sample_count > 1)
+      return false;
+
+   if (target == PIPE_BUFFER) {
+      if (bind & PIPE_BIND_DEPTH_STENCIL)
+         return false;
+
+      return true;
+   }
+
+   if (format == PIPE_FORMAT_NONE)
+      return false;
+
+   if (target != PIPE_TEXTURE_2D)
+      return false;
+
+   if (!powervr_format_supported(format))
+      return false;
+
+   if (bind & (PIPE_BIND_DEPTH_STENCIL |
+               PIPE_BIND_SHADER_IMAGE |
+               PIPE_BIND_STREAM_OUTPUT))
+      return false;
+
+   return true;
+}
+
+static void
+powervr_query_dmabuf_modifiers(UNUSED struct pipe_screen *pscreen,
+                               enum pipe_format format, int max,
+                               uint64_t *modifiers,
+                               unsigned int *external_only,
+                               int *count)
+{
+   if (!powervr_format_supported(format)) {
+      *count = 0;
+      return;
+   }
+
+   if (!modifiers) {
+      *count = 1;
+      return;
+   }
+
+   *count = MIN2(max, 1);
+   if (*count) {
+      modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+      if (external_only)
+         external_only[0] = 0;
+   }
+}
+
+static bool
+powervr_is_dmabuf_modifier_supported(UNUSED struct pipe_screen *pscreen,
+                                    uint64_t modifier,
+                                    enum pipe_format format,
+                                    bool *external_only)
+{
+   if (modifier != DRM_FORMAT_MOD_LINEAR ||
+       !powervr_format_supported(format))
+      return false;
+
+   if (external_only)
+      *external_only = false;
+
+   return true;
+}
+
+static void
+powervr_init_shader_caps(struct pipe_screen *pscreen)
+{
+   struct pipe_shader_caps *caps;
+
+   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_VERTEX];
+   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   /* Engineering caps: PCO does its own allocation, so these only bound
+    * what the frontend is allowed to hand us.
+    */
+   caps->max_instructions = 16384;
+   caps->max_alu_instructions = 16384;
+   caps->max_tex_instructions = 0;
+   caps->max_control_flow_depth = 8;
+   caps->max_inputs = 16;
+   caps->max_outputs = 8;
+   caps->max_const_buffer0_size = 4096;
+   caps->max_const_buffers = 1;
+   caps->max_temps = 64;
+
+   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_FRAGMENT];
+   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   caps->max_instructions = 16384;
+   caps->max_alu_instructions = 16384;
+   caps->max_tex_instructions = 0;
+   caps->max_control_flow_depth = 8;
+   caps->max_inputs = 8;
+   caps->max_outputs = 1;
+   caps->max_const_buffer0_size = 4096;
+   caps->max_const_buffers = 1;
+   caps->max_temps = 64;
+}
+
+static void
+powervr_init_caps(struct powervr_screen *screen)
+{
+   struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
+   const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
+
+   caps->uma = true;
+   caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
+   caps->vendor_id = 0x1010; /* Imagination Technologies */
+   caps->device_id = dev_info->ident.device_id;
+
+   /* M1 engineering slice: a single color attachment and viewport, no MSAA. */
+   caps->max_render_targets = 1;
+   caps->max_viewports = 1;
+
+   /* SIPF limit of this GPU; only linear 8-bit RGBA formats are enabled. */
+   caps->max_texture_2d_size = 4096;
+
+   /* Fences are sync object waits; native fence fd export is not wired up. */
+   caps->native_fence_fd = false;
+}
+
+static void
+powervr_screen_destroy(struct pipe_screen *pscreen)
+{
+   struct powervr_screen *screen = powervr_screen(pscreen);
+
+   ralloc_free(screen->pco);
+
+   pvr_drm_close(screen->drm);
+   close(screen->drm_fd);
+
+   if (screen->ro)
+      screen->ro->destroy(screen->ro);
+
+   ralloc_free(screen);
+}
+
+struct pipe_screen *
+powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
+                      struct renderonly *ro)
+{
+   const struct nir_shader_compiler_options *nir_opts;
+   const struct pvr_device_info *dev_info;
+   struct powervr_screen *screen;
+   struct pvr_drm *drm;
+   int ret;
+
+   screen = rzalloc(NULL, struct powervr_screen);
+   if (!screen) {
+      close(fd);
+      return NULL;
+   }
+
+   screen->drm_fd = fd;
+   screen->ro = ro;
+
+   ret = pvr_drm_open_fd(fd, POWERVR_DRM_ALLOC_SCOPE, &powervr_drm_alloc, &drm);
+   if (ret) {
+      mesa_loge("powervr: failed to open the DRM render device (%d)", ret);
+      goto err_free_screen;
+   }
+   screen->drm = drm;
+
+   ret = pvr_drm_device_info_init(drm);
+   if (ret) {
+      mesa_loge("powervr: failed to query the device (%d)", ret);
+      goto err_close_drm;
+   }
+
+   dev_info = pvr_drm_info(drm);
+   /* The only supported GPU is the GE8320 (Rogue 22.87.104.18, device ID
+    * 0x22104018) found in the MediaTek Helio P22/P35.
+    */
+   if (pvr_get_packed_bvnc(dev_info) != PVR_BVNC_PACK(22, 87, 104, 18)) {
+      mesa_loge("powervr: unsupported GPU %s, only the GE8320 is supported",
+                dev_info->ident.public_name);
+      goto err_close_drm;
+   }
+
+   screen->pco = pco_ctx_create(dev_info, pvr_drm_runtime(drm), screen);
+   if (!screen->pco)
+      goto err_close_drm;
+
+   pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
+                        sizeof(pco_usclib_0_nir));
+
+   nir_opts = pco_nir_options();
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
+      screen->nir_opts[stage] = *nir_opts;
+      screen->nir_opts[stage].lower_uniforms_to_ubo = true;
+      screen->nir_opts[stage].instance_id_includes_base_index = false;
+   }
+   screen->base.nir_options[MESA_SHADER_VERTEX] =
+      &screen->nir_opts[MESA_SHADER_VERTEX];
+   screen->base.nir_options[MESA_SHADER_FRAGMENT] =
+      &screen->nir_opts[MESA_SHADER_FRAGMENT];
+   screen->base.nir_options[MESA_SHADER_COMPUTE] =
+      &screen->nir_opts[MESA_SHADER_COMPUTE];
+
+   screen->base.destroy = powervr_screen_destroy;
+   screen->base.get_name = powervr_screen_get_name;
+   screen->base.get_vendor = powervr_screen_get_vendor;
+   screen->base.get_device_vendor = powervr_screen_get_device_vendor;
+   screen->base.get_screen_fd = powervr_screen_get_fd;
+   screen->base.context_create = powervr_context_create;
+   screen->base.is_format_supported = powervr_is_format_supported;
+   screen->base.query_dmabuf_modifiers = powervr_query_dmabuf_modifiers;
+   screen->base.is_dmabuf_modifier_supported =
+      powervr_is_dmabuf_modifier_supported;
+
+   powervr_resource_screen_init(&screen->base);
+   powervr_fence_screen_init(&screen->base);
+
+   u_init_pipe_screen_caps(&screen->base, 1);
+   powervr_init_caps(screen);
+   powervr_init_shader_caps(&screen->base);
+
+   return &screen->base;
+
+err_close_drm:
+   pvr_drm_close(drm);
+
+err_free_screen:
+   close(fd);
+   ralloc_free(screen);
+   return NULL;
+}

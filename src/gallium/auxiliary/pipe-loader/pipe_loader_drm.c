@@ -88,6 +88,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
    &ethosu_driver_descriptor,
    &tegra_driver_descriptor,
    &lima_driver_descriptor,
+   &powervr_driver_descriptor,
    &zink_driver_descriptor,
    &kmsro_driver_descriptor,
    &qaic_driver_descriptor,
@@ -151,11 +152,16 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
       ddev->base.driver_name = strdup("radeonsi");
    }
 
-   /* powervr has no Gallium driver and relies on Zink */
+#ifndef GALLIUM_POWERVR
+   /* Builds without native PowerVR still rely on Zink. */
    if (strcmp(ddev->base.driver_name, "powervr") == 0) {
+      char *name = strdup("zink");
+      if (!name)
+         goto fail;
       FREE(ddev->base.driver_name);
-      ddev->base.driver_name = strdup("zink");
+      ddev->base.driver_name = name;
    }
+#endif
 
    if (strcmp(ddev->base.driver_name, "virtio_gpu") == 0) {
       struct virgl_renderer_capset_drm caps;
@@ -385,6 +391,9 @@ pipe_loader_get_compatible_render_capable_device_fds(int kms_only_fd, unsigned i
 #if defined GALLIUM_PANFROST
       "panfrost",
       "panthor",
+#endif
+#if defined GALLIUM_POWERVR
+      "powervr",
 #endif
 #if defined GALLIUM_ROCKET
       "rocket",
