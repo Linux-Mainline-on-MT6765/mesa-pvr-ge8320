@@ -191,7 +191,15 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                    sub_cmd->transfer.transfer_cmds,
                                    link) {
             list_del(&transfer_cmd->link);
-            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+            if (!transfer_cmd->allocated_in_batch)
+               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+         }
+         list_for_each_entry_safe (struct pvr_transfer_cmd_batch,
+                                   batch,
+                                   &sub_cmd->transfer.batches,
+                                   link) {
+            list_del(&batch->link);
+            vk_free(&cmd_buffer->vk.pool->alloc, batch);
          }
          break;
 
@@ -1686,6 +1694,15 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    job->view_state.view_index = 0;
    job->pbe_3d_slice_mrt_mask = 0;
 
+   result = pvr_arch_render_state_ensure_spm(
+      cmd_buffer->device,
+      rstate,
+      hw_render,
+      sub_cmd->barrier_store || hw_render->requires_frag_pr,
+      sub_cmd->barrier_load);
+   if (result != VK_SUCCESS)
+      return result;
+
    if (sub_cmd->barrier_store) {
       /* Store to the SPM scratch buffer. */
 
@@ -2943,6 +2960,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    case PVR_SUB_CMD_TYPE_TRANSFER:
       sub_cmd->transfer.transfer_cmds = &sub_cmd->transfer.transfer_cmds_priv;
       list_inithead(sub_cmd->transfer.transfer_cmds);
+      list_inithead(&sub_cmd->transfer.batches);
       break;
 
    case PVR_SUB_CMD_TYPE_EVENT:
@@ -5105,7 +5123,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                         NULL,
                                         rstate,
                                         1,
-                                        &dr_info->hw_render);
+                                        &dr_info->hw_render,
+                                        true);
    if (result != VK_SUCCESS)
       goto err_abort_before_sub_cmd;
 

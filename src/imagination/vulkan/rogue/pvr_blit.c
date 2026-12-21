@@ -904,6 +904,46 @@ end_cmd_copy_image2:
    PVR_TRACE_END_TRANSFER(cmd_buffer);
 }
 
+static bool
+pvr_buffer_image_copy_layout(const struct pvr_image *image,
+                             const VkBufferImageCopy2 *region,
+                             uint32_t slice_count, uint32_t alignment,
+                             struct vk_image_buffer_layout *layout,
+                             VkDeviceSize *aligned_stride)
+{
+   const VkImageAspectFlags aspect = region->imageSubresource.aspectMask;
+   const bool packed = aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+   /* The internal ZLS alignment transfer copies packed D/S to a padded extent. */
+   assert(!packed || (region->bufferRowLength && region->bufferImageHeight));
+   const VkFormat format = packed ? image->vk.format
+                                   : vk_format_get_aspect_format(image->vk.format, aspect);
+   const enum pipe_format pf = vk_format_to_pipe_format(format);
+   const VkExtent3D extent = vk_image_sanitize_extent(&image->vk, region->imageExtent);
+   const uint32_t width = region->bufferRowLength ? region->bufferRowLength : extent.width;
+   const uint32_t height = region->bufferImageHeight ? region->bufferImageHeight : extent.height;
+   if (width > UINT32_MAX - (util_format_get_blockwidth(pf) - 1) ||
+       height > UINT32_MAX - (util_format_get_blockheight(pf) - 1))
+      return false;
+
+   const uint32_t block_size = util_format_get_blocksize(pf);
+   const uint64_t row = (uint64_t)util_format_get_nblocksx(pf, width) * block_size;
+   if (row > UINT32_MAX)
+      return false;
+
+   const uint64_t slice = util_format_get_nblocksy(pf, height) * row;
+   uint64_t stride, end;
+   if (__builtin_mul_overflow(slice, slice_count, &stride) ||
+       __builtin_add_overflow(stride, alignment - 1, &end))
+      return false;
+
+   *aligned_stride = align64(stride, alignment);
+   *layout = (struct vk_image_buffer_layout){
+      .row_length = width, .image_height = height, .element_size_B = block_size,
+      .row_stride_B = row, .image_stride_B = slice,
+   };
+   return true;
+}
+
 VkResult
 pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const pvr_dev_addr_t buffer_dev_addr,
@@ -914,50 +954,23 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const VkFormat dst_format,
                                        const uint32_t flags)
 {
-   enum pipe_format pformat = vk_format_to_pipe_format(dst_format);
-   uint32_t row_length_in_texels;
-   uint32_t buffer_slice_size;
-   uint32_t buffer_layer_size;
-   uint32_t height_in_blks;
-   uint32_t row_length;
-   uint32_t layer_count;
-
-   if (region->bufferRowLength == 0)
-      row_length_in_texels = region->imageExtent.width;
-   else
-      row_length_in_texels = region->bufferRowLength;
-
-   if (region->bufferImageHeight == 0)
-      height_in_blks = region->imageExtent.height;
-   else
-      height_in_blks = region->bufferImageHeight;
-
-   if (util_format_is_compressed(pformat)) {
-      uint32_t block_width = util_format_get_blockwidth(pformat);
-      uint32_t block_height = util_format_get_blockheight(pformat);
-      uint32_t block_size = util_format_get_blocksize(pformat);
-
-      height_in_blks = DIV_ROUND_UP(height_in_blks, block_height);
-      row_length_in_texels =
-         DIV_ROUND_UP(row_length_in_texels, block_width) * block_size;
-   }
-
-   row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
-
-   buffer_slice_size = height_in_blks * row_length;
-   buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
-   buffer_layer_size = align(buffer_layer_size, buffer_alignment);
-
-   layer_count =
+   struct vk_image_buffer_layout layout;
+   VkDeviceSize layer_stride_B;
+   if (!pvr_buffer_image_copy_layout(image, region, region->imageExtent.depth,
+                                    buffer_alignment, &layout, &layer_stride_B))
+      return vk_error(cmd_buffer, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   const uint32_t layer_count =
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
+
+   assert(layout.element_size_B == vk_format_get_blocksize(src_format));
 
    for (uint32_t i = 0; i < region->imageExtent.depth; i++) {
       const uint32_t depth = i + (uint32_t)region->imageOffset.z;
 
       for (uint32_t j = 0; j < layer_count; j++) {
          const VkDeviceSize buffer_offset = region->bufferOffset +
-                                            (j * buffer_layer_size) +
-                                            (i * buffer_slice_size);
+                                            j * layer_stride_B +
+                                            i * layout.image_stride_B;
          struct pvr_transfer_cmd *transfer_cmd;
          VkResult result;
 
@@ -978,7 +991,7 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                region->imageSubresource.aspectMask),
             region->imageExtent.width,
             region->imageExtent.height,
-            row_length_in_texels);
+            layout.row_length);
 
          transfer_cmd->sources[0].surface.sample_count = image->vk.samples;
          transfer_cmd->sources[0].surface.depth = 1;
@@ -1083,6 +1096,89 @@ end_cmd_copy_buffer_to_image2:
    PVR_TRACE_END_TRANSFER(cmd_buffer);
 }
 
+static void
+pvr_init_image_readback(struct pvr_transfer_cmd *transfer_cmd,
+                        const struct pvr_transfer_cmd_surface *src,
+                        const VkRect2D *src_rect,
+                        const struct pvr_transfer_cmd_surface *dst,
+                        const VkRect2D *dst_rect)
+{
+   transfer_cmd->sources[0].surface = *src;
+   transfer_cmd->sources[0].mappings[0].src_rect = *src_rect;
+   transfer_cmd->sources[0].mappings[0].dst_rect = *dst_rect;
+   transfer_cmd->sources[0].mapping_count = 1;
+   transfer_cmd->source_count = 1;
+   transfer_cmd->dst = *dst;
+   transfer_cmd->scissor = *dst_rect;
+}
+
+static VkResult
+pvr_copy_image_to_buffer_split_rows(struct pvr_cmd_buffer *cmd_buffer,
+                                    const struct pvr_transfer_cmd_surface *src,
+                                    const VkRect2D *src_rect,
+                                    struct pvr_transfer_cmd_surface dst,
+                                    VkDeviceSize row_pitch_B)
+{
+   VkResult result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pvr_sub_cmd_transfer *sub_cmd =
+      &cmd_buffer->state.current_sub_cmd->transfer;
+   assert(cmd_buffer->state.current_sub_cmd->owned);
+
+   const VkRect2D dst_rect = { .extent = { src_rect->extent.width, 1 } };
+   VkRect2D row_rect = { .offset = src_rect->offset, .extent = dst_rect.extent };
+   dst.height = 1;
+   dst.stride = align(dst.stride, 2);
+
+   /* Keep batches bounded. The one-row workaround still emits exactly the
+    * same transfers in order but need not call the app allocator for each.
+    */
+   uint32_t rows_per_batch = 16;
+   for (uint32_t row = 0; row < src_rect->extent.height;) {
+      uint32_t count = MIN2(rows_per_batch, src_rect->extent.height - row);
+      struct pvr_transfer_cmd_batch *batch = NULL;
+      struct pvr_transfer_cmd *cmds;
+
+      if (count > 1) {
+         batch = vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                           sizeof(*batch) + count * sizeof(*batch->cmds),
+                           8,
+                           VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      }
+
+      if (batch) {
+         list_addtail(&batch->link, &sub_cmd->batches);
+         cmds = batch->cmds;
+      } else {
+         /* A larger allocation is optional. Finish this slice with the
+          * original per-row allocations if the application refuses a batch.
+          */
+         count = rows_per_batch = 1;
+         cmds = pvr_transfer_cmd_alloc(cmd_buffer);
+         if (!cmds)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+
+      for (uint32_t n = 0; n < count; n++, row++) {
+         struct pvr_transfer_cmd *transfer_cmd = &cmds[n];
+         if (batch) {
+            pvr_transfer_cmd_init_default(cmd_buffer, transfer_cmd);
+            transfer_cmd->allocated_in_batch = true;
+         }
+         pvr_init_image_readback(transfer_cmd, src, &row_rect, &dst, &dst_rect);
+         list_addtail(&transfer_cmd->link, sub_cmd->transfer_cmds);
+
+         dst.dev_addr.addr += row_pitch_B;
+         row_rect.offset.y++;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
 VkResult
 pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const struct pvr_image *const image,
@@ -1092,65 +1188,34 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const VkFormat src_format,
                                        const VkFormat dst_format)
 {
-   enum pipe_format pformat = vk_format_to_pipe_format(
-      vk_format_get_plane_aspect_format(image->vk.format,
-                                        region->imageSubresource.aspectMask));
-   struct pvr_transfer_cmd_surface dst_surface = { 0 };
-   VkImageSubresource sub_resource;
-   uint32_t buffer_image_height;
-   uint32_t buffer_row_length;
-   uint32_t buffer_slice_size;
-   uint32_t max_array_layers;
-   VkRect2D dst_rect = { 0 };
-   uint32_t max_depth_slice;
-   VkSubresourceLayout info;
-
-   if (region->bufferRowLength == 0)
-      buffer_row_length = region->imageExtent.width;
-   else
-      buffer_row_length = region->bufferRowLength;
-
-   if (region->bufferImageHeight == 0)
-      buffer_image_height = region->imageExtent.height;
-   else
-      buffer_image_height = region->bufferImageHeight;
-
-   max_array_layers =
+   const VkFormat plane_format = vk_format_get_plane_aspect_format(
+      image->vk.format, region->imageSubresource.aspectMask);
+   struct vk_image_buffer_layout layout;
+   VkDeviceSize slice_stride_B;
+   if (!pvr_buffer_image_copy_layout(image, region, 1, buffer_alignment,
+                                    &layout, &slice_stride_B))
+      return vk_error(cmd_buffer, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   const uint32_t max_array_layers =
       region->imageSubresource.baseArrayLayer +
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
+   const uint32_t max_depth_slice =
+      region->imageExtent.depth + region->imageOffset.z;
+   struct pvr_transfer_cmd_surface dst_surface = { 0 };
+   VkRect2D dst_rect = { 0 };
+   VkSubresourceLayout info;
 
-   buffer_slice_size = buffer_image_height * buffer_row_length *
-                       vk_format_get_blocksize(dst_format);
+   assert(layout.element_size_B == vk_format_get_blocksize(dst_format));
 
-   buffer_slice_size = align(buffer_slice_size, buffer_alignment);
-
-   max_depth_slice = region->imageExtent.depth + region->imageOffset.z;
-
-   pvr_setup_buffer_surface(
-      &dst_surface,
-      &dst_rect,
-      buffer_dev_addr,
-      region->bufferOffset,
-      dst_format,
-      vk_format_get_plane_aspect_format(image->vk.format,
-                                        region->imageSubresource.aspectMask),
-      buffer_row_length,
-      buffer_image_height,
-      buffer_row_length);
-
-   dst_rect.extent.width = region->imageExtent.width;
-   dst_rect.extent.height = region->imageExtent.height;
+   pvr_setup_buffer_surface(&dst_surface,
+                            &dst_rect,
+                            buffer_dev_addr,
+                            region->bufferOffset,
+                            dst_format,
+                            plane_format,
+                            layout.row_length,
+                            layout.image_height,
+                            layout.row_length);
    dst_surface.sample_count = image->vk.samples;
-
-   if (util_format_is_compressed(pformat)) {
-      uint32_t block_width = util_format_get_blockwidth(pformat);
-      uint32_t block_height = util_format_get_blockheight(pformat);
-
-      dst_rect.extent.width =
-         MAX2(1U, DIV_ROUND_UP(dst_rect.extent.width, block_width));
-      dst_rect.extent.height =
-         MAX2(1U, DIV_ROUND_UP(dst_rect.extent.height, block_height));
-   }
 
    /* GE8320's PBE store cannot walk a linear destination whose row bytes are
     * not 4-byte aligned. For byte-sized formats the limit is an odd row
@@ -1159,18 +1224,16 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
     * unwind is a plain rectangle shift. The double-stride path already
     * handles byte formats with an aligned buffer address.
     */
-   const uint32_t dst_blocksize = vk_format_get_blocksize(dst_format);
+   const uint32_t dst_blocksize = layout.element_size_B;
    const bool unaligned_row_pitch =
-      dst_blocksize == 1U ? (buffer_row_length & 1U) != 0U
-                          : (((uint64_t)buffer_row_length * dst_blocksize) &
-                             3U) != 0U;
+      (layout.row_stride_B & (dst_blocksize == 1U ? 1U : 3U)) != 0U;
    const bool row_pitch_workaround =
       PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
                       pbe_row_pitch_readback_split) &&
-      !util_format_is_compressed(pformat) &&
+      !vk_format_is_compressed(plane_format) &&
       region->imageExtent.height > 1U && unaligned_row_pitch;
 
-   sub_resource = (VkImageSubresource){
+   const VkImageSubresource sub_resource = {
       .aspectMask = region->imageSubresource.aspectMask,
       .mipLevel = region->imageSubresource.mipLevel,
       .arrayLayer = region->imageSubresource.baseArrayLayer,
@@ -1200,52 +1263,33 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                  src_format,
                                  region->imageSubresource.aspectMask);
 
+      dst_rect.extent = src_rect.extent;
+
       for (uint32_t j = region->imageOffset.z; j < max_depth_slice; j++) {
          const bool split_rows =
             row_pitch_workaround &&
             (dst_blocksize != 1U || (dst_surface.dev_addr.addr & 3U) != 0U);
-         const uint32_t row_bytes = buffer_row_length * dst_blocksize;
-         const uint32_t row_count = split_rows ? dst_rect.extent.height : 1U;
+         VkResult result;
 
-         /* TODO: See if we can allocate all the transfer cmds in one go. */
-         for (uint32_t row = 0; row < row_count; row++) {
-            struct pvr_transfer_cmd *transfer_cmd;
-            VkResult result;
-
-            transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+         if (split_rows) {
+            result = pvr_copy_image_to_buffer_split_rows(cmd_buffer,
+                                                        &src_surface,
+                                                        &src_rect,
+                                                        dst_surface,
+                                                        layout.row_stride_B);
+            if (result != VK_SUCCESS)
+               return result;
+         } else {
+            struct pvr_transfer_cmd *transfer_cmd =
+               pvr_transfer_cmd_alloc(cmd_buffer);
             if (!transfer_cmd)
-               return vk_error(cmd_buffer->device,
-                               VK_ERROR_OUT_OF_HOST_MEMORY);
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-            if (split_rows) {
-               transfer_cmd->sources[0].mappings[0].src_rect = (VkRect2D){
-                  .offset = { src_rect.offset.x,
-                              src_rect.offset.y + (int32_t)row },
-                  .extent = { dst_rect.extent.width, 1U },
-               };
-               transfer_cmd->sources[0].mappings[0].dst_rect = (VkRect2D){
-                  .offset = { 0, 0 },
-                  .extent = { dst_rect.extent.width, 1U },
-               };
-            } else {
-               transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
-               transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
-            }
-            transfer_cmd->sources[0].mapping_count++;
-
-            transfer_cmd->sources[0].surface = src_surface;
-            transfer_cmd->source_count = 1;
-
-            transfer_cmd->dst = dst_surface;
-            transfer_cmd->dst.dev_addr.addr += (uint64_t)row * row_bytes;
-            if (split_rows) {
-               transfer_cmd->dst.height = 1U;
-               if ((transfer_cmd->dst.stride & 1U) != 0U)
-                  transfer_cmd->dst.stride++;
-            }
-
-            transfer_cmd->scissor =
-               transfer_cmd->sources[0].mappings[0].dst_rect;
+            pvr_init_image_readback(transfer_cmd,
+                                    &src_surface,
+                                    &src_rect,
+                                    &dst_surface,
+                                    &dst_rect);
 
             result =
                pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
@@ -1255,7 +1299,7 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
             }
          }
 
-         dst_surface.dev_addr.addr += buffer_slice_size;
+         dst_surface.dev_addr.addr += slice_stride_B;
 
          if (src_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
             src_surface.z_position += 1.0f;

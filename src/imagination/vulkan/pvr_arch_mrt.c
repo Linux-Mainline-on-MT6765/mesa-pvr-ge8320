@@ -678,14 +678,9 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_device *device = cmd_buffer->device;
    VkResult result = VK_SUCCESS;
 
-   if (dr_info->mrt_setup->num_tile_buffers) {
-      result = pvr_device_tile_buffer_ensure_cap(
-         device,
-         dr_info->mrt_setup->num_tile_buffers);
-
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   /* The dynamic-rendering caller already ensured capacity for this count. */
+   assert(dr_info->mrt_setup->num_tile_buffers ==
+          dr_info->hw_render.tile_buffers_count);
 
    if (!pvr_rendering_info_needs_load(dr_info))
       return VK_SUCCESS;
