@@ -155,12 +155,46 @@ enum pco_image_meta {
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
    PCO_SAMPLER_META_COMPARE_OP,
-   PCO_SAMPLER_META_RSVD0,
-   PCO_SAMPLER_META_RSVD1,
-   PCO_SAMPLER_META_RSVD2,
+   PCO_SAMPLER_META_BORDER_R,
+   PCO_SAMPLER_META_BORDER_G,
+   PCO_SAMPLER_META_BORDER_B,
 
    PCO_SAMPLER_META_COUNT,
 };
+
+/* Compare op in bits 0..2, gather and filtered punchthrough flags in bits
+ * 3 and 4, and quantized border alpha in bits 8..15.
+ *
+ * The remaining sampler and image metadata bits cache the GE8320
+ * workaround eligibility predicates so shaders can test one bit instead of
+ * decoding the full texture/sampler descriptor state per fragment.
+ */
+#define PCO_SAMPLER_COMPARE_MASK 0x7u
+#define PCO_SAMPLER_BORDER_GATHER (1u << 3)
+#define PCO_SAMPLER_BORDER_PUNCHTHROUGH (1u << 4)
+#define PCO_SAMPLER_BORDER_ALPHA_SHIFT 8
+
+#define PCO_SAMPLER_SNORM_RAW_FILTER (1u << 16)
+#define PCO_SAMPLER_NORMALIZED (1u << 17)
+#define PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK (1u << 18)
+#define PCO_SAMPLER_MIPFILTER_POINT (1u << 19)
+#define PCO_SAMPLER_MAXLOD_LT_HALF (1u << 20)
+
+/* Image metadata PCK_INFO bits 9..15. */
+#define PCO_IMAGE_PCK_SNORM_FORMAT (1u << 9)
+#define PCO_IMAGE_PCK_TEXTYPE_2D (1u << 10)
+#define PCO_IMAGE_PCK_TEXTYPE_STRIDE (1u << 11)
+#define PCO_IMAGE_PCK_SMPCNT_ZERO (1u << 12)
+#define PCO_IMAGE_PCK_SINGLE_MIP (1u << 13)
+#define PCO_IMAGE_PCK_NO_BORDER (1u << 14)
+#define PCO_IMAGE_PCK_ETC2_RGB8A1 (1u << 15)
+
+/* Shared by the sampler compare and image packing words so the shader can
+ * test both descriptors with one AND. */
+#define PCO_GE8320_TEX_FIXUP (1u << 21)
+
+/* The sample descriptor names a UNORM or float depth-only view. */
+#define PCO_IMAGE_PCK_DEPTH_VIEW (1u << 22)
 
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
@@ -172,6 +206,15 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   /** Whether UBO loads must stay at their checked lane width (Gallium
+    * address-mode CB0, whose descriptor range is not a hardware guard).
+    */
+   bool no_ubo_vectorize;
+
+   /* Codegen-only fact: every address record already has its dynamic
+    * byte offset folded into the base VA. */
+   bool ubo_dynamic_offset_is_zero;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -258,6 +301,10 @@ typedef struct _pco_common_data {
    bool image_2d_view_of_3d;
    bool sampler_2d_view_of_3d;
    bool image_sliced_view_of_3d;
+   /* Native set 3: byte mip delta in BUFFER_ELEMS; Z_SLICE is 11 bits
+    * followed by three 5-bit log2 physical extents. Zero for Vulkan. */
+   unsigned native_image_slots;
+   uint32_t native_image_mask;
    bool multiview;
 } pco_common_data;
 

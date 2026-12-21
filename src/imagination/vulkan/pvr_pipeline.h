@@ -24,6 +24,7 @@
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_isa_pack.h"
+#include "pvr_varying.h"
 
 struct pvr_suballoc_bo;
 
@@ -72,14 +73,6 @@ struct pvr_vertex_shader_state {
 
 typedef struct _pdsc_program pdsc_program;
 
-struct pvr_varying_state {
-   pdsc_program *p;
-   unsigned num_iterations;
-   struct pdsc_douti_src0 douti[PVR_MAXIMUM_ITERATIONS];
-   bool has_z;
-   bool has_w;
-   bool has_pntc;
-};
 
 struct pvr_fragment_shader_state {
    /* Pointer to a buffer object that contains the shader binary. */
@@ -136,6 +129,12 @@ struct pvr_compute_pipeline {
    const char *cs_nir_str;
 };
 
+struct pvr_native_fragment_shader {
+   pco_data data;
+   struct pvr_fragment_shader_state state;
+   struct pvr_tex_fastpath_checks checks;
+};
+
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 
@@ -146,6 +145,7 @@ struct pvr_graphics_pipeline {
 
    pco_data vs_data;
    pco_data fs_data;
+   struct pvr_native_fragment_shader *native_fs[PVR_NATIVE_FS_COUNT];
 
    struct {
       struct pvr_vertex_shader_state vertex;
@@ -214,6 +214,9 @@ pvr_stage_mask(VkPipelineStageFlags2 stage_mask)
 
    if (stage_mask & (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
                      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |

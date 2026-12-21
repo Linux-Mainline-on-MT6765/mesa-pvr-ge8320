@@ -38,6 +38,8 @@ struct pvr_queue {
 
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
+   /* Wait operations with no hardware destination stage (e.g. NONE). */
+   struct vk_sync *completion_wait_sync;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

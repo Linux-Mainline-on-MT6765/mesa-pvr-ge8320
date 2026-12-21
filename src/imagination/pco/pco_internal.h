@@ -46,6 +46,10 @@ typedef struct _pco_ctx {
    /** Device-specific SPIR-V to NIR options. */
    struct spirv_to_nir_options spirv_options;
 
+   /* Optional immutable options snapshot for persistent shader caches. */
+   uint32_t perf_options;
+   bool perf_frozen;
+
    /** USC library. */
    const nir_shader *usclib;
 } pco_ctx;
@@ -102,6 +106,12 @@ extern const char *pco_skip_passes;
 extern bool pco_color;
 
 void pco_debug_init(void);
+
+enum pco_perf_option {
+   PCO_PERF_COISSUE = BITFIELD_BIT(0),
+   /* Bit 1 was the removed delayed-WDF experiment; keep it reserved. */
+   PCO_PERF_DUAL_DRC = BITFIELD_BIT(2),
+};
 
 static inline bool pco_coissue_enabled(void)
 {
@@ -1825,10 +1835,10 @@ bool pco_nir_link_multiview(nir_shader *producer,
                             pco_data *consumer_data);
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
-bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool gallium);
 void pco_nir_lower_clip_cull_vars(nir_shader *shader);
 bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
@@ -1839,11 +1849,12 @@ bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
 bool pco_nir_lower_sample_mask_out(nir_shader *shader);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
 bool pco_nir_lower_subgroups(nir_shader *shader);
-bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx,
+                       pco_skip_tex_fixup_cb skip_fixup, void *cb_data);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool isp_feedback);
 bool pco_nir_point_size(nir_shader *shader);
 bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);

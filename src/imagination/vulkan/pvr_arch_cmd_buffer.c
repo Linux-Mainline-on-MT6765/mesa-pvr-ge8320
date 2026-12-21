@@ -53,6 +53,7 @@
 #include "pvr_iface.h"
 #include "pvr_limits.h"
 #include "pvr_macros.h"
+#include "pvr_rogue_render.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
@@ -92,7 +93,6 @@
 #include "pdsc/programs/pdsc_descriptor.h"
 #include "pdsc/programs/pdsc_draw_indirect.h"
 #include "pdsc/programs/pdsc_kick_usc.h"
-#include "pdsc/programs/pdsc_pixel_event.h"
 #include "pdsc/programs/pdsc_texture_uniform.h"
 
 /* Structure used to pass data into pvr_compute_generate_control_stream()
@@ -118,8 +118,29 @@ struct pvr_compute_kernel_info {
 
 static void
 pvr_dynamic_render_info_destroy(const struct pvr_device *device,
-                                struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_dynamic_render_info *dr_info);
+
+static void
+pvr_dynamic_render_info_ref(struct pvr_dynamic_render_info *dr_info)
+{
+   assert(dr_info);
+   assert(dr_info->ref_count > 0);
+   dr_info->ref_count++;
+}
+
+static void
+pvr_dynamic_render_info_unref(const struct pvr_device *device,
+                              struct pvr_dynamic_render_info *dr_info)
+{
+   if (!dr_info)
+      return;
+
+   assert(dr_info->ref_count > 0);
+   if (--dr_info->ref_count)
+      return;
+
+   pvr_dynamic_render_info_destroy(device, dr_info);
+}
 
 static void pvr_cmd_buffer_clear_values_free(struct pvr_cmd_buffer *cmd_buffer);
 
@@ -138,16 +159,9 @@ struct pvr_renderpass_hwsetup_render *pvr_arch_pass_info_get_hw_render(
 static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd *sub_cmd)
 {
-   bool secondary_cont;
-
    if (sub_cmd->owned) {
       switch (sub_cmd->type) {
       case PVR_SUB_CMD_TYPE_GRAPHICS:
-         secondary_cont = cmd_buffer->vk.level ==
-                             VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
-                          (cmd_buffer->usage_flags &
-                           VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT);
-
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
          pvr_csb_finish(&sub_cmd->gfx.control_stream);
@@ -155,11 +169,15 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
          pvr_bo_suballoc_free(sub_cmd->gfx.scissor_bo);
-         if (sub_cmd->is_dynamic_render && !secondary_cont) {
-            pvr_rstate_entry_remove(cmd_buffer->device, sub_cmd->gfx.rstate);
-            pvr_dynamic_render_info_destroy(cmd_buffer->device,
-                                            cmd_buffer,
-                                            sub_cmd->gfx.dr_info);
+         /* Only dynamic render graphics sub-commands own references to
+          * dr_info/rstate. Legacy render-pass sub-commands borrow
+          * framebuffer->rstate, which is valid only while the application
+          * keeps the framebuffer alive and must not be dereferenced here.
+          */
+         if (sub_cmd->is_dynamic_render) {
+            pvr_dynamic_render_info_unref(cmd_buffer->device,
+                                          sub_cmd->gfx.dr_info);
+            pvr_rstate_entry_release(cmd_buffer->device, sub_cmd->gfx.rstate);
          }
          break;
 
@@ -174,7 +192,15 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                    sub_cmd->transfer.transfer_cmds,
                                    link) {
             list_del(&transfer_cmd->link);
-            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+            if (!transfer_cmd->allocated_in_batch)
+               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+         }
+         list_for_each_entry_safe (struct pvr_transfer_cmd_batch,
+                                   batch,
+                                   &sub_cmd->transfer.batches,
+                                   link) {
+            list_del(&batch->link);
+            vk_free(&cmd_buffer->vk.pool->alloc, batch);
          }
          break;
 
@@ -202,7 +228,30 @@ static void pvr_cmd_buffer_free_sub_cmds(struct pvr_cmd_buffer *cmd_buffer)
    }
 }
 
-static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
+/* Retain at most 8 KiB per CPU array across ordinary resets. */
+#define PVR_CMD_BUFFER_RETAINED_ARRAY_CAPACITY 8192
+
+static void pvr_cmd_buffer_reset_array(struct util_dynarray *array,
+                                       bool release_resources)
+{
+   if (!release_resources &&
+       array->capacity <= PVR_CMD_BUFFER_RETAINED_ARRAY_CAPACITY) {
+      util_dynarray_clear(array);
+   } else {
+      util_dynarray_fini(array);
+      *array = UTIL_DYNARRAY_INIT;
+   }
+}
+
+static void pvr_cmd_buffer_reset_retained_arrays(
+   struct pvr_cmd_buffer *cmd_buffer, bool release_resources)
+{
+   pvr_cmd_buffer_reset_array(&cmd_buffer->scissor_array, release_resources);
+   pvr_cmd_buffer_reset_array(&cmd_buffer->depth_bias_array, release_resources);
+}
+
+static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer,
+                                          bool release_resources)
 {
    vk_free(&cmd_buffer->vk.pool->alloc,
            cmd_buffer->state.gfx_desc_state.push_set);
@@ -227,8 +276,7 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    assert(list_is_empty(&cmd_buffer->deferred_clears));
 
    util_dynarray_fini(&cmd_buffer->deferred_csb_commands);
-   util_dynarray_fini(&cmd_buffer->scissor_array);
-   util_dynarray_fini(&cmd_buffer->depth_bias_array);
+   pvr_cmd_buffer_reset_retained_arrays(cmd_buffer, release_resources);
 }
 
 static void pvr_cmd_buffer_reset(struct vk_command_buffer *vk_cmd_buffer,
@@ -237,10 +285,8 @@ static void pvr_cmd_buffer_reset(struct vk_command_buffer *vk_cmd_buffer,
    struct pvr_cmd_buffer *cmd_buffer =
       container_of(vk_cmd_buffer, struct pvr_cmd_buffer, vk);
 
-   /* FIXME: For now we always free all resources as if
-    * VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT was set.
-    */
-   pvr_cmd_buffer_free_resources(cmd_buffer);
+   pvr_cmd_buffer_free_resources(
+      cmd_buffer, (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) != 0);
 
    vk_command_buffer_reset(&cmd_buffer->vk);
 
@@ -258,9 +304,25 @@ static void pvr_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    /* Cleanup command buffer tracing */
    pvr_cmd_buffer_utrace_fini(cmd_buffer);
 
-   pvr_cmd_buffer_free_resources(cmd_buffer);
+   pvr_cmd_buffer_free_resources(cmd_buffer, true);
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+PVR_PER_ARCH(ResetCommandBuffer)(VkCommandBuffer commandBuffer,
+                                 VkCommandBufferResetFlags flags)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   /* The common entry point skips INITIAL buffers, which may still hold the
+    * arrays retained by an earlier reset.
+    */
+   if (cmd_buffer->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL &&
+       (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
+      pvr_cmd_buffer_reset_retained_arrays(cmd_buffer, true);
+
+   return vk_common_ResetCommandBuffer(commandBuffer, flags);
 }
 
 static const struct vk_command_buffer_ops cmd_buffer_ops = {
@@ -497,33 +559,6 @@ pvr_arch_cmd_buffer_upload_general(struct pvr_cmd_buffer *const cmd_buffer,
    return VK_SUCCESS;
 }
 
-static VkResult
-pvr_cmd_buffer_upload_usc(struct pvr_cmd_buffer *const cmd_buffer,
-                          const void *const code,
-                          const size_t code_size,
-                          uint64_t code_alignment,
-                          struct pvr_suballoc_bo **const pvr_bo_out)
-{
-   struct pvr_device *const device = cmd_buffer->device;
-   const uint32_t cache_line_size =
-      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
-   struct pvr_suballoc_bo *suballoc_bo;
-   VkResult result;
-
-   code_alignment = MAX2(code_alignment, cache_line_size);
-
-   result =
-      pvr_gpu_upload_usc(device, code, code_size, code_alignment, &suballoc_bo);
-   if (result != VK_SUCCESS)
-      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-
-   list_add(&suballoc_bo->link, &cmd_buffer->bo_list);
-
-   *pvr_bo_out = suballoc_bo;
-
-   return VK_SUCCESS;
-}
-
 VkResult
 pvr_arch_cmd_buffer_upload_pds(struct pvr_cmd_buffer *const cmd_buffer,
                                const uint32_t *data,
@@ -576,6 +611,25 @@ pvr_cmd_buffer_upload_pds_data(struct pvr_cmd_buffer *const cmd_buffer,
 /* pbe_cs_words must be an array of length emit_count with
  * ROGUE_NUM_PBESTATE_STATE_WORDS entries
  */
+static VkResult
+pvr_gpu_upload_eot_usc(struct pvr_device *device,
+                       struct pvr_eot_props *props,
+                       struct pvr_suballoc_bo **usc,
+                       uint32_t *temps)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   pco_shader *eot = pvr_usc_eot(device->pdevice->pco_ctx, props, dev_info);
+   const uint32_t alignment = MAX2(4, pvr_get_slc_cache_line_size(dev_info));
+   *temps = pco_shader_data(eot)->common.temps;
+   VkResult result = pvr_gpu_upload_usc(device,
+                                       pco_shader_binary_data(eot),
+                                       pco_shader_binary_size(eot),
+                                       alignment,
+                                       usc);
+   ralloc_free(eot);
+   return result;
+}
+
 static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
    struct pvr_cmd_buffer *const cmd_buffer,
    const uint32_t emit_count,
@@ -595,7 +649,6 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
       .state_words = pbe_cs_words,
    };
    uint32_t usc_temp_count;
-   pco_shader *eot;
    VkResult result;
 
    bool has_tile_buffers = false;
@@ -622,46 +675,24 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
          props.msaa_samples = 1;
    }
 
-   eot =
-      pvr_usc_eot(device->pdevice->pco_ctx, &props, &device->pdevice->dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
-
-   result = pvr_cmd_buffer_upload_usc(cmd_buffer,
-                                      pco_shader_binary_data(eot),
-                                      pco_shader_binary_size(eot),
-                                      4,
-                                      &usc_eot_program);
-
-   ralloc_free(eot);
-
+   result = pvr_gpu_upload_eot_usc(device, &props, &usc_eot_program,
+                                   &usc_temp_count);
    if (result != VK_SUCCESS)
-      return result;
+      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 
-   pdsc_program *pixel_event = device->pdsc_precomp_programs.pixel_event_eor;
+   result = pvr_gpu_upload_eot_pds(device,
+                                   usc_eot_program,
+                                   usc_temp_count,
+                                   16,
+                                   pds_upload_out);
+   if (result != VK_SUCCESS) {
+      pvr_bo_suballoc_free(usc_eot_program);
+      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   }
 
-   result = pvr_cmd_buffer_upload_pds_data(cmd_buffer,
-                                           pdsc_program_data(pixel_event),
-                                           pdsc_program_data_size(pixel_event) /
-                                              sizeof(uint32_t),
-                                           16,
-                                           pds_upload_out);
-   if (result != VK_SUCCESS)
-      goto err_free_usc_pixel_program;
-
-   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload_out->pvr_bo);
-   pdsc_patch_pixel_event(pixel_event,
-                          usc_temp_count,
-                          usc_eot_program->dev_addr.addr,
-                          0,
-                          NULL,
-                          pds_data);
-   return result;
-
-err_free_usc_pixel_program:
-   list_del(&usc_eot_program->link);
-   pvr_bo_suballoc_free(usc_eot_program);
-
-   return result;
+   list_add(&usc_eot_program->link, &cmd_buffer->bo_list);
+   list_add(&pds_upload_out->pvr_bo->link, &cmd_buffer->bo_list);
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_sub_cmd_gfx_build_terminate_ctrl_stream(
@@ -732,9 +763,7 @@ static VkResult pvr_setup_texture_state_words(
                                 plane->layer_size * view_index);
    }
 
-   if ((image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D ||
-        image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
-       image->vk.image_type == VK_IMAGE_TYPE_3D) {
+   if (pvr_image_view_is_3d_slice(image_view)) {
       descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
          fui(image_view->vk.base_array_layer + view_index);
    }
@@ -757,6 +786,70 @@ static VkResult pvr_setup_texture_state_words(
    return VK_SUCCESS;
 }
 
+static uint32_t
+pvr_load_op_color_count(const struct pvr_load_op *load_op)
+{
+   return load_op->is_hw_object ? load_op->hw_render->color_init_count :
+                                  load_op->subpass->color_count;
+}
+
+static uint32_t
+pvr_load_op_color_attachment_index(const struct pvr_load_op *load_op,
+                                    uint32_t color_idx)
+{
+   return load_op->is_hw_object
+             ? load_op->hw_render->color_init[color_idx].index
+             : load_op->subpass->color_attachments[color_idx];
+}
+
+static VkResult
+pvr_load_op_select_bound_program(struct pvr_cmd_buffer *cmd_buffer,
+                                 const struct pvr_load_op **selected,
+                                 struct pvr_load_op *variant)
+{
+   const struct pvr_render_pass_info *rp_info =
+      &cmd_buffer->state.render_pass_info;
+   const struct pvr_load_op *load_op = *selected;
+
+   if (rp_info->dynamic_render || !load_op->clears_loads_state.rt_load_mask)
+      return VK_SUCCESS;
+
+   /* Legacy render-pass programs are compiled without the framebuffer. A
+    * compatible attachment can be a slice of a 3D image, which needs a
+    * different sampler instruction even when the VkFormat is unchanged.
+    */
+   const uint32_t color_load_mask = load_op->clears_loads_state.rt_load_mask &
+                                    BITFIELD_MASK(pvr_load_op_color_count(load_op));
+   uint32_t slice_mask = 0;
+   u_foreach_bit (i, color_load_mask) {
+      const uint32_t idx = pvr_load_op_color_attachment_index(load_op, i);
+      if (idx != VK_ATTACHMENT_UNUSED &&
+          pvr_image_view_is_3d_slice(rp_info->attachments[idx]))
+         slice_mask |= BITFIELD_BIT(i);
+   }
+
+   if (!slice_mask)
+      return VK_SUCCESS;
+
+   *variant = *load_op;
+   variant->clears_loads_state.rt_2d_view_3d_mask = slice_mask;
+   variant->clears_loads_state.rta_load_clear = rp_info->rstate->layers > 1;
+
+   VkResult result =
+      pvr_arch_mrt_load_op_program_init(cmd_buffer->device, variant);
+   if (result != VK_SUCCESS)
+      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+   if (variant->owns_shader_resources) {
+      /* Only the command owns uncached uploads until its reset/destruction. */
+      list_add(&variant->program.usc_frag_prog_bo->link, &cmd_buffer->bo_list);
+      list_add(&variant->program.pds_frag_prog.pvr_bo->link, &cmd_buffer->bo_list);
+   }
+
+   *selected = variant;
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
                                         const struct pvr_load_op *load_op,
@@ -767,9 +860,6 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
       &cmd_buffer->state.render_pass_info;
    const struct pvr_render_pass *pass = render_pass_info->pass;
    struct pvr_suballoc_bo *clear_bo;
-   uint32_t attachment_count;
-   bool has_depth_clear;
-   bool has_depth_load;
    VkResult result;
 
    struct pvr_combined_image_sampler_descriptor
@@ -781,27 +871,17 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
    unsigned buffer_size;
    uint8_t *buffer;
 
-   if (load_op->is_hw_object)
-      attachment_count = load_op->hw_render->color_init_count;
-   else
-      attachment_count = load_op->subpass->color_count;
+   const uint32_t loads = load_op->clears_loads_state.rt_load_mask;
+   const uint32_t clears = load_op->clears_loads_state.rt_clear_mask;
+   const uint32_t active = (loads | clears) & BITFIELD_MASK(pvr_load_op_color_count(load_op));
+   assert(!(loads & clears));
+   u_foreach_bit (i, active) {
+      const uint32_t attachment_idx = pvr_load_op_color_attachment_index(load_op, i);
+      if (attachment_idx == VK_ATTACHMENT_UNUSED)
+         continue;
 
-   for (uint32_t i = 0; i < attachment_count; i++) {
-      struct pvr_image_view *image_view;
-      uint32_t attachment_idx;
-      const VkClearValue *clear_value;
-
-      if (load_op->is_hw_object)
-         attachment_idx = load_op->hw_render->color_init[i].index;
-      else
-         attachment_idx = load_op->subpass->color_attachments[i];
-
-      image_view = render_pass_info->attachments[attachment_idx];
-      clear_value = &render_pass_info->clear_values[attachment_idx];
-
-      assert((load_op->clears_loads_state.rt_load_mask &
-              load_op->clears_loads_state.rt_clear_mask) == 0);
-      if (load_op->clears_loads_state.rt_load_mask & BITFIELD_BIT(i)) {
+      const struct pvr_image_view *image_view = render_pass_info->attachments[attachment_idx];
+      if (loads & BITFIELD_BIT(i)) {
          result = pvr_setup_texture_state_words(cmd_buffer->device,
                                                 &texture_states[texture_count],
                                                 image_view,
@@ -810,7 +890,8 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
             return result;
 
          texture_count++;
-      } else if (load_op->clears_loads_state.rt_clear_mask & BITFIELD_BIT(i)) {
+      } else {
+         const VkClearValue *clear_value = &render_pass_info->clear_values[attachment_idx];
          const uint32_t accum_fmt_size =
             pvr_get_pbe_accum_format_size_in_bytes(image_view->vk.format);
 
@@ -827,7 +908,7 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
 
-   has_depth_load = false;
+   bool has_depth_load = false;
    for (uint32_t i = 0;
         i < ARRAY_SIZE(load_op->clears_loads_state.dest_vk_format);
         i++) {
@@ -848,43 +929,26 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
          break;
    }
 
-   has_depth_clear = load_op->clears_loads_state.depth_clear_to_reg != -1;
-
+   const bool has_depth_clear = load_op->clears_loads_state.depth_clear_to_reg != -1;
    assert(!(has_depth_clear && has_depth_load));
-
-   if (has_depth_load) {
-      const struct pvr_render_pass_attachment *attachment;
-      const struct pvr_image_view *image_view;
-
-      assert(load_op->subpass->depth_stencil_attachment !=
-             VK_ATTACHMENT_UNUSED);
-      assert(!load_op->is_hw_object);
-      attachment =
-         &pass->attachments[load_op->subpass->depth_stencil_attachment];
-
-      image_view = render_pass_info->attachments[attachment->index];
-
-      result = pvr_setup_texture_state_words(cmd_buffer->device,
-                                             &texture_states[texture_count],
-                                             image_view,
-                                             view_index);
-      if (result != VK_SUCCESS)
-         return result;
-
-      texture_count++;
-   } else if (has_depth_clear) {
-      const struct pvr_render_pass_attachment *attachment;
-      VkClearValue clear_value;
-
-      assert(load_op->subpass->depth_stencil_attachment !=
-             VK_ATTACHMENT_UNUSED);
-      attachment =
-         &pass->attachments[load_op->subpass->depth_stencil_attachment];
-
-      clear_value = render_pass_info->clear_values[attachment->index];
-
-      assert(next_clear_consts < ARRAY_SIZE(hw_clear_value));
-      hw_clear_value[next_clear_consts++] = fui(clear_value.depthStencil.depth);
+   if (has_depth_load || has_depth_clear) {
+      assert(!has_depth_load || !load_op->is_hw_object);
+      const uint32_t ds = load_op->subpass->depth_stencil_attachment;
+      assert(ds != VK_ATTACHMENT_UNUSED);
+      const uint32_t index = pass->attachments[ds].index;
+      if (has_depth_load) {
+         result = pvr_setup_texture_state_words(cmd_buffer->device,
+                                                &texture_states[texture_count],
+                                                render_pass_info->attachments[index],
+                                                view_index);
+         if (result != VK_SUCCESS)
+            return result;
+         texture_count++;
+      } else {
+         assert(next_clear_consts < ARRAY_SIZE(hw_clear_value));
+         hw_clear_value[next_clear_consts++] =
+            fui(render_pass_info->clear_values[index].depthStencil.depth);
+      }
    }
 
    buffer_size = next_clear_consts * sizeof(hw_clear_value[0]);
@@ -895,10 +959,10 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
       texture_count * sizeof(struct pvr_combined_image_sampler_descriptor);
 
    unsigned tile_buffer_offset = buffer_size;
-   buffer_size += load_op->num_tile_buffers * sizeof(uint64_t);
+   buffer_size += load_op->program.num_tile_buffers * sizeof(uint64_t);
 
    assert(!(buffer_size % sizeof(uint32_t)));
-   assert(buffer_size / sizeof(uint32_t) == load_op->shareds_count);
+   assert(buffer_size / sizeof(uint32_t) == load_op->program.shareds_count);
 
    result =
       pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
@@ -922,7 +986,7 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
       &device->tile_buffer_state;
 
    uint32_t *tile_buffers = (uint32_t *)&buffer[tile_buffer_offset];
-   for (unsigned u = 0; u < load_op->num_tile_buffers; ++u) {
+   for (unsigned u = 0; u < load_op->program.num_tile_buffers; ++u) {
       assert(u < tile_buffer_state->buffer_count);
       uint64_t tile_buffer_addr =
          tile_buffer_state->buffers[u]->vma->dev_addr.addr;
@@ -936,20 +1000,22 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
-static VkResult pvr_load_op_pds_data_create_and_upload(
-   struct pvr_cmd_buffer *cmd_buffer,
-   const struct pvr_load_op *load_op,
-   pvr_dev_addr_t constants_addr,
-   struct pvr_pds_upload *const pds_upload_out)
+static VkResult
+pvr_load_op_data_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
+                                   const struct pvr_load_op *load_op,
+                                   uint32_t view_index,
+                                   struct pvr_pds_upload *const pds_upload_out)
 {
-   struct pvr_device *device = cmd_buffer->device;
-   pdsc_program *texture_uniform =
-      device->pdsc_precomp_programs.texture_uniform;
-   VkResult result;
+   pvr_dev_addr_t constants_addr;
+   VkResult result = pvr_load_op_constants_create_and_upload(cmd_buffer, load_op,
+                                                             view_index, &constants_addr);
+   if (result != VK_SUCCESS)
+      return result;
 
+   pdsc_program *texture_uniform = cmd_buffer->device->pdsc_precomp_programs.texture_uniform;
    struct pdsc_texture_uniform_arguments args = {
       .buffer_addr = constants_addr.addr,
-      .buffer_count = load_op->shareds_count,
+      .buffer_count = load_op->program.shareds_count,
    };
 
    result = pvr_cmd_buffer_upload_pds_data(
@@ -958,39 +1024,12 @@ static VkResult pvr_load_op_pds_data_create_and_upload(
       pdsc_program_data_size(texture_uniform) / sizeof(uint32_t),
       1,
       pds_upload_out);
-   if (result != VK_SUCCESS) {
+   if (result != VK_SUCCESS)
       return result;
-   }
 
    uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload_out->pvr_bo);
    pdsc_patch_texture_uniform(texture_uniform, &args, pds_data);
    return VK_SUCCESS;
-}
-
-/* FIXME: Should this function be specific to the HW background object, in
- * which case its name should be changed, or should it have the load op
- * structure passed in?
- */
-static VkResult
-pvr_load_op_data_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
-                                   const struct pvr_load_op *load_op,
-                                   uint32_t view_index,
-                                   struct pvr_pds_upload *const pds_upload_out)
-{
-   pvr_dev_addr_t constants_addr;
-   VkResult result;
-
-   result = pvr_load_op_constants_create_and_upload(cmd_buffer,
-                                                    load_op,
-                                                    view_index,
-                                                    &constants_addr);
-   if (result != VK_SUCCESS)
-      return result;
-
-   return pvr_load_op_pds_data_create_and_upload(cmd_buffer,
-                                                 load_op,
-                                                 constants_addr,
-                                                 pds_upload_out);
 }
 
 static void pvr_pds_bgnd_pack_state(
@@ -1000,7 +1039,7 @@ static void pvr_pds_bgnd_pack_state(
    uint64_t pds_reg_values[static const ROGUE_NUM_CR_PDS_BGRND_WORDS])
 {
    pvr_csb_pack (&pds_reg_values[0], CR_PDS_BGRND0_BASE, value) {
-      value.shader_addr = PVR_DEV_ADDR(load_op->pds_frag_prog.data_offset);
+      value.shader_addr = PVR_DEV_ADDR(load_op->program.pds_frag_prog.data_offset);
       value.texunicode_addr =
          PVR_DEV_ADDR(cmd_buffer->device->pdsc_precomp_programs
                          .texture_uniform_code.code_offset);
@@ -1012,42 +1051,15 @@ static void pvr_pds_bgnd_pack_state(
 
    pvr_csb_pack (&pds_reg_values[2], CR_PDS_BGRND3_SIZEINFO, value) {
       value.usc_sharedsize =
-         DIV_ROUND_UP(load_op->const_shareds_count,
+         DIV_ROUND_UP(load_op->program.shareds_count,
                       ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
       value.pds_texturestatesize = DIV_ROUND_UP(
          load_op_program->data_size,
          ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE);
       value.pds_tempsize =
-         DIV_ROUND_UP(MAX2(load_op->temps_count, 1),
+         DIV_ROUND_UP(MAX2(load_op->program.temps_count, 1),
                       ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
    }
-}
-
-static inline VkResult pvr_load_op_state_data_create_and_upload_for_view(
-   struct pvr_cmd_buffer *cmd_buffer,
-   const struct pvr_load_op *load_op,
-   uint32_t view_index,
-   uint64_t pds_reg_values[static const ROGUE_NUM_CR_PDS_BGRND_WORDS])
-{
-   struct pvr_pds_upload load_op_program;
-   VkResult result;
-
-   /* FIXME: Should we free the PDS pixel event data or let it be freed
-    * when the pool gets emptied?
-    */
-   result = pvr_load_op_data_create_and_upload(cmd_buffer,
-                                               load_op,
-                                               view_index,
-                                               &load_op_program);
-   if (result != VK_SUCCESS)
-      return result;
-
-   pvr_pds_bgnd_pack_state(cmd_buffer,
-                           load_op,
-                           &load_op_program,
-                           pds_reg_values);
-
-   return VK_SUCCESS;
 }
 
 static VkResult pvr_load_op_state_data_create_and_upload(
@@ -1057,27 +1069,25 @@ static VkResult pvr_load_op_state_data_create_and_upload(
 {
    for (uint32_t i = 0; i < load_op_state->load_op_count; i++) {
       const struct pvr_load_op *load_op = &load_op_state->load_ops[i];
-      uint32_t view_index = load_op->view_indices[0];
-      uint64_t *pds_reg_values;
-      VkResult result;
-
-      pds_reg_values = view_state->view[view_index].pds_bgnd_reg_values;
-      result =
-         pvr_load_op_state_data_create_and_upload_for_view(cmd_buffer,
-                                                           load_op,
-                                                           view_index,
-                                                           pds_reg_values);
+      struct pvr_load_op variant;
+      VkResult result =
+         pvr_load_op_select_bound_program(cmd_buffer, &load_op, &variant);
       if (result != VK_SUCCESS)
          return result;
 
-      pds_reg_values = view_state->view[view_index].pr_pds_bgnd_reg_values;
-      result =
-         pvr_load_op_state_data_create_and_upload_for_view(cmd_buffer,
-                                                           load_op,
-                                                           view_index,
-                                                           pds_reg_values);
-      if (result != VK_SUCCESS)
-         return result;
+      u_foreach_bit (view_index, load_op->view_mask) {
+         uint64_t *normal = view_state->view[view_index].pds_bgnd_reg_values;
+         struct pvr_pds_upload program;
+
+         result = pvr_load_op_data_create_and_upload(cmd_buffer,
+                                                     load_op,
+                                                     view_index,
+                                                     &program);
+         if (result != VK_SUCCESS)
+            return result;
+
+         pvr_pds_bgnd_pack_state(cmd_buffer, load_op, &program, normal);
+      }
    }
 
    return VK_SUCCESS;
@@ -1227,7 +1237,7 @@ static void pvr_setup_pbe_state(
 
    if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
        iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D)
-      render_params.slice = iview->vk.base_array_layer + view_index;
+      render_params.slice = iview->vk.base_array_layer;
    else
       render_params.slice = iview->vk.storage.z_slice_offset;
 
@@ -1510,6 +1520,7 @@ struct pvr_emit_state {
    unsigned long layer_size[PVR_MAX_COLOR_ATTACHMENTS];
 
    uint32_t emit_count;
+   uint32_t pbe_3d_slice_mrt_mask;
 };
 
 static void
@@ -1523,11 +1534,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
 
    if (hw_render->eot_surface_count == 0) {
       emit_state->emit_count = 1;
-      pvr_csb_pack (&emit_state->pbe_cs_words[0][1],
-                    PBESTATE_STATE_WORD1,
-                    state) {
-         state.emptytile = true;
-      }
+      pvr_arch_pbe_pack_empty_state(emit_state->pbe_cs_words[0]);
       return;
    }
 
@@ -1536,6 +1543,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                  "The loop below needs adjusting.");
 
    emit_state->emit_count = 0;
+   emit_state->pbe_3d_slice_mrt_mask = 0;
    for (uint32_t resource_type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
         resource_type <= USC_MRT_RESOURCE_TYPE_MEMORY;
         resource_type++) {
@@ -1553,15 +1561,6 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             continue;
 
          const struct pvr_image *image = pvr_image_view_get_image(iview);
-
-         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
-             rstate->layers > 1 &&
-             image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) {
-            const struct pvr_image_plane *plane =
-               pvr_plane_from_aspect_const(image, iview->vk.aspects);
-
-            emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
-         }
 
          if (surface->need_resolve) {
             const struct pvr_image_view *resolve_src =
@@ -1581,6 +1580,24 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
 
          assert(emit_state->emit_count < ARRAY_SIZE(emit_state->pbe_cs_words));
          assert(emit_state->emit_count < ARRAY_SIZE(emit_state->pbe_reg_words));
+
+         /* A resolve handled as a transfer has not consumed a PBE slot. */
+         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
+             rstate->layers > 1 &&
+             image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) {
+            const struct pvr_image_plane *plane =
+               pvr_plane_from_aspect_const(image, iview->vk.aspects);
+
+            emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
+         } else {
+            emit_state->layer_size[emit_state->emit_count] = 0;
+         }
+
+         if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+             iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) {
+            emit_state->pbe_3d_slice_mrt_mask |=
+               BITFIELD_BIT(emit_state->emit_count);
+         }
 
          emit_state->tile_buffer_ids[emit_state->emit_count] =
             mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY
@@ -1652,6 +1669,16 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
     * time.
     */
    job->view_state.view_index = 0;
+   job->pbe_3d_slice_mrt_mask = 0;
+
+   result = pvr_arch_render_state_ensure_spm(
+      cmd_buffer->device,
+      rstate,
+      hw_render,
+      sub_cmd->barrier_store || hw_render->requires_frag_pr,
+      sub_cmd->barrier_load);
+   if (result != VK_SUCCESS)
+      return result;
 
    if (sub_cmd->barrier_store) {
       /* Store to the SPM scratch buffer. */
@@ -1680,8 +1707,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          spm_eot_state->pixel_event_program_data_offset;
       job->view_state.force_pds_pixel_event_data_offset_zero = true;
    } else {
+      const unsigned pixel_output_width =
+         pvr_get_pixel_output_width(hw_render, dev_info);
       struct pvr_pds_upload pds_pixel_event_program;
       struct pvr_emit_state emit_state = { 0 };
+
       memset(emit_state.tile_buffer_ids,
              ~0,
              sizeof(emit_state.tile_buffer_ids));
@@ -1693,29 +1723,55 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                               view_idx,
                               &emit_state);
 
-         unsigned pixel_output_width =
-            pvr_get_pixel_output_width(hw_render, dev_info);
+         if (hw_render->eot_surface_count == 0 && hw_render->pbe_emits == 0 &&
+             !hw_render->multiview_enabled && hw_render->view_mask == 1 &&
+             rstate->layers == 1 &&
+             hw_render->sample_count == VK_SAMPLE_COUNT_1_BIT &&
+             hw_render->tile_buffers_count == 0 &&
+             !hw_render->requires_frag_pr && !sub_cmd->barrier_store &&
+             !sub_cmd->barrier_load &&
+             !cmd_buffer->state.current_sub_cmd->is_suspend &&
+             !cmd_buffer->state.current_sub_cmd->is_resume &&
+             !sub_cmd->geom_only && !sub_cmd->view_index_wanted &&
+             hw_render->depth_resolve_mode == VK_RESOLVE_MODE_NONE &&
+             hw_render->stencil_resolve_mode == VK_RESOLVE_MODE_NONE &&
+             cmd_buffer->device->empty_eot.pds.pvr_bo) {
+#ifndef NDEBUG
+            uint32_t words[PVR_STATE_PBE_DWORDS] = { 0 };
+            const struct pvr_emit_state zero = { 0 };
+            pvr_arch_pbe_pack_empty_state(words);
+            assert(emit_state.emit_count == 1);
+            assert(!memcmp(words, emit_state.pbe_cs_words[0], sizeof(words)));
+            assert(emit_state.layer_size[0] == 0);
+            assert(emit_state.tile_buffer_ids[0] == ~0u);
+            assert(emit_state.pbe_3d_slice_mrt_mask == 0);
+            assert(!memcmp(emit_state.pbe_reg_words, zero.pbe_reg_words,
+                           sizeof(zero.pbe_reg_words)));
+#endif
+            job->view_state.view[view_idx].pds_pixel_event_data_offset =
+               cmd_buffer->device->empty_eot.pds.data_offset;
+         } else {
+            result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
+               cmd_buffer,
+               emit_state.emit_count,
+               emit_state.pbe_cs_words[0],
+               emit_state.tile_buffer_ids,
+               emit_state.layer_size,
+               pixel_output_width,
+               &pds_pixel_event_program);
+            if (result != VK_SUCCESS)
+               return result;
 
-         result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
-            cmd_buffer,
-            emit_state.emit_count,
-            emit_state.pbe_cs_words[0],
-            emit_state.tile_buffer_ids,
-            emit_state.layer_size,
-            pixel_output_width,
-            &pds_pixel_event_program);
-         if (result != VK_SUCCESS)
-            return result;
-
-         /* Configure the job view state */
-         job->view_state.view[view_idx].pds_pixel_event_data_offset =
-            pds_pixel_event_program.data_offset;
+            job->view_state.view[view_idx].pds_pixel_event_data_offset =
+               pds_pixel_event_program.data_offset;
+         }
       }
 
       job->z_only_render = !hw_render->eot_surface_count &&
                            !sub_cmd->frag_has_side_effects &&
                            !sub_cmd->has_depth_feedback;
 
+      job->pbe_3d_slice_mrt_mask = emit_state.pbe_3d_slice_mrt_mask;
       memcpy(job->pbe_reg_words,
              emit_state.pbe_reg_words,
              sizeof(job->pbe_reg_words));
@@ -1730,13 +1786,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       STATIC_ASSERT(ARRAY_SIZE(job->view_state.view[0].pds_bgnd_reg_values) ==
                     ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
       typed_memcpy(job->view_state.view[0].pds_bgnd_reg_values,
-                   spm_bgobj_state->pds_reg_values,
-                   ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
-
-      STATIC_ASSERT(
-         ARRAY_SIZE(job->view_state.view[0].pr_pds_bgnd_reg_values) ==
-         ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
-      typed_memcpy(job->view_state.view[0].pr_pds_bgnd_reg_values,
                    spm_bgobj_state->pds_reg_values,
                    ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
 
@@ -1762,9 +1811,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    }
 
    if (!hw_render->requires_frag_pr) {
-      memcpy(job->pr_pbe_reg_words,
-             job->pbe_reg_words,
-             sizeof(job->pbe_reg_words));
       job->view_state.use_pds_pixel_event_data_offset = true;
    } else {
       memcpy(job->pr_pbe_reg_words,
@@ -2676,6 +2722,9 @@ void pvr_arch_reset_graphics_dirty_state(struct pvr_cmd_buffer *const cmd_buffer
 
    cmd_buffer->depth_bias_valid = false;
    cmd_buffer->pds_coeff_depth_bias_valid = false;
+   cmd_buffer->state.fragment_pds.shader = NULL;
+   cmd_buffer->state.fragment_meta.valid = false;
+   cmd_buffer->state.fragment_descriptor.valid = false;
 
    if (start_geom) {
       /*
@@ -2729,6 +2778,11 @@ void pvr_arch_reset_graphics_dirty_state(struct pvr_cmd_buffer *const cmd_buffer
 
    cmd_buffer->state.dirty.vertex_bindings = true;
    cmd_buffer->state.dirty.gfx_pipeline_binding = true;
+   cmd_buffer->state.dirty.gfx_desc_dirty = true;
+   BITSET_ZERO(cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY].epoch_defined);
+   cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY].last_layout = VK_NULL_HANDLE;
+   BITSET_ZERO(cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_FRAGMENT].epoch_defined);
+   cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_FRAGMENT].last_layout = VK_NULL_HANDLE;
 
    BITSET_SET(dynamic_state->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
    BITSET_SET(dynamic_state->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
@@ -2842,6 +2896,8 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                state->render_pass_info.hw_render->multiview_enabled;
             sub_cmd->gfx.hw_render_idx = 0;
             sub_cmd->gfx.dr_info = state->render_pass_info.dr_info;
+            pvr_dynamic_render_info_ref(sub_cmd->gfx.dr_info);
+            pvr_rstate_ref(sub_cmd->gfx.rstate);
          } else {
             sub_cmd->gfx.hw_render_idx =
                state->render_pass_info.current_hw_subpass;
@@ -2884,6 +2940,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    case PVR_SUB_CMD_TYPE_TRANSFER:
       sub_cmd->transfer.transfer_cmds = &sub_cmd->transfer.transfer_cmds_priv;
       list_inithead(sub_cmd->transfer.transfer_cmds);
+      list_inithead(&sub_cmd->transfer.batches);
       break;
 
    case PVR_SUB_CMD_TYPE_EVENT:
@@ -2947,7 +3004,9 @@ static void pvr_cmd_bind_graphics_pipeline(
    struct pvr_cmd_buffer *const cmd_buffer)
 {
    cmd_buffer->state.gfx_pipeline = gfx_pipeline;
+   cmd_buffer->state.native_fs = NULL;
    cmd_buffer->state.dirty.gfx_pipeline_binding = true;
+   cmd_buffer->state.dirty.gfx_desc_dirty = true;
 
    vk_cmd_set_dynamic_graphics_state(&cmd_buffer->vk,
                                      &gfx_pipeline->dynamic_state);
@@ -2962,11 +3021,17 @@ void PVR_PER_ARCH(CmdBindPipeline)(VkCommandBuffer commandBuffer,
 
    switch (pipelineBindPoint) {
    case VK_PIPELINE_BIND_POINT_COMPUTE:
+      pvr_reset_push_const_epoch(
+         &cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_COMPUTE]);
       pvr_cmd_bind_compute_pipeline(to_pvr_compute_pipeline(pipeline),
                                     cmd_buffer);
       break;
 
    case VK_PIPELINE_BIND_POINT_GRAPHICS:
+      pvr_reset_push_const_epoch(
+         &cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY]);
+      pvr_reset_push_const_epoch(
+         &cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_FRAGMENT]);
       pvr_cmd_bind_graphics_pipeline(to_pvr_graphics_pipeline(pipeline),
                                      cmd_buffer);
       break;
@@ -3189,6 +3254,10 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
                   pBindDescriptorSetsInfo->layout);
    unsigned dyn_off = 0;
    const bool has_dyn_offs = pBindDescriptorSetsInfo->dynamicOffsetCount > 0;
+   const struct pvr_graphics_pipeline *gfx_pipeline =
+      cmd_buffer->state.gfx_pipeline;
+   bool force_gfx = has_dyn_offs || !gfx_pipeline ||
+                    gfx_pipeline->base.layout != pipeline_layout;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -3207,6 +3276,17 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
          vk_to_pvr_descriptor_set_layout(
             pipeline_layout->set_layouts[desc_set]);
 
+      /* A set shared across binding slots (or bind points) can be mutated
+       * through another binding, especially by dynamic offsets.
+       */
+      for (unsigned i = 0; i < PVR_MAX_DESCRIPTOR_SETS; i++) {
+         if ((i != desc_set && graphics_desc_state->sets[i] == set) ||
+             compute_desc_state->sets[i] == set)
+            force_gfx = true;
+      }
+      if (set_layout->dynamic_buffer_count)
+         force_gfx = true;
+
       for (unsigned u = 0; u < set_layout->dynamic_buffer_count; ++u) {
          set->dynamic_buffers[u].offset =
             has_dyn_offs ? pBindDescriptorSetsInfo->pDynamicOffsets[dyn_off++]
@@ -3214,6 +3294,7 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
       }
 
       if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+         cmd_buffer->state.gfx_changed_set_mask |= BITFIELD_BIT(desc_set);
          if (graphics_desc_state->sets[desc_set] != set) {
             graphics_desc_state->sets[desc_set] = set;
             graphics_desc_state->dirty_sets |= BITFIELD_BIT(desc_set);
@@ -3230,7 +3311,8 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
 
    assert(dyn_off == pBindDescriptorSetsInfo->dynamicOffsetCount);
 
-   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+   if (force_gfx && (pBindDescriptorSetsInfo->stageFlags &
+                     VK_SHADER_STAGE_ALL_GRAPHICS))
       cmd_buffer->state.dirty.gfx_desc_dirty = true;
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
@@ -3255,13 +3337,21 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(pvr_buffer, buffer, pBuffers[i]);
-      const uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
+      const VkDeviceSize offset = pOffsets[i];
+      const VkDeviceSize size = vk_buffer_range(&buffer->vk,
+                                                offset,
+                                                pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+      struct pvr_vertex_binding *binding = &vb[firstBinding + i];
+      if (binding->buffer == buffer && binding->offset == offset &&
+          binding->size == size)
+         continue;
 
-      vb[firstBinding + i] = (struct pvr_vertex_binding){
+      *binding = (struct pvr_vertex_binding){
          .buffer = buffer,
-         .offset = pOffsets[i],
-         .size = vk_buffer_range(&buffer->vk, pOffsets[i], size),
+         .offset = offset,
+         .size = size,
       };
+      cmd_buffer->state.dirty.vertex_bindings = true;
    }
 
    if (pStrides != NULL) {
@@ -3270,8 +3360,6 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
                                         bindingCount,
                                         pStrides);
    }
-
-   cmd_buffer->state.dirty.vertex_bindings = true;
 }
 
 void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
@@ -3299,11 +3387,40 @@ void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
 }
 
 static void update_push_constants(struct pvr_push_constants *push_consts,
+                                  VkPipelineLayout layout,
                                   uint32_t offset,
                                   uint32_t size,
                                   const void *data)
 {
+   const bool aligned = (offset % 4 == 0) && (size % 4 == 0) &&
+                        (offset + size <= PVR_MAX_PUSH_CONSTANTS_SIZE);
+   const uint32_t first_dw = offset / 4;
+   const uint32_t end_dw = (offset + size) / 4;
+
+   if (aligned && layout != VK_NULL_HANDLE &&
+       layout == push_consts->last_layout &&
+       offset + size <= push_consts->bytes_updated) {
+      bool all_defined = true;
+      for (uint32_t dw = first_dw; dw < end_dw; dw++) {
+         if (!BITSET_TEST(push_consts->epoch_defined, dw)) {
+            all_defined = false;
+            break;
+         }
+      }
+      if (all_defined && memcmp(&push_consts->data[offset], data, size) == 0)
+         return;
+   }
+
+   if (layout != push_consts->last_layout) {
+      pvr_reset_push_const_epoch(push_consts);
+      push_consts->last_layout = layout;
+   }
+
    memcpy(&push_consts->data[offset], data, size);
+   if (aligned && layout != VK_NULL_HANDLE) {
+      for (uint32_t dw = first_dw; dw < end_dw; dw++)
+         BITSET_SET(push_consts->epoch_defined, dw);
+   }
    push_consts->bytes_updated = MAX2(push_consts->bytes_updated, offset + size);
    push_consts->dirty = true;
 }
@@ -3318,6 +3435,7 @@ void PVR_PER_ARCH(CmdPushConstants2KHR)(
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT) {
       update_push_constants(
          &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY],
+         pPushConstantsInfo->layout,
          pPushConstantsInfo->offset,
          pPushConstantsInfo->size,
          pPushConstantsInfo->pValues);
@@ -3325,6 +3443,7 @@ void PVR_PER_ARCH(CmdPushConstants2KHR)(
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT) {
       update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT],
+                            pPushConstantsInfo->layout,
                             pPushConstantsInfo->offset,
                             pPushConstantsInfo->size,
                             pPushConstantsInfo->pValues);
@@ -3332,6 +3451,7 @@ void PVR_PER_ARCH(CmdPushConstants2KHR)(
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE],
+                            pPushConstantsInfo->layout,
                             pPushConstantsInfo->offset,
                             pPushConstantsInfo->size,
                             pPushConstantsInfo->pValues);
@@ -3362,7 +3482,6 @@ pvr_cmd_buffer_attachments_alloc(struct pvr_cmd_buffer *cmd_buffer,
    /* Free any previously allocated attachments. */
    pvr_cmd_buffer_attachments_free(cmd_buffer);
 
-   state->render_pass_info.attachment_count = attachment_count;
    if (attachment_count == 0) {
       info->attachments = NULL;
       return VK_SUCCESS;
@@ -3375,10 +3494,12 @@ pvr_cmd_buffer_attachments_alloc(struct pvr_cmd_buffer *cmd_buffer,
                                  8,
                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (!info->attachments) {
+      info->attachment_count = 0;
       return vk_command_buffer_set_error(&cmd_buffer->vk,
                                          VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   info->attachment_count = attachment_count;
    return VK_SUCCESS;
 }
 
@@ -3425,12 +3546,14 @@ static inline VkResult pvr_render_targets_datasets_create(
    const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
    const uint32_t layers =
       PVR_HAS_FEATURE(dev_info, gs_rta_support) ? rstate->layers : 1;
+   struct pvr_rt_dataset *new_datasets[PVR_MAX_MULTIVIEW] = { 0 };
+   uint32_t new_mask = 0;
+   VkResult result = VK_SUCCESS;
 
    pthread_mutex_lock(&render_target->mutex);
 
    u_foreach_bit (view_idx, hw_render->view_mask) {
       struct pvr_rt_dataset *rt_dataset;
-      VkResult result;
 
       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
          continue;
@@ -3441,19 +3564,32 @@ static inline VkResult pvr_render_targets_datasets_create(
                                                      hw_render->sample_count,
                                                      layers,
                                                      &rt_dataset);
-      if (result != VK_SUCCESS) {
-         pvr_render_targets_datasets_destroy(render_target);
-         pthread_mutex_unlock(&render_target->mutex);
-         return result;
-      }
+      if (result != VK_SUCCESS)
+         goto err_rollback_new;
 
+      new_datasets[view_idx] = rt_dataset;
+      new_mask |= BITFIELD_BIT(view_idx);
+   }
+
+   /* Publish all newly created views atomically with respect to the lazy
+    * allocation mutex. Previously published views stay untouched on failure
+    * because recorded legacy framebuffer jobs may still reference them.
+    */
+   u_foreach_bit (view_idx, new_mask) {
+      render_target->rt_dataset[view_idx] = new_datasets[view_idx];
       render_target->valid_mask |= BITFIELD_BIT(view_idx);
-      render_target->rt_dataset[view_idx] = rt_dataset;
+      new_datasets[view_idx] = NULL;
    }
 
    pthread_mutex_unlock(&render_target->mutex);
-
    return VK_SUCCESS;
+
+err_rollback_new:
+   u_foreach_bit (view_idx, new_mask)
+      pvr_render_target_dataset_destroy(new_datasets[view_idx]);
+
+   pthread_mutex_unlock(&render_target->mutex);
+   return result;
 }
 
 static VkResult pvr_render_targets_dataset_init(
@@ -3500,29 +3636,18 @@ pvr_arch_get_hw_subpass(const struct pvr_render_pass *pass,
    return &pass->hw_setup->renders[map->render].subpasses[map->subpass];
 }
 
-static void
-pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
-                                             uint32_t layers,
-                                             uint32_t index,
-                                             bool is_depth_stencil,
-                                             uint32_t *index_list_clear_mask,
-                                             bool resume_render)
+static bool
+pvr_perform_start_of_render_attachment_clear(
+   struct pvr_cmd_buffer *cmd_buffer,
+   const struct pvr_renderpass_hwsetup_render *hw_render,
+   uint32_t index,
+   bool is_depth_stencil)
 {
    ASSERTED static const VkImageAspectFlags dsc_aspect_flags =
       VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT |
       VK_IMAGE_ASPECT_COLOR_BIT;
    struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
-   const struct pvr_render_pass *pass = info->pass;
-   const struct pvr_renderpass_hwsetup *hw_setup = pass ? pass->hw_setup : NULL;
-   const uint32_t hw_render_idx =
-      hw_setup ? hw_setup->subpass_map[info->subpass_idx].render : 0;
-   const struct pvr_renderpass_hwsetup_render *hw_render =
-      pvr_arch_pass_info_get_hw_render(info, hw_render_idx);
    VkImageAspectFlags image_aspect;
-   VkImageAspectFlags format_aspects;
-   const struct pvr_image *image;
-   struct pvr_image_view *iview;
-   VkFormat vk_format;
    uint32_t iview_idx;
 
    if (is_depth_stencil) {
@@ -3535,11 +3660,12 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
 
    assert(iview_idx != VK_ATTACHMENT_UNUSED);
 
-   iview = info->attachments[iview_idx];
-   image = pvr_image_view_get_image(iview);
-   vk_format = image->vk.format;
-
-   format_aspects = vk_format_aspects(vk_format);
+   const struct pvr_image_view *iview = info->attachments[iview_idx];
+   /* A color attachment may be a view of one plane; the render sees COLOR,
+    * not the backing image's PLANE_n aspects. */
+   const VkFormat format = is_depth_stencil ?
+      pvr_image_view_get_image(iview)->vk.format : iview->vk.format;
+   const VkImageAspectFlags format_aspects = vk_format_aspects(format);
    image_aspect = format_aspects;
 
    if (is_depth_stencil) {
@@ -3549,11 +3675,11 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
          image_aspect &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
       if (hw_render->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR)
          image_aspect &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
-      if (image_aspect == VK_IMAGE_ASPECT_NONE)
-         return;
    } else if (hw_render->color_init[index].op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
-      return;
+      return false;
    }
+   if (image_aspect == VK_IMAGE_ASPECT_NONE)
+      return false;
 
    /* FIXME: It would be nice if this function and pvr_sub_cmd_gfx_job_init()
     * were doing the same check (even if it's just an assert) to determine if a
@@ -3566,39 +3692,26 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
     * tiles, so make the depth/stencil clear explicit there (same static clear
     * draw used for non-tile-aligned render areas).
     */
-   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1 &&
+   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) &&
+       info->rstate->layers == 1 &&
        !(is_depth_stencil &&
          PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
-                         explicit_ds_clear_draw))) {
-      return;
-   }
+                         explicit_ds_clear_draw)))
+      return false;
 
    assert((format_aspects & ~dsc_aspect_flags) == 0);
-
-   if (image_aspect != VK_IMAGE_ASPECT_NONE && !resume_render) {
-      VkClearAttachment clear_attachment = {
-         .aspectMask = image_aspect,
-         .colorAttachment = index,
-         .clearValue = info->clear_values[iview_idx],
-      };
-      VkClearRect rect = {
-         .rect = info->render_area,
-         .baseArrayLayer = 0,
-         /* TODO:
-          *
-          * Verify where layers should come from, info->framebuffer
-          * vs layers (function argument). Aren't they the same?
-          * If they are, drop the argument altogether.
-          */
-         .layerCount = info->rstate->layers,
-      };
-
-      assert(iview_idx < info->clear_value_count);
-
-      pvr_clear_attachments_render_init(cmd_buffer, &clear_attachment, &rect);
-
-      *index_list_clear_mask |= (1 << index);
-   }
+   assert(iview_idx < info->clear_value_count);
+   const VkClearAttachment clear_attachment = {
+      .aspectMask = image_aspect,
+      .colorAttachment = index,
+      .clearValue = info->clear_values[iview_idx],
+   };
+   const VkClearRect rect = {
+      .rect = info->render_area,
+      .layerCount = info->rstate->layers,
+   };
+   pvr_clear_attachments_render_init(cmd_buffer, &clear_attachment, &rect);
+   return true;
 }
 
 static void
@@ -3606,54 +3719,26 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
                                    bool resume_render)
 {
    struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
-   const struct pvr_renderpass_hwsetup_render *hw_render;
-   const struct pvr_render_pass *pass = info->pass;
+   const unsigned render = info->pass ?
+      info->pass->hw_setup->subpass_map[info->subpass_idx].render : 0;
+   const struct pvr_renderpass_hwsetup_render *hw_render =
+      pvr_arch_pass_info_get_hw_render(info, render);
+   unsigned explicit_color_clears = 0;
 
-   if (pass) {
-      const struct pvr_renderpass_hwsetup *hw_setup = pass->hw_setup;
-
-      hw_render =
-         &hw_setup->renders[hw_setup->subpass_map[info->subpass_idx].render];
-   } else {
-      hw_render = pvr_arch_pass_info_get_hw_render(info, 0);
+   if (!resume_render) {
+      for (uint32_t i = 0; i < hw_render->color_init_count; i++)
+         explicit_color_clears +=
+            pvr_perform_start_of_render_attachment_clear(cmd_buffer, hw_render,
+                                                         i, false);
    }
 
-   /* Mask of attachment clears using index lists instead of background object
-    * to clear.
-    */
-   uint32_t index_list_clear_mask = 0;
+   /* A color load or a clear not drawn explicitly requires the background
+    * object even on empty tiles. */
+   info->enable_bg_tag = hw_render->color_init_count != 0;
+   info->process_empty_tiles = explicit_color_clears != hw_render->color_init_count;
 
-   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
-      pvr_perform_start_of_render_attachment_clear(cmd_buffer,
-                                                   info->rstate->layers,
-                                                   i,
-                                                   false,
-                                                   &index_list_clear_mask,
-                                                   resume_render);
-   }
-
-   info->enable_bg_tag = !!hw_render->color_init_count;
-
-   /* If we're not using index list for all clears/loads then we need to run
-    * the background object on empty tiles.
-    */
-   if (hw_render->color_init_count &&
-       index_list_clear_mask != ((1u << hw_render->color_init_count) - 1u)) {
-      info->process_empty_tiles = true;
-   } else {
-      info->process_empty_tiles = false;
-   }
-
-   if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
-      uint32_t ds_index_list = 0;
-
-      pvr_perform_start_of_render_attachment_clear(cmd_buffer,
-                                                   info->rstate->layers,
-                                                   0,
-                                                   true,
-                                                   &ds_index_list,
-                                                   resume_render);
-   }
+   if (!resume_render && hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED)
+      pvr_perform_start_of_render_attachment_clear(cmd_buffer, hw_render, 0, true);
 }
 
 static void pvr_stash_depth_format(struct pvr_cmd_buffer_state *state,
@@ -3719,7 +3804,6 @@ pvr_cmd_buffer_clear_values_alloc(struct pvr_cmd_buffer *cmd_buffer,
    /* Free any previously allocated clear values. */
    pvr_cmd_buffer_clear_values_free(cmd_buffer);
 
-   state->render_pass_info.clear_value_count = clear_value_count;
    if (!clear_value_count) {
       state->render_pass_info.clear_values = NULL;
       return VK_SUCCESS;
@@ -3734,10 +3818,12 @@ pvr_cmd_buffer_clear_values_alloc(struct pvr_cmd_buffer *cmd_buffer,
                 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
    if (!state->render_pass_info.clear_values) {
+      state->render_pass_info.clear_value_count = 0;
       return vk_command_buffer_set_error(&cmd_buffer->vk,
                                          VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   state->render_pass_info.clear_value_count = clear_value_count;
    return VK_SUCCESS;
 }
 
@@ -3795,34 +3881,26 @@ static void pvr_emit_clear_words(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_device *device = cmd_buffer->device;
    struct pvr_csb *csb = &sub_cmd->control_stream;
-   uint32_t vdm_state_size_in_dw;
-   const uint32_t *vdm_state;
    uint32_t *stream;
-
-   vdm_state_size_in_dw =
-      pvr_clear_vdm_state_get_size_in_dw(&device->pdevice->dev_info, 1);
 
    pvr_csb_set_relocation_mark(csb);
 
-   stream = pvr_arch_csb_alloc_dwords(csb, vdm_state_size_in_dw);
+   stream = pvr_arch_csb_alloc_dwords(csb, PVR_CLEAR_SINGLE_LAYER_VDM_DWORDS);
    if (!stream) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, csb->status);
       return;
    }
 
-   if (pvr_is_large_clear_required(cmd_buffer))
-      vdm_state = device->static_clear_state->large_clear_vdm_words;
-   else
-      vdm_state = device->static_clear_state->vdm_words;
-
-   memcpy(stream, vdm_state, PVR_DW_TO_BYTES(vdm_state_size_in_dw));
+   pvr_copy_static_clear_vdm(device->static_clear_state,
+                              pvr_is_large_clear_required(cmd_buffer),
+                              stream);
 
    pvr_csb_clear_relocation_mark(csb);
 }
 
 static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
                                               struct pvr_sub_cmd_gfx *sub_cmd,
-                                              struct pvr_load_op *load_op,
+                                              const struct pvr_load_op *load_op,
                                               uint32_t view_index,
                                               uint32_t isp_userpass)
 {
@@ -3850,7 +3928,7 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_SHADERBASE],
                  TA_STATE_PDS_SHADERBASE,
                  shaderbase) {
-      shaderbase.addr = PVR_DEV_ADDR(load_op->pds_frag_prog.data_offset);
+      shaderbase.addr = PVR_DEV_ADDR(load_op->program.pds_frag_prog.data_offset);
    }
 
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_TEXUNICODEBASE],
@@ -3871,7 +3949,7 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
          ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEXTURESTATESIZE_UNIT_SIZE);
 
       sizeinfo1.pds_tempsize =
-         DIV_ROUND_UP(load_op->temps_count,
+         DIV_ROUND_UP(load_op->program.temps_count,
                       ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEMPSIZE_UNIT_SIZE);
    }
 
@@ -3879,7 +3957,7 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
                  TA_STATE_PDS_SIZEINFO2,
                  sizeinfo2) {
       sizeinfo2.usc_sharedsize =
-         DIV_ROUND_UP(load_op->const_shareds_count,
+         DIV_ROUND_UP(load_op->program.shareds_count,
                       ROGUE_TA_STATE_PDS_SIZEINFO2_USC_SHAREDSIZE_UNIT_SIZE);
    }
 
@@ -3906,14 +3984,18 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
 
 static VkResult pvr_cs_write_load_op(struct pvr_cmd_buffer *cmd_buffer,
                                      struct pvr_sub_cmd_gfx *sub_cmd,
-                                     struct pvr_load_op *load_op,
+                                     const struct pvr_load_op *load_op,
                                      uint32_t isp_userpass)
 {
-   assert(load_op->view_count);
+   assert(load_op->view_mask);
 
-   for (uint32_t i = 0; i < load_op->view_count; i++) {
-      const uint32_t view_index = load_op->view_indices[i];
-      VkResult result;
+   struct pvr_load_op variant;
+   VkResult result =
+      pvr_load_op_select_bound_program(cmd_buffer, &load_op, &variant);
+   if (result != VK_SUCCESS)
+      return result;
+
+   u_foreach_bit (view_index, load_op->view_mask) {
 
       result = pvr_cs_write_load_op_for_view(cmd_buffer,
                                              sub_cmd,
@@ -4248,103 +4330,81 @@ pvr_can_pbe_resolve_attachment(const struct pvr_device_info *dev_info,
    return pvr_arch_format_is_pbe_downscalable(dev_info, vk_format);
 }
 
-static void pvr_dynamic_rendering_output_attachments_cleanup(
-   const struct pvr_device *device,
-   const VkAllocationCallbacks *const allocator,
-   struct pvr_dynamic_render_info *dr_info)
+static struct pvr_render_pass_attachment *
+pvr_dynamic_attachment(struct pvr_dynamic_render_info *info, uint32_t index,
+                       VkFormat format, uint32_t samples)
 {
-   if (!dr_info)
-      return;
-
-   pvr_arch_mrt_load_op_state_cleanup(device,
-                                      allocator,
-                                      dr_info->hw_render.load_op_state);
-
-   pvr_arch_destroy_mrt_setup(device, &dr_info->hw_render.eot_setup);
-   pvr_arch_destroy_mrt_setup(device, &dr_info->hw_render.init_setup);
-   pvr_arch_destroy_mrt_setup(device, dr_info->mrt_setup);
-
-   vk_free2(&device->vk.alloc, allocator, dr_info->hw_render.eot_surfaces);
-   vk_free2(&device->vk.alloc, allocator, dr_info->hw_render.color_init);
-   vk_free2(&device->vk.alloc, allocator, dr_info->color_attachments);
+   struct pvr_render_pass_attachment *attachment = &info->attachments[index];
+   attachment->index = index;
+   attachment->vk_format = format;
+   attachment->sample_count = samples;
+   attachment->resolve_target = VK_ATTACHMENT_UNUSED;
+   attachment->load_op = attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   attachment->store_op = attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   return attachment;
 }
 
-static VkResult pvr_dynamic_rendering_output_attachments_setup(
+static const struct pvr_image *
+pvr_dynamic_bind_attachment(struct pvr_render_pass_info *info, uint32_t index,
+                            struct pvr_image_view *view)
+{
+   const struct pvr_image *image = pvr_image_view_get_image(view);
+   info->attachments[index] = view;
+   info->rstate->height = MIN2(info->rstate->height, image->vk.extent.height);
+   info->rstate->width = MIN2(info->rstate->width, image->vk.extent.width);
+   return image;
+}
+
+static VkResult
+pvr_dynamic_render_expand_mrts(struct pvr_device *device,
+                              struct pvr_dynamic_render_info *info,
+                              uint32_t mrt_count, const VkFormat *formats,
+                              const uint32_t *map)
+{
+   struct usc_mrt_setup packed;
+   VkResult result = pvr_arch_init_usc_mrt_setup(device, mrt_count, formats, &packed);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_arch_mrt_setup_expand(device, info->mrt_setup, &packed,
+                                      info->color_attachment_count, map);
+   pvr_arch_destroy_mrt_setup(device, &packed);
+   return result;
+}
+
+static VkResult pvr_dynamic_rendering_plan_colors(
    struct pvr_cmd_buffer *cmd_buffer,
    const VkRenderingInfo *pRenderingInfo,
    struct pvr_dynamic_render_info *dr_info,
-   uint32_t *attach_idx)
+   uint32_t color_mask,
+   const uint32_t *mrt_attachment_map)
 {
-   VkFormat attachment_formats[pRenderingInfo->colorAttachmentCount];
-   uint32_t mrt_attachment_map[pRenderingInfo->colorAttachmentCount];
-   uint32_t mrt_count = 0, eot_mrt_count = 0, eot_mrt_idx = 0,
-            eot_surface_idx = 0, color_idx = 0, pbe_emits = 0,
-            init_setup_idx = 0;
-   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkFormat attachment_formats[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t init_slots = 0, store_slots = 0, resolve_slots = 0;
+   struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   struct pvr_renderpass_hwsetup_render *hw = &dr_info->hw_render;
    struct pvr_device *device = cmd_buffer->device;
-   struct usc_mrt_setup mrt_setup;
+   STATIC_ASSERT(PVR_MAX_COLOR_ATTACHMENTS <= 32);
    VkResult result;
 
-   dr_info->color_attachment_count = pRenderingInfo->colorAttachmentCount;
-
-   if (dr_info->color_attachment_count) {
-      const uint32_t size =
-         sizeof(*dr_info->color_attachments) * dr_info->color_attachment_count;
-
-      dr_info->color_attachments = vk_zalloc(&device->vk.alloc,
-                                             size,
-                                             8,
-                                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!dr_info->color_attachments) {
-         return vk_command_buffer_set_error(&cmd_buffer->vk,
-                                            VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
-      uint32_t cur_attach_idx = *attach_idx;
-      struct pvr_render_pass_attachment *attachment =
-         &dr_info->attachments[cur_attach_idx];
+   u_foreach_bit(i, color_mask) {
       const VkRenderingAttachmentInfo *attachment_info =
          &pRenderingInfo->pColorAttachments[i];
-      const struct pvr_image *image;
-      struct pvr_image_view *iview;
+      const struct pvr_color_attachment_output_map *slot = &dr_info->color_attachments[i];
+      struct pvr_image_view *iview = pvr_image_view_from_handle(
+         attachment_info->imageView ? attachment_info->imageView :
+                                      attachment_info->resolveImageView);
+      const uint32_t cur_attach_idx = slot->index_color;
+      const struct pvr_image *image = pvr_dynamic_bind_attachment(info, cur_attach_idx, iview);
+      struct pvr_render_pass_attachment *attachment =
+         pvr_dynamic_attachment(dr_info, cur_attach_idx, iview->vk.view_format,
+                                image->vk.samples);
+      attachment_formats[mrt_attachment_map[i]] = attachment->vk_format;
 
-      /* Start off clean */
-      dr_info->color_attachments[i].index_color = VK_ATTACHMENT_UNUSED;
-      dr_info->color_attachments[i].index_resolve = VK_ATTACHMENT_UNUSED;
-      attachment_formats[mrt_count] = VK_FORMAT_UNDEFINED;
-      mrt_attachment_map[i] = VK_ATTACHMENT_UNUSED;
-
-      if (attachment_info->imageView)
-         iview = pvr_image_view_from_handle(attachment_info->imageView);
-      else if (attachment_info->resolveImageView)
-         iview = pvr_image_view_from_handle(attachment_info->resolveImageView);
-      else
-         continue;
-
-      /* We have an output color attachment */
-      image = pvr_image_view_get_image(iview);
-
-      state->render_pass_info.attachments[cur_attach_idx] = iview;
-      state->render_pass_info.rstate->height =
-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
-      state->render_pass_info.rstate->width =
-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
-
-      mrt_attachment_map[i] = mrt_count;
-      attachment_formats[mrt_count++] = iview->vk.view_format;
-
-      attachment->index = cur_attach_idx;
-      attachment->vk_format = iview->vk.view_format;
-      attachment->sample_count = image->vk.samples;
-      attachment->resolve_target = VK_ATTACHMENT_UNUSED;
       attachment->load_op = attachment_info->loadOp;
       attachment->store_op = attachment_info->storeOp;
-      attachment->resolve_mode = attachment_info->resolveMode;
-      attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
+      attachment->resolve_mode = slot->index_resolve != VK_ATTACHMENT_UNUSED ?
+                                 attachment_info->resolveMode : VK_RESOLVE_MODE_NONE;
       attachment->need_eot = true;
       /* TODO: verify logic for is_pbe_downscalable */
       attachment->is_pbe_downscalable = pvr_can_pbe_resolve_attachment(
@@ -4352,299 +4412,249 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          iview->vk.view_format,
          attachment_info->resolveMode);
 
-      dr_info->color_attachments[i].index_color = cur_attach_idx;
-      dr_info->hw_render.sample_count =
-         MAX2(dr_info->hw_render.sample_count, attachment->sample_count);
+      hw->sample_count = MAX2(hw->sample_count, attachment->sample_count);
 
-      *attach_idx += 1;
-
-      if (attachment->resolve_mode &&
-          cur_attach_idx < dr_info->attachment_count) {
-         const uint32_t resolve_attach_idx = *attach_idx;
-         struct pvr_render_pass_attachment *resolve_attach =
-            &dr_info->attachments[resolve_attach_idx];
+      if (attachment->resolve_mode) {
+         const uint32_t resolve_attach_idx = slot->index_resolve;
          struct pvr_image_view *resolve_iview =
             pvr_image_view_from_handle(attachment_info->resolveImageView);
-
-         assert(resolve_iview &&
-                resolve_attach_idx <= dr_info->attachment_count);
-
-         state->render_pass_info.attachments[resolve_attach_idx] =
-            resolve_iview;
+         assert(resolve_iview && resolve_attach_idx < dr_info->attachment_count);
+         info->attachments[resolve_attach_idx] = resolve_iview;
+         pvr_dynamic_attachment(dr_info, resolve_attach_idx,
+                                resolve_iview->vk.view_format, image->vk.samples);
 
          attachment->resolve_target = resolve_attach_idx;
+         hw->has_side_effects = true;
+         hw->requires_frag_pr = true;
 
-         dr_info->color_attachments[i].index_resolve = resolve_attach_idx;
-         dr_info->hw_render.has_side_effects = true;
-         dr_info->hw_render.requires_frag_pr = true;
-         dr_info->hw_render.eot_surface_count++;
-
-         resolve_attach->sample_count = image->vk.samples;
-         resolve_attach->index = resolve_attach_idx;
-         resolve_attach->vk_format = resolve_iview->vk.view_format;
-         resolve_attach->load_op = resolve_attach->stencil_load_op =
-            VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-         resolve_attach->store_op = resolve_attach->stencil_store_op =
-            VK_ATTACHMENT_STORE_OP_DONT_CARE;
-         resolve_attach->resolve_mode = resolve_attach->stencil_resolve_mode =
-            VK_RESOLVE_MODE_NONE;
-         resolve_attach->resolve_target = VK_ATTACHMENT_UNUSED;
-
-         /* If resolving with a tranfer, then always store the source */
+         /* If resolving with a transfer, always store the source. */
          if (!attachment->is_pbe_downscalable)
             attachment->store_op = VK_ATTACHMENT_STORE_OP_STORE;
-
-         *attach_idx += 1;
       }
 
-      if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         VkClearColorValue *clear_value =
-            &state->render_pass_info.clear_values[cur_attach_idx].color;
-
-         *clear_value = attachment_info->clearValue.color;
-
-         if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE)
-            dr_info->hw_render.has_side_effects = true;
+      const bool store = attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE;
+      const bool clear = attachment->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+      if (clear) {
+         info->clear_values[cur_attach_idx].color = attachment_info->clearValue.color;
+         hw->has_side_effects |= store;
       }
 
-      if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-         dr_info->hw_render.color_init_count++;
-      }
-
-      if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE)
-         dr_info->hw_render.eot_surface_count++;
+      if (clear || attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+         init_slots |= BITFIELD_BIT(i);
+      if (store)
+         store_slots |= BITFIELD_BIT(i);
       else
-         dr_info->hw_render.requires_frag_pr = true;
-
-      if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
-          attachment->resolve_mode) {
-         eot_mrt_count++;
-      }
+         hw->requires_frag_pr = true;
+      if (attachment->resolve_mode)
+         resolve_slots |= BITFIELD_BIT(i);
    }
 
-   if (dr_info->hw_render.color_init_count) {
-      const uint32_t size = dr_info->hw_render.color_init_count *
-                            sizeof(*dr_info->hw_render.color_init);
-
-      dr_info->hw_render.color_init =
-         vk_zalloc(&device->vk.alloc,
-                   size,
-                   8,
-                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!dr_info->hw_render.color_init) {
-         result = vk_command_buffer_set_error(&cmd_buffer->vk,
-                                              VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto err_free_color_attachments;
-      }
-   }
-
-   if (dr_info->hw_render.eot_surface_count) {
-      const uint32_t size = dr_info->hw_render.eot_surface_count *
-                            sizeof(*dr_info->hw_render.eot_surfaces);
-
-      dr_info->hw_render.eot_surfaces =
-         vk_zalloc(&device->vk.alloc,
-                   size,
-                   8,
-                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!dr_info->hw_render.eot_surfaces) {
-         result = vk_command_buffer_set_error(&cmd_buffer->vk,
-                                              VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto err_free_hw_render_color_init;
-      }
-   }
-
-   result = pvr_arch_init_usc_mrt_setup(device,
-                                        mrt_count,
-                                        attachment_formats,
-                                        &mrt_setup);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_free_hw_render_eot_surface;
-   }
-
-   dr_info->hw_render.tile_buffers_count = mrt_setup.num_tile_buffers;
-   dr_info->hw_render.output_regs_count = mrt_setup.num_output_regs;
-
-   result =
-      pvr_arch_mrt_setup_partial_init(cmd_buffer->device,
-                                      dr_info->mrt_setup,
-                                      pRenderingInfo->colorAttachmentCount,
-                                      dr_info->hw_render.output_regs_count,
-                                      dr_info->hw_render.tile_buffers_count);
-   if (result != VK_SUCCESS) {
-      pvr_arch_destroy_mrt_setup(device, &mrt_setup);
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_free_hw_render_eot_surface;
-   }
-
-   /* We fully initialised only a mrt_count number of render targets,
-    * now scatter gather them over the whole number of attachments.
-    * This is necessary because render targets are attachment-indexed
-    * throughout the driver.
+   /* The packed color-init plan is shared with the load-op compiler; holes
+    * and attachments that don't load or clear have no entries.
     */
-   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
-      if (mrt_attachment_map[i] != VK_ATTACHMENT_UNUSED) {
-         memcpy(&dr_info->mrt_setup->mrt_resources[i],
-                &mrt_setup.mrt_resources[mrt_attachment_map[i]],
-                sizeof(mrt_setup.mrt_resources[0]));
-      }
+   hw->color_init_count = util_bitcount(init_slots);
+   hw->eot_surface_count = util_bitcount(store_slots) + util_bitcount(resolve_slots);
+   if (hw->color_init_count) {
+      hw->color_init = vk_zalloc(&device->vk.alloc,
+                                hw->color_init_count * sizeof(*hw->color_init),
+                                8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!hw->color_init)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   result =
-      pvr_arch_mrt_setup_partial_init(cmd_buffer->device,
-                                      &dr_info->hw_render.init_setup,
-                                      dr_info->hw_render.color_init_count,
-                                      dr_info->hw_render.output_regs_count,
-                                      dr_info->hw_render.tile_buffers_count);
-   if (result != VK_SUCCESS) {
-      pvr_arch_destroy_mrt_setup(device, &mrt_setup);
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_finish_mrt_setup;
+   if (hw->eot_surface_count) {
+      hw->eot_surfaces = vk_zalloc(&device->vk.alloc,
+                                   hw->eot_surface_count * sizeof(*hw->eot_surfaces),
+                                   8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!hw->eot_surfaces)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   result =
-      pvr_arch_mrt_setup_partial_init(cmd_buffer->device,
-                                      &dr_info->hw_render.eot_setup,
-                                      eot_mrt_count,
-                                      dr_info->hw_render.output_regs_count,
-                                      dr_info->hw_render.tile_buffers_count);
-   if (result != VK_SUCCESS) {
-      pvr_arch_destroy_mrt_setup(device, &mrt_setup);
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_finish_mrt_init_setup;
+   result = pvr_dynamic_render_expand_mrts(device, dr_info, util_bitcount(color_mask),
+                                          attachment_formats, mrt_attachment_map);
+   if (result != VK_SUCCESS)
+      return result;
+
+   hw->tile_buffers_count = dr_info->mrt_setup->num_tile_buffers;
+   hw->output_regs_count = dr_info->mrt_setup->num_output_regs;
+   result = pvr_arch_mrt_setup_partial_init(device, &hw->init_setup,
+                                           hw->color_init_count,
+                                           hw->output_regs_count,
+                                           hw->tile_buffers_count);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const uint32_t eot_slots = store_slots | resolve_slots;
+   result = pvr_arch_mrt_setup_partial_init(device, &hw->eot_setup,
+                                           util_bitcount(eot_slots),
+                                           hw->output_regs_count,
+                                           hw->tile_buffers_count);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const struct usc_mrt_resource *mrts = dr_info->mrt_setup->mrt_resources;
+   uint32_t init_idx = 0;
+   u_foreach_bit (slot, init_slots) {
+      const uint32_t i = dr_info->color_attachments[slot].index_color;
+      hw->color_init[init_idx] = (struct pvr_renderpass_colorinit){
+         .index = i,
+         .op = dr_info->attachments[i].load_op,
+      };
+      hw->init_setup.mrt_resources[init_idx++] = mrts[slot];
    }
 
-   for (uint32_t i = 0; i < dr_info->attachment_count; i++) {
-      struct pvr_render_pass_attachment *attachment = &dr_info->attachments[i];
-      bool need_eot_setup = false;
+   uint32_t mrt_idx = 0, surface_idx = 0, pbe_emits = 0;
+   u_foreach_bit (slot, eot_slots) {
+      const uint32_t i = dr_info->color_attachments[slot].index_color;
+      const struct pvr_render_pass_attachment *attachment = &dr_info->attachments[i];
+      hw->eot_setup.mrt_resources[mrt_idx] = mrts[slot];
 
-      if (!attachment->need_eot)
-         continue;
-
-      if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-         dr_info->hw_render.color_init[init_setup_idx].index = i;
-         dr_info->hw_render.color_init[init_setup_idx].op = attachment->load_op;
-         dr_info->hw_render.init_setup.mrt_resources[init_setup_idx] =
-            mrt_setup.mrt_resources[color_idx];
-         init_setup_idx++;
-      }
-
-      if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
-          (attachment->resolve_mode && !attachment->is_pbe_downscalable)) {
-         struct pvr_renderpass_hwsetup_eot_surface *surface =
-            &dr_info->hw_render.eot_surfaces[eot_surface_idx];
-
-         surface->src_attachment_idx = VK_ATTACHMENT_UNUSED;
-         surface->resolve_type = PVR_RESOLVE_TYPE_INVALID;
-         surface->mrt_idx = eot_mrt_idx;
-         surface->attachment_idx = i;
-
-         need_eot_setup = true;
-         eot_surface_idx++;
+      if (store_slots & BITFIELD_BIT(slot)) {
+         hw->eot_surfaces[surface_idx++] = (struct pvr_renderpass_hwsetup_eot_surface){
+            .src_attachment_idx = VK_ATTACHMENT_UNUSED,
+            .resolve_type = PVR_RESOLVE_TYPE_INVALID,
+            .mrt_idx = mrt_idx,
+            .attachment_idx = i,
+         };
          pbe_emits++;
       }
 
-      if (attachment->resolve_mode) {
-         struct pvr_renderpass_hwsetup_eot_surface *surface =
-            &dr_info->hw_render.eot_surfaces[eot_surface_idx]; /* next surface
-                                                                */
-
-         surface->src_attachment_idx = i;
-         surface->mrt_idx = eot_mrt_idx;
-         surface->need_resolve = true;
-         surface->attachment_idx = attachment->resolve_target;
-
-         if ((attachment->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
-              attachment->store_op == VK_ATTACHMENT_STORE_OP_NONE) &&
-             attachment->is_pbe_downscalable) {
-            surface->resolve_type = PVR_RESOLVE_TYPE_PBE;
+      if (resolve_slots & BITFIELD_BIT(slot)) {
+         enum pvr_resolve_type resolve_type = PVR_RESOLVE_TYPE_INVALID;
+         if (!attachment->is_pbe_downscalable) {
+            resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
+         } else if (attachment->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+                    attachment->store_op == VK_ATTACHMENT_STORE_OP_NONE) {
+            resolve_type = PVR_RESOLVE_TYPE_PBE;
             pbe_emits++;
-         } else if (!attachment->is_pbe_downscalable) {
-            surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
-         } else {
-            surface->resolve_type = PVR_RESOLVE_TYPE_INVALID;
          }
 
-         need_eot_setup = true;
-         eot_surface_idx++;
+         hw->eot_surfaces[surface_idx++] = (struct pvr_renderpass_hwsetup_eot_surface){
+            .src_attachment_idx = i,
+            .mrt_idx = mrt_idx,
+            .need_resolve = true,
+            .attachment_idx = attachment->resolve_target,
+            .resolve_type = resolve_type,
+         };
       }
-
-      if (need_eot_setup) {
-         dr_info->hw_render.eot_setup.mrt_resources[eot_mrt_idx++] =
-            mrt_setup.mrt_resources[color_idx];
-      }
-
-      color_idx++;
+      mrt_idx++;
    }
 
-   assert(dr_info->hw_render.eot_surface_count == eot_surface_idx);
+   assert(hw->eot_surface_count == surface_idx);
    assert(pbe_emits <= PVR_MAX_COLOR_ATTACHMENTS);
 
-   for (uint32_t i = 0; i < eot_surface_idx; i++) {
-      struct pvr_renderpass_hwsetup_eot_surface *surface =
-         &dr_info->hw_render.eot_surfaces[i];
-      struct pvr_render_pass_attachment *attachment;
-
-      if (!surface->need_resolve ||
-          surface->resolve_type != PVR_RESOLVE_TYPE_INVALID) {
+   /* Resolves that also store the source compete for the remaining emits. */
+   for (uint32_t i = 0; i < surface_idx; i++) {
+      struct pvr_renderpass_hwsetup_eot_surface *surface = &hw->eot_surfaces[i];
+      if (!surface->need_resolve || surface->resolve_type != PVR_RESOLVE_TYPE_INVALID)
          continue;
-      }
 
-      assert(surface->src_attachment_idx != VK_ATTACHMENT_UNUSED);
-
-      attachment = &dr_info->attachments[surface->src_attachment_idx];
-      if (attachment->resolve_mode) {
-         if (pbe_emits < PVR_MAX_COLOR_ATTACHMENTS) {
-            surface->resolve_type = PVR_RESOLVE_TYPE_PBE;
-            pbe_emits++;
-         } else {
-            surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
-         }
+      if (pbe_emits < PVR_MAX_COLOR_ATTACHMENTS) {
+         surface->resolve_type = PVR_RESOLVE_TYPE_PBE;
+         pbe_emits++;
+      } else {
+         surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
       }
    }
 
-   dr_info->hw_render.pbe_emits = pbe_emits;
-
-   pvr_arch_destroy_mrt_setup(device, &mrt_setup);
-
+   hw->pbe_emits = pbe_emits;
    return VK_SUCCESS;
+}
 
-err_finish_mrt_init_setup:
-   pvr_arch_destroy_mrt_setup(device, &dr_info->hw_render.init_setup);
+static struct pvr_dynamic_render_info *
+pvr_dynamic_render_info_alloc(const VkAllocationCallbacks *alloc,
+                              uint32_t attachment_count,
+                              uint32_t color_attachment_count)
+{
+   /* These tables live exactly as long as dr_info, including when secondary
+    * command buffers share it. The render state has a separate lifetime.
+    */
+   VK_MULTIALLOC(ma);
+   VK_MULTIALLOC_DECL(&ma, struct pvr_dynamic_render_info, dr_info, 1);
+   VK_MULTIALLOC_DECL(&ma, struct usc_mrt_setup, mrt_setup, 1);
+   VK_MULTIALLOC_DECL(&ma, struct pvr_render_pass_attachment, attachments,
+                      attachment_count);
+   VK_MULTIALLOC_DECL(&ma, struct pvr_color_attachment_output_map, colors,
+                      color_attachment_count);
+   if (!vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
+      return NULL;
 
-err_finish_mrt_setup:
-   pvr_arch_destroy_mrt_setup(device, dr_info->mrt_setup);
+   dr_info->ref_count = 1;
+   dr_info->mrt_setup = mrt_setup;
+   dr_info->attachment_count = attachment_count;
+   dr_info->attachments = attachments;
+   dr_info->color_attachment_count = color_attachment_count;
+   dr_info->color_attachments = colors;
+   return dr_info;
+}
 
-err_free_hw_render_eot_surface:
-   vk_free(&device->vk.alloc, dr_info->hw_render.eot_surfaces);
+/* The immutable input to slot assignment. Primary recording fills the slots
+ * with views and owns a render state; inheritance fills only format metadata.
+ */
+struct pvr_dynamic_layout {
+   uint32_t color_mask, mrt_count, color_attachments;
+   uint32_t color_count, view_mask, samples;
+   bool ds, ds_resolve;
+   struct pvr_color_attachment_output_map slots[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t mrt_map[PVR_MAX_COLOR_ATTACHMENTS];
+};
 
-err_free_hw_render_color_init:
-   vk_free(&device->vk.alloc, dr_info->hw_render.color_init);
+static void
+pvr_dynamic_layout_slot(struct pvr_dynamic_layout *layout, uint32_t i,
+                        bool color, bool resolve)
+{
+   const uint32_t first_color = layout->ds + layout->ds_resolve;
+   struct pvr_color_attachment_output_map *slot = &layout->slots[i];
+   slot->index_color = color ? first_color + layout->color_attachments++ :
+                               VK_ATTACHMENT_UNUSED;
+   slot->index_resolve = resolve ? first_color + layout->color_attachments++ :
+                                   VK_ATTACHMENT_UNUSED;
+   layout->mrt_map[i] = color ? layout->mrt_count++ : VK_ATTACHMENT_UNUSED;
+   if (color)
+      layout->color_mask |= BITFIELD_BIT(i);
+}
 
-err_free_color_attachments:
-   vk_free(&device->vk.alloc, dr_info->color_attachments);
+static struct pvr_dynamic_render_info *
+pvr_dynamic_render_info_build(const VkAllocationCallbacks *alloc,
+                              const struct pvr_dynamic_layout *layout)
+{
+   const unsigned attachment_count = layout->ds + layout->ds_resolve +
+                                     layout->color_attachments;
+   struct pvr_dynamic_render_info *info =
+      pvr_dynamic_render_info_alloc(alloc, attachment_count, layout->color_count);
+   if (!info)
+      return NULL;
 
-   return result;
+   info->hw_render = (struct pvr_renderpass_hwsetup_render){
+      .ds_attach_idx = layout->ds ? 0 : VK_ATTACHMENT_UNUSED,
+      .ds_attach_resolve_idx = layout->ds_resolve ? 1 : VK_ATTACHMENT_UNUSED,
+      .depth_init = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .stencil_init = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .multiview_enabled = !!layout->view_mask,
+      .view_mask = MAX2(1, layout->view_mask),
+      .sample_count = layout->samples,
+   };
+   if (layout->color_count) {
+      memcpy(info->color_attachments, layout->slots,
+             layout->color_count * sizeof(*layout->slots));
+   }
+   return info;
 }
 
 static void
 pvr_dynamic_render_info_destroy(const struct pvr_device *device,
-                                struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_dynamic_render_info *dr_info)
 {
-   pvr_dynamic_rendering_output_attachments_cleanup(device,
-                                                    &device->vk.alloc,
-                                                    dr_info);
+   if (!dr_info)
+      return;
 
-   pvr_cmd_buffer_clear_values_free(cmd_buffer);
-   pvr_cmd_buffer_attachments_free(cmd_buffer);
-
-   if (dr_info)
-      vk_free(&device->vk.alloc, dr_info->attachments);
-
+   struct pvr_renderpass_hwsetup_render *hw = &dr_info->hw_render;
+   pvr_arch_mrt_load_op_state_cleanup(device, hw->load_op_state);
+   pvr_arch_destroy_mrt_setup(device, &hw->eot_setup);
+   pvr_arch_destroy_mrt_setup(device, &hw->init_setup);
+   pvr_arch_destroy_mrt_setup(device, dr_info->mrt_setup);
+   vk_free(&device->vk.alloc, hw->eot_surfaces);
+   vk_free(&device->vk.alloc, hw->color_init);
    vk_free(&device->vk.alloc, dr_info);
 }
 
@@ -4653,51 +4663,35 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
                                const VkRenderingInfo *pRenderingInfo,
                                struct pvr_dynamic_render_info **dr_info_out)
 {
-   const bool has_stencil_resolve_iview =
-      pRenderingInfo->pStencilAttachment &&
-      pRenderingInfo->pStencilAttachment->resolveMode &&
-      pRenderingInfo->pStencilAttachment->resolveImageView;
-   const bool has_depth_resolve_iview =
-      pRenderingInfo->pDepthAttachment &&
-      pRenderingInfo->pDepthAttachment->resolveMode &&
-      pRenderingInfo->pDepthAttachment->resolveImageView;
-   const bool has_stencil_iview = pRenderingInfo->pStencilAttachment &&
-                                  pRenderingInfo->pStencilAttachment->imageView;
-   const bool has_depth_iview = pRenderingInfo->pDepthAttachment &&
-                                pRenderingInfo->pDepthAttachment->imageView;
+   const VkRenderingAttachmentInfo *depth = pRenderingInfo->pDepthAttachment;
+   const VkRenderingAttachmentInfo *stencil = pRenderingInfo->pStencilAttachment;
+   const bool has_depth = depth && depth->imageView;
+   const bool has_stencil = stencil && stencil->imageView;
+   const bool depth_resolve = depth && depth->resolveMode && depth->resolveImageView;
+   const bool stencil_resolve = stencil && stencil->resolveMode && stencil->resolveImageView;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_device *device = cmd_buffer->device;
    struct pvr_dynamic_render_info *dr_info;
    struct pvr_render_state *rstate;
-   struct usc_mrt_setup *mrt_setup;
-   uint32_t attach_idx = 0;
    VkResult result;
+   struct pvr_dynamic_layout layout = {
+      .color_count = pRenderingInfo->colorAttachmentCount,
+      .view_mask = pRenderingInfo->viewMask,
+      .samples = 1,
+      .ds = has_depth || has_stencil,
+      .ds_resolve = (has_depth && depth_resolve) || (has_stencil && stencil_resolve),
+   };
+   for (uint32_t i = 0; i < layout.color_count; i++) {
+      const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
+      const bool resolve = a->resolveMode && a->resolveImageView;
+      pvr_dynamic_layout_slot(&layout, i, a->imageView || resolve, resolve);
+   }
 
-   VK_MULTIALLOC(ma);
-   vk_multialloc_add(&ma, &dr_info, __typeof__(*dr_info), 1);
-   vk_multialloc_add(&ma, &mrt_setup, __typeof__(*mrt_setup), 1);
-   if (!vk_multialloc_zalloc(&ma,
-                             &device->vk.alloc,
-                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
+   dr_info = pvr_dynamic_render_info_build(&device->vk.alloc, &layout);
+   if (!dr_info) {
       return vk_command_buffer_set_error(&cmd_buffer->vk,
                                          VK_ERROR_OUT_OF_HOST_MEMORY);
    }
-
-   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
-      const VkRenderingAttachmentInfo *attachment_info =
-         &pRenderingInfo->pColorAttachments[i];
-
-      if (attachment_info->imageView)
-         dr_info->attachment_count++;
-
-      if (attachment_info->resolveMode && attachment_info->resolveImageView)
-         dr_info->attachment_count++;
-   }
-
-   dr_info->attachment_count += has_depth_iview || has_stencil_iview;
-   dr_info->attachment_count += has_depth_resolve_iview ||
-                                has_stencil_resolve_iview;
-   dr_info->mrt_setup = mrt_setup;
 
    rstate = vk_zalloc(&device->vk.alloc,
                       sizeof(*rstate),
@@ -4719,22 +4713,11 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
    state->render_pass_info.rstate = rstate;
 
    if (dr_info->attachment_count) {
-      dr_info->attachments =
-         vk_zalloc(&device->vk.alloc,
-                   sizeof(*dr_info->attachments) * dr_info->attachment_count,
-                   8,
-                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!dr_info->attachments) {
-         result = vk_command_buffer_set_error(&cmd_buffer->vk,
-                                              VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto err_free_rstate;
-      }
-
       result = pvr_cmd_buffer_attachments_alloc(cmd_buffer,
                                                 dr_info->attachment_count);
       if (result != VK_SUCCESS) {
          result = vk_command_buffer_set_error(&cmd_buffer->vk, result);
-         goto err_free_dr_info_attachments;
+         goto err_free_rstate;
       }
 
       result = pvr_cmd_buffer_clear_values_alloc(cmd_buffer,
@@ -4748,67 +4731,28 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
       pvr_cmd_buffer_attachments_free(cmd_buffer);
    }
 
-   dr_info->hw_render = (struct pvr_renderpass_hwsetup_render){
-      .ds_attach_resolve_idx = VK_ATTACHMENT_UNUSED,
-      .ds_attach_idx = VK_ATTACHMENT_UNUSED,
-      .depth_init = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-      .stencil_init = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-      .multiview_enabled = !!pRenderingInfo->viewMask,
-      .view_mask = MAX2(1, pRenderingInfo->viewMask),
-      .sample_count = 1,
-   };
-
-   if (has_depth_iview || has_stencil_iview) {
+   if (layout.ds) {
+      uint32_t attach_idx = dr_info->hw_render.ds_attach_idx;
+      struct pvr_image_view *iview = pvr_image_view_from_handle(
+         has_stencil ? stencil->imageView : depth->imageView);
+      const struct pvr_image *image =
+         pvr_dynamic_bind_attachment(&state->render_pass_info, attach_idx, iview);
+      /* Use the view's format, independent of the selected aspects. */
       struct pvr_render_pass_attachment *ds_attach =
-         &dr_info->attachments[attach_idx];
-      VkClearDepthStencilValue *clear_value;
-      const struct pvr_image *image;
-      struct pvr_image_view *iview;
-
-      ds_attach->index = attach_idx;
-
-      ds_attach->load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      ds_attach->store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      if (has_depth_iview) {
-         iview = pvr_image_view_from_handle(
-            pRenderingInfo->pDepthAttachment->imageView);
-         ds_attach->is_depth = true;
-         ds_attach->load_op = pRenderingInfo->pDepthAttachment->loadOp;
-         ds_attach->store_op = pRenderingInfo->pDepthAttachment->storeOp;
-         ds_attach->resolve_mode =
-            pRenderingInfo->pDepthAttachment->resolveMode;
+         pvr_dynamic_attachment(dr_info, attach_idx, iview->vk.format, image->vk.samples);
+      ds_attach->is_depth = has_depth;
+      ds_attach->is_stencil = has_stencil;
+      if (has_depth) {
+         ds_attach->load_op = depth->loadOp;
+         ds_attach->store_op = depth->storeOp;
+         ds_attach->resolve_mode = depth->resolveMode;
+      }
+      if (has_stencil) {
+         ds_attach->stencil_load_op = stencil->loadOp;
+         ds_attach->stencil_store_op = stencil->storeOp;
+         ds_attach->stencil_resolve_mode = stencil->resolveMode;
       }
 
-      ds_attach->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      ds_attach->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      if (has_stencil_iview) {
-         iview = pvr_image_view_from_handle(
-            pRenderingInfo->pStencilAttachment->imageView);
-         ds_attach->is_stencil = true;
-         ds_attach->stencil_load_op =
-            pRenderingInfo->pStencilAttachment->loadOp;
-         ds_attach->stencil_store_op =
-            pRenderingInfo->pStencilAttachment->storeOp;
-         ds_attach->stencil_resolve_mode =
-            pRenderingInfo->pStencilAttachment->resolveMode;
-      }
-
-      image = pvr_image_view_get_image(iview);
-
-      /* Attachment operations use the image view's format, regardless of
-       * the aspect mask used when the view was created.
-       */
-      ds_attach->vk_format = iview->vk.format;
-      ds_attach->sample_count = image->vk.samples;
-      ds_attach->resolve_target = VK_ATTACHMENT_UNUSED;
-
-      state->render_pass_info.attachments[attach_idx] = iview;
-      state->render_pass_info.rstate->height =
-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
-      state->render_pass_info.rstate->width =
-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
-
-      dr_info->hw_render.ds_attach_idx = attach_idx;
       dr_info->hw_render.depth_init = ds_attach->load_op;
       dr_info->hw_render.depth_store = ds_attach->store_op ==
                                           VK_ATTACHMENT_STORE_OP_STORE ||
@@ -4825,90 +4769,54 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          MAX2(dr_info->hw_render.sample_count, ds_attach->sample_count);
       dr_info->hw_render.stencil_resolve_mode = ds_attach->stencil_resolve_mode;
 
-      clear_value =
+      VkClearDepthStencilValue *clear_value =
          &state->render_pass_info.clear_values[attach_idx].depthStencil;
 
       if (ds_attach->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         clear_value->depth =
-            pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+         clear_value->depth = depth->clearValue.depthStencil.depth;
          if (ds_attach->store_op == VK_ATTACHMENT_STORE_OP_STORE)
             dr_info->hw_render.has_side_effects = true;
       }
 
       if (ds_attach->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         clear_value->stencil =
-            pRenderingInfo->pStencilAttachment->clearValue.depthStencil.stencil;
+         clear_value->stencil = stencil->clearValue.depthStencil.stencil;
          if (ds_attach->stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE)
             dr_info->hw_render.has_side_effects = true;
       }
 
-      attach_idx++;
-
-      if (ds_attach->resolve_mode || ds_attach->stencil_resolve_mode) {
-         struct pvr_render_pass_attachment *resolve_ds_attach =
-            &dr_info->attachments[attach_idx];
-         struct pvr_image_view *resolve_iview;
-
-         ds_attach->resolve_target = attach_idx;
-
-         if (has_depth_resolve_iview) {
-            resolve_iview = pvr_image_view_from_handle(
-               pRenderingInfo->pDepthAttachment->resolveImageView);
-         } else if (has_stencil_resolve_iview) {
-            resolve_iview = pvr_image_view_from_handle(
-               pRenderingInfo->pStencilAttachment->resolveImageView);
-         } else {
-            UNREACHABLE("invalid image view for DS resolve attachment");
-         }
-
+      if (layout.ds_resolve) {
+         attach_idx = dr_info->hw_render.ds_attach_resolve_idx;
+         struct pvr_image_view *resolve_iview = pvr_image_view_from_handle(
+            has_depth && depth_resolve ? depth->resolveImageView : stencil->resolveImageView);
+         assert(iview->vk.format == resolve_iview->vk.format);
          state->render_pass_info.attachments[attach_idx] = resolve_iview;
 
-         dr_info->hw_render.ds_attach_resolve_idx = attach_idx;
+         ds_attach->resolve_target = attach_idx;
          dr_info->hw_render.has_side_effects = true;
-
-         assert(iview->vk.format == resolve_iview->vk.format);
-
-         resolve_ds_attach->vk_format = ds_attach->vk_format;
-         resolve_ds_attach->sample_count = 1;
-         resolve_ds_attach->index = attach_idx;
-         resolve_ds_attach->resolve_target = VK_ATTACHMENT_UNUSED;
+         struct pvr_render_pass_attachment *resolve_ds_attach =
+            pvr_dynamic_attachment(dr_info, attach_idx, ds_attach->vk_format, 1);
          resolve_ds_attach->is_stencil = ds_attach->is_stencil;
          resolve_ds_attach->store_op = ds_attach->store_op;
          resolve_ds_attach->stencil_store_op = ds_attach->stencil_store_op;
-         resolve_ds_attach->load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-         resolve_ds_attach->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
-         attach_idx++;
       }
    }
 
-   result = pvr_dynamic_rendering_output_attachments_setup(cmd_buffer,
-                                                           pRenderingInfo,
-                                                           dr_info,
-                                                           &attach_idx);
+   result = pvr_dynamic_rendering_plan_colors(cmd_buffer, pRenderingInfo,
+                                               dr_info, layout.color_mask, layout.mrt_map);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto err_free_cmd_buffer_clear_values;
    }
 
-   if (state->render_pass_info.rstate->height == UINT32_MAX) {
-      state->render_pass_info.rstate->height =
-         pRenderingInfo->renderArea.offset.y +
-         pRenderingInfo->renderArea.extent.height;
-   }
-
-   if (state->render_pass_info.rstate->width == UINT32_MAX) {
-      state->render_pass_info.rstate->width =
-         pRenderingInfo->renderArea.offset.x +
-         pRenderingInfo->renderArea.extent.width;
-   }
+   if (rstate->height == UINT32_MAX)
+      rstate->height = pRenderingInfo->renderArea.offset.y +
+                       pRenderingInfo->renderArea.extent.height;
+   if (rstate->width == UINT32_MAX)
+      rstate->width = pRenderingInfo->renderArea.offset.x +
+                      pRenderingInfo->renderArea.extent.width;
 
    *dr_info_out = dr_info;
-
-   /* FIXME: When adding support for caching rt datasets and render states,
-    * remove this and handle it with a proper hash table.
-    */
-   pvr_rstate_entry_add(device, rstate);
 
    return VK_SUCCESS;
 
@@ -4918,15 +4826,12 @@ err_free_cmd_buffer_clear_values:
 err_free_cmd_buffer_attachments:
    pvr_cmd_buffer_attachments_free(cmd_buffer);
 
-err_free_dr_info_attachments:
-   vk_free(&device->vk.alloc, dr_info->attachments);
-
 err_free_rstate:
+   state->render_pass_info.rstate = NULL;
    vk_free(&device->vk.alloc, rstate);
 
 err_free_dr_info:
-   vk_free(&device->vk.alloc, dr_info);
-
+   pvr_dynamic_render_info_destroy(device, dr_info);
    return result;
 }
 
@@ -4942,6 +4847,17 @@ static inline uint64_t pvr_render_pass_info_get_scratch_buffer_size(
       info->rstate->height);
 }
 
+static void
+pvr_reset_dynamic_render(struct pvr_render_pass_info *info)
+{
+   info->dr_info = NULL;
+   info->hw_render = NULL;
+   info->rstate = NULL;
+   info->dynamic_render = false;
+   info->suspend = false;
+   info->resume = false;
+}
+
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                      const VkRenderingInfo *pRenderingInfo)
 {
@@ -4949,7 +4865,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_device *const device = cmd_buffer->device;
    struct pvr_dynamic_render_info *dr_info = NULL;
-   struct pvr_sub_cmd_gfx *sub_cmd;
+   bool rstate_setup_done = false;
    bool resume, suspend;
    VkResult result;
 
@@ -4965,18 +4881,28 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       assert(state->current_sub_cmd->is_dynamic_render);
       assert(state->current_sub_cmd->is_suspend);
 
-      if (!suspend)
-         state->current_sub_cmd->is_suspend = false;
+      /* Keep the recorded render-instance logical suspension flag in sync
+       * with the active sub-command. A later internal split (query pool change
+       * or secondary execution) starts another graphics sub-command from
+       * render_pass_info, and must not inherit a stale suspending flag that
+       * suppresses fragment completion and leaves the submit chain open.
+       */
+      state->current_sub_cmd->is_suspend = suspend;
+      state->render_pass_info.suspend = suspend;
 
       return;
    }
 
+   pvr_reset_dynamic_render(&state->render_pass_info);
    result =
       pvr_dynamic_render_info_create(cmd_buffer, pRenderingInfo, &dr_info);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       return;
    }
+
+   struct pvr_render_state *rstate = state->render_pass_info.rstate;
+   assert(rstate);
 
    state->render_pass_info.dr_info = dr_info;
    state->render_pass_info.hw_render = &dr_info->hw_render;
@@ -4999,10 +4925,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       result = pvr_device_tile_buffer_ensure_cap(
          device,
          dr_info->hw_render.tile_buffers_count);
-      if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, result);
-         goto err_destroy_dynamic_render_info;
-      }
+      if (result != VK_SUCCESS)
+         goto err_abort_before_sub_cmd;
    }
 
    if (pRenderingInfo->pDepthAttachment &&
@@ -5024,54 +4948,62 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       state->render_pass_info.sample_count = dr_info->hw_render.sample_count;
    }
 
-   state->render_pass_info.rstate->layers =
-      !pRenderingInfo->viewMask ? pRenderingInfo->layerCount : 1;
-   state->render_pass_info.rstate->scratch_buffer_size =
+   rstate->layers = !pRenderingInfo->viewMask ? pRenderingInfo->layerCount : 1;
+   rstate->scratch_buffer_size =
       pvr_render_pass_info_get_scratch_buffer_size(device,
                                                    &state->render_pass_info);
 
    result = pvr_arch_render_state_setup(device,
                                         NULL,
-                                        state->render_pass_info.rstate,
+                                        rstate,
                                         1,
-                                        &dr_info->hw_render);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_cleanup_tile_buffers;
-   }
+                                        &dr_info->hw_render,
+                                        true);
+   if (result != VK_SUCCESS)
+      goto err_abort_before_sub_cmd;
+
+   pvr_rstate_entry_add(device, rstate);
+   rstate_setup_done = true;
 
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_cleanup_render_state;
-   }
+   if (result != VK_SUCCESS)
+      goto err_abort_before_sub_cmd;
 
-   sub_cmd = &state->current_sub_cmd->gfx;
-   sub_cmd->rstate = state->render_pass_info.rstate;
-   sub_cmd->dr_info = dr_info;
-   assert(sub_cmd->dr_info);
+   /* The graphics sub-command now owns references to the render instance.
+    * Drop the temporary references held by render_pass_info while keeping
+    * the pointers alive through the sub-command for the recording lifetime.
+    */
+   pvr_dynamic_render_info_unref(device, dr_info);
+   pvr_rstate_entry_release(device, rstate);
+
+   assert(state->current_sub_cmd->gfx.rstate == rstate);
+   assert(state->current_sub_cmd->gfx.dr_info == dr_info);
 
    result = pvr_arch_mrt_load_ops_setup(cmd_buffer,
-                                        &cmd_buffer->vk.pool->alloc,
                                         &dr_info->hw_render.load_op_state);
    if (result != VK_SUCCESS) {
+      /* The sub-command owns the render instance and will release it when the
+       * command buffer is reset or destroyed. Do not free it here.
+       */
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_cleanup_render_state;
+      return;
    }
 
    pvr_perform_start_of_render_clears(cmd_buffer, resume);
 
    return;
 
-err_cleanup_render_state:
-   pvr_render_state_cleanup(device, &device->vk.alloc, state->render_pass_info.rstate);
-
-err_cleanup_tile_buffers:
-   pvr_device_free_tile_buffer_state(device);
-
-err_destroy_dynamic_render_info:
-   pvr_dynamic_render_info_destroy(device, cmd_buffer, dr_info);
+err_abort_before_sub_cmd:
+   vk_command_buffer_set_error(&cmd_buffer->vk, result);
+   pvr_cmd_buffer_clear_values_free(cmd_buffer);
+   pvr_cmd_buffer_attachments_free(cmd_buffer);
+   pvr_dynamic_render_info_unref(device, dr_info);
+   if (rstate_setup_done)
+      pvr_rstate_entry_release(device, rstate);
+   else
+      vk_free(&device->vk.alloc, rstate);
+   pvr_reset_dynamic_render(&state->render_pass_info);
 }
 
 static VkResult
@@ -5104,12 +5036,12 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
    }
 
 exit_teardown_render:
-   state->render_pass_info.dynamic_render = false;
+   pvr_reset_dynamic_render(&state->render_pass_info);
    pvr_cmd_buffer_clear_values_free(cmd_buffer);
    pvr_cmd_buffer_attachments_free(cmd_buffer);
 }
 
-static void pvr_cmd_buffer_state_from_dynamic_inheritance(
+static VkResult pvr_cmd_buffer_state_from_dynamic_inheritance(
    struct pvr_cmd_buffer *cmd_buffer,
    const VkCommandBufferInheritanceRenderingInfo *inheritance_info)
 {
@@ -5117,58 +5049,24 @@ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
                             VK_FORMAT_UNDEFINED;
    const bool has_depth = inheritance_info->depthAttachmentFormat !=
                           VK_FORMAT_UNDEFINED;
-   VkFormat attachment_formats[inheritance_info->colorAttachmentCount];
-   uint32_t mrt_attachment_map[inheritance_info->colorAttachmentCount];
+   VkFormat attachment_formats[PVR_MAX_COLOR_ATTACHMENTS];
    struct pvr_device *const device = cmd_buffer->device;
-   struct pvr_dynamic_render_info *dr_info;
-   uint32_t attach_idx = 0, mrt_count = 0;
-   struct usc_mrt_setup mrt_setup, *setup;
-   VkResult result;
-
-   VK_MULTIALLOC(ma);
-   vk_multialloc_add(&ma, &dr_info, __typeof__(*dr_info), 1);
-   vk_multialloc_add(&ma, &setup, __typeof__(*setup), 1);
-   if (!vk_multialloc_zalloc(&ma,
-                             &device->vk.alloc,
-                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   struct pvr_dynamic_layout layout = {
+      .color_count = inheritance_info->colorAttachmentCount,
+      .view_mask = inheritance_info->viewMask,
+      .samples = inheritance_info->rasterizationSamples,
+      .ds = has_depth || has_stencil,
+   };
+   for (uint32_t i = 0; i < layout.color_count; i++) {
+      const bool color = inheritance_info->pColorAttachmentFormats[i] != VK_FORMAT_UNDEFINED;
+      pvr_dynamic_layout_slot(&layout, i, color, false);
    }
 
-   dr_info->hw_render.sample_count = inheritance_info->rasterizationSamples;
-   dr_info->hw_render.multiview_enabled = !!inheritance_info->viewMask;
-   dr_info->hw_render.view_mask = MAX2(1, inheritance_info->viewMask);
-   dr_info->attachment_count = has_depth || has_stencil;
-   dr_info->mrt_setup = setup;
-
-   for (uint32_t i = 0; i < inheritance_info->colorAttachmentCount; i++)
-      if (inheritance_info->pColorAttachmentFormats[i] != VK_FORMAT_UNDEFINED)
-         dr_info->attachment_count++;
-
-   if (dr_info->attachment_count) {
-      dr_info->attachments =
-         vk_zalloc(&cmd_buffer->vk.pool->alloc,
-                   sizeof(*dr_info->attachments) * dr_info->attachment_count,
-                   8,
-                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!dr_info->attachments) {
-         vk_command_buffer_set_error(&cmd_buffer->vk,
-                                     VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto err_free_dr_info;
-      }
-   }
-
-   dr_info->color_attachment_count = inheritance_info->colorAttachmentCount;
-   if (dr_info->color_attachment_count) {
-      dr_info->color_attachments = vk_zalloc(
-         &device->vk.alloc,
-         sizeof(*dr_info->color_attachments) * dr_info->color_attachment_count,
-         8,
-         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!dr_info->color_attachments) {
-         vk_command_buffer_set_error(&cmd_buffer->vk,
-                                     VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto err_free_attachments;
-      }
+   struct pvr_dynamic_render_info *dr_info =
+      pvr_dynamic_render_info_build(&device->vk.alloc, &layout);
+   if (!dr_info) {
+      return vk_command_buffer_set_error(&cmd_buffer->vk,
+                                         VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
    assert(inheritance_info->stencilAttachmentFormat == VK_FORMAT_UNDEFINED ||
@@ -5176,129 +5074,45 @@ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
           inheritance_info->depthAttachmentFormat ==
              inheritance_info->stencilAttachmentFormat);
 
-   dr_info->hw_render.ds_attach_idx = VK_ATTACHMENT_UNUSED;
-
-   if (has_depth || has_stencil) {
-      struct pvr_render_pass_attachment *ds_attachment =
-         &dr_info->attachments[attach_idx];
-      const VkFormat vk_format = has_depth
-                                    ? inheritance_info->depthAttachmentFormat
-                                    : inheritance_info->stencilAttachmentFormat;
-
-      dr_info->hw_render.ds_attach_idx = attach_idx;
-      dr_info->hw_render.stencil_store = has_stencil;
-      dr_info->hw_render.depth_store = has_depth;
-
-      ds_attachment->index = attach_idx;
-      ds_attachment->vk_format = vk_format;
-      ds_attachment->is_depth = dr_info->hw_render.depth_store;
-      ds_attachment->is_stencil = dr_info->hw_render.stencil_store;
-      ds_attachment->sample_count = inheritance_info->rasterizationSamples;
-      ds_attachment->resolve_target = VK_ATTACHMENT_UNUSED;
-      ds_attachment->load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      ds_attachment->store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      ds_attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      ds_attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-
-      attach_idx++;
+   if (layout.ds) {
+      const VkFormat format = has_depth ? inheritance_info->depthAttachmentFormat :
+                                          inheritance_info->stencilAttachmentFormat;
+      struct pvr_render_pass_attachment *attachment =
+         pvr_dynamic_attachment(dr_info, dr_info->hw_render.ds_attach_idx,
+                                format, layout.samples);
+      dr_info->hw_render.stencil_store = attachment->is_stencil = has_stencil;
+      dr_info->hw_render.depth_store = attachment->is_depth = has_depth;
    }
 
-   for (uint32_t i = 0; i < inheritance_info->colorAttachmentCount; i++) {
-      struct pvr_render_pass_attachment *attachment;
-
-      dr_info->color_attachments[i].index_color = VK_ATTACHMENT_UNUSED;
-      dr_info->color_attachments[i].index_resolve = VK_ATTACHMENT_UNUSED;
-      attachment_formats[mrt_count] = VK_FORMAT_UNDEFINED;
-      mrt_attachment_map[i] = VK_ATTACHMENT_UNUSED;
-
-      if (inheritance_info->pColorAttachmentFormats[i] == VK_FORMAT_UNDEFINED)
-         continue;
-
-      dr_info->color_attachments[i].index_color = attach_idx;
-      mrt_attachment_map[i] = mrt_count;
-      attachment_formats[mrt_count++] =
-         inheritance_info->pColorAttachmentFormats[i];
-
-      attachment = &dr_info->attachments[attach_idx];
-      attachment->index = attach_idx;
-      attachment->vk_format = inheritance_info->pColorAttachmentFormats[i];
-      attachment->sample_count = inheritance_info->rasterizationSamples;
-      attachment->resolve_target = VK_ATTACHMENT_UNUSED;
-      attachment->load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      attachment->store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
-      attach_idx++;
+   u_foreach_bit(i, layout.color_mask) {
+      const VkFormat format = inheritance_info->pColorAttachmentFormats[i];
+      attachment_formats[layout.mrt_map[i]] = format;
+      pvr_dynamic_attachment(dr_info, dr_info->color_attachments[i].index_color,
+                             format, layout.samples);
    }
 
-   result = pvr_arch_init_usc_mrt_setup(device,
-                                        mrt_count,
-                                        attachment_formats,
-                                        &mrt_setup);
+   VkResult result = pvr_dynamic_render_expand_mrts(device, dr_info,
+      layout.mrt_count, attachment_formats, layout.mrt_map);
+   if (result == VK_SUCCESS && dr_info->mrt_setup->num_tile_buffers)
+      result = pvr_device_tile_buffer_ensure_cap(device, dr_info->mrt_setup->num_tile_buffers);
    if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_free_attachments;
-   }
-
-   result =
-      pvr_arch_mrt_setup_partial_init(cmd_buffer->device,
-                                      dr_info->mrt_setup,
-                                      inheritance_info->colorAttachmentCount,
-                                      mrt_setup.num_output_regs,
-                                      mrt_setup.num_tile_buffers);
-   if (result != VK_SUCCESS) {
-      pvr_arch_destroy_mrt_setup(device, &mrt_setup);
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      goto err_free_attachments;
-   }
-
-   /* We fully initialised only a mrt_count number of render targets,
-    * now scatter gather them over the whole number of attachments.
-    * This is necessary because render targets are attachment-indexed
-    * throughout the driver.
-    */
-   for (uint32_t i = 0; i < inheritance_info->colorAttachmentCount; i++) {
-      if (mrt_attachment_map[i] != VK_ATTACHMENT_UNUSED) {
-         memcpy(&dr_info->mrt_setup->mrt_resources[i],
-                &mrt_setup.mrt_resources[mrt_attachment_map[i]],
-                sizeof(mrt_setup.mrt_resources[0]));
-      }
-   }
-
-   pvr_arch_destroy_mrt_setup(device, &mrt_setup);
-
-   if (dr_info->mrt_setup->num_tile_buffers) {
-      result = pvr_device_tile_buffer_ensure_cap(
-         device,
-         dr_info->mrt_setup->num_tile_buffers);
-      if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, result);
-         goto err_destroy_mrt_setup;
-      }
+      pvr_dynamic_render_info_destroy(device, dr_info);
+      return vk_command_buffer_set_error(&cmd_buffer->vk, result);
    }
 
    cmd_buffer->state.render_pass_info.hw_render = &dr_info->hw_render;
    cmd_buffer->state.render_pass_info.dr_info = dr_info;
+   cmd_buffer->state.render_pass_info.rstate = NULL;
+   cmd_buffer->state.render_pass_info.dynamic_render = true;
+   cmd_buffer->state.render_pass_info.suspend =
+      inheritance_info->flags & VK_RENDERING_SUSPENDING_BIT_KHR;
+   cmd_buffer->state.render_pass_info.resume =
+      inheritance_info->flags & VK_RENDERING_RESUMING_BIT_KHR;
 
-   /* For setting the depth_format, first check stencil and then override */
-   if (has_stencil)
-      cmd_buffer->state.depth_format =
-         inheritance_info->stencilAttachmentFormat;
+   if (has_depth || has_stencil)
+      cmd_buffer->state.depth_format = dr_info->attachments[0].vk_format;
 
-   if (has_depth)
-      cmd_buffer->state.depth_format = inheritance_info->depthAttachmentFormat;
-
-   return;
-
-err_destroy_mrt_setup:
-   pvr_arch_destroy_mrt_setup(device, dr_info->mrt_setup);
-
-err_free_attachments:
-   vk_free(&device->vk.alloc, dr_info->attachments);
-
-err_free_dr_info:
-   vk_free(&device->vk.alloc, dr_info);
+   return VK_SUCCESS;
 }
 
 static inline void pvr_cmd_buffer_state_from_render_pass_inheritance(
@@ -5321,6 +5135,7 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
                                  const VkCommandBufferBeginInfo *pBeginInfo)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   struct pvr_device *device = cmd_buffer->device;
    struct pvr_cmd_buffer_state *state;
    VkResult result;
 
@@ -5351,8 +5166,11 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
                                  COMMAND_BUFFER_INHERITANCE_RENDERING_INFO);
          if (!pBeginInfo->pInheritanceInfo->renderPass) {
             assert(dyn_inheritance_info);
-            pvr_cmd_buffer_state_from_dynamic_inheritance(cmd_buffer,
-                                                          dyn_inheritance_info);
+            result = pvr_cmd_buffer_state_from_dynamic_inheritance(
+               cmd_buffer,
+               dyn_inheritance_info);
+            if (result != VK_SUCCESS)
+               return result;
          } else {
             pvr_cmd_buffer_state_from_render_pass_inheritance(
                state,
@@ -5361,14 +5179,25 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
 
          result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
                                                     PVR_SUB_CMD_TYPE_GRAPHICS);
-         if (result != VK_SUCCESS)
+         if (result != VK_SUCCESS) {
+            if (!pBeginInfo->pInheritanceInfo->renderPass) {
+               pvr_dynamic_render_info_unref(
+                  device,
+                  state->render_pass_info.dr_info);
+               state->render_pass_info.dr_info = NULL;
+               state->render_pass_info.hw_render = NULL;
+               state->render_pass_info.dynamic_render = false;
+            }
             return result;
+         }
+
+         if (!pBeginInfo->pInheritanceInfo->renderPass) {
+            pvr_dynamic_render_info_unref(device,
+                                          state->render_pass_info.dr_info);
+         }
 
          state->vis_test_enabled =
             pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
-
-         if (!pBeginInfo->pInheritanceInfo->renderPass)
-            state->current_sub_cmd->is_dynamic_render = true;
       }
 
       state->dirty.isp_userpass = true;
@@ -5721,6 +5550,42 @@ static VkResult pvr_flush_push_descriptors(
    return VK_SUCCESS;
 }
 
+static const struct pvr_fragment_shader_state *
+pvr_draw_fs_state(const struct pvr_cmd_buffer_state *state)
+{
+   return state->native_fs ? &state->native_fs->state
+                           : &state->gfx_pipeline->shader_state.fragment;
+}
+
+static const pco_data *
+pvr_draw_fs_data(const struct pvr_cmd_buffer_state *state)
+{
+   return state->native_fs ? &state->native_fs->data
+                           : &state->gfx_pipeline->fs_data;
+}
+
+static bool
+pvr_fragment_descriptor_matches(const struct pvr_cmd_buffer_state *state,
+                                const struct pdsc_descriptor_arguments *args,
+                                unsigned buffer_count)
+{
+   const struct pdsc_descriptor_arguments *prev = &state->fragment_descriptor.args;
+   if (!state->fragment_descriptor.valid ||
+       state->fragment_descriptor.buffer_count != buffer_count ||
+       args->sec_shader_addr != prev->sec_shader_addr ||
+       args->sec_shader_temps != prev->sec_shader_temps)
+      return false;
+
+   /* Compare only used entries; unused entries are always zero. */
+   for (unsigned i = 0; i < buffer_count; i++) {
+      if (args->buffer[i].addr != prev->buffer[i].addr ||
+          args->buffer[i].start != prev->buffer[i].start ||
+          args->buffer[i].count != prev->buffer[i].count)
+         return false;
+   }
+   return true;
+}
+
 static VkResult pvr_setup_descriptor_mappings(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
@@ -5748,9 +5613,9 @@ static VkResult pvr_setup_descriptor_mappings(
 
    case PVR_STAGE_ALLOCATION_FRAGMENT:
       desc_state = &cmd_buffer->state.gfx_desc_state;
-      data = &gfx_pipeline->fs_data;
+      data = pvr_draw_fs_data(state);
       layout = gfx_pipeline->base.layout;
-      shader_bo = gfx_pipeline->shader_state.fragment.shader_bo;
+      shader_bo = pvr_draw_fs_state(state)->shader_bo;
       break;
 
    case PVR_STAGE_ALLOCATION_COMPUTE:
@@ -6060,15 +5925,21 @@ static VkResult pvr_setup_descriptor_mappings(
          fs_meta |= BITFIELD_BIT(PVR_FS_META_SAMPLE_SHADING);
       }
 
-      struct pvr_suballoc_bo *fs_meta_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  &fs_meta,
-                                                  sizeof(fs_meta),
-                                                  &fs_meta_bo);
-      if (result != VK_SUCCESS)
-         return result;
+      if (!state->fragment_meta.valid || state->fragment_meta.value != fs_meta) {
+         struct pvr_suballoc_bo *fs_meta_bo;
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                     &fs_meta,
+                                                     sizeof(fs_meta),
+                                                     &fs_meta_bo);
+         if (result != VK_SUCCESS)
+            return result;
 
-      args.buffer[buffer].addr = fs_meta_bo->dev_addr.addr;
+         state->fragment_meta.dev_addr = fs_meta_bo->dev_addr;
+         state->fragment_meta.value = fs_meta;
+         state->fragment_meta.valid = true;
+      }
+
+      args.buffer[buffer].addr = state->fragment_meta.dev_addr.addr;
       args.buffer[buffer].start = data->fs.meta.start;
       args.buffer[buffer].count = data->fs.meta.count;
       buffer++;
@@ -6230,13 +6101,25 @@ static VkResult pvr_setup_descriptor_mappings(
       buffer++;
    }
 
+   /* Reuse the immutable PDS data, not descriptor contents. Rebuild the
+    * DMA arguments first: push descriptors, dynamic offsets, per-draw
+    * constants and scratch still get their original storage and addresses. */
+   if (stage == PVR_STAGE_ALLOCATION_FRAGMENT &&
+       pvr_fragment_descriptor_matches(state, &args, buffer)) {
+      *descriptor_data_offset_out = state->pds_fragment_descriptor_data_offset;
+      return VK_SUCCESS;
+   }
+
    struct pvr_pds_upload pds_upload;
 
-   pvr_cmd_buffer_upload_pds_data(cmd_buffer,
-                                  pdsc_program_data(p),
-                                  pdsc_program_data_size(p) / sizeof(uint32_t),
-                                  16,
-                                  &pds_upload);
+   result = pvr_cmd_buffer_upload_pds_data(
+      cmd_buffer,
+      pdsc_program_data(p),
+      pdsc_program_data_size(p) / sizeof(uint32_t),
+      16,
+      &pds_upload);
+   if (result != VK_SUCCESS)
+      return result;
 
    uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload.pvr_bo);
    pdsc_patch_descriptor(p, &args, pds_data);
@@ -6244,6 +6127,16 @@ static VkResult pvr_setup_descriptor_mappings(
    *descriptor_data_offset_out =
       pds_upload.pvr_bo->dev_addr.addr -
       cmd_buffer->device->heaps.pds_heap->base_addr.addr;
+
+   if (stage == PVR_STAGE_ALLOCATION_FRAGMENT) {
+      assert(descriptor_data_offset_out == &state->pds_fragment_descriptor_data_offset);
+      state->fragment_descriptor.args.sec_shader_addr = args.sec_shader_addr;
+      state->fragment_descriptor.args.sec_shader_temps = args.sec_shader_temps;
+      memcpy(state->fragment_descriptor.args.buffer, args.buffer,
+             buffer * sizeof(args.buffer[0]));
+      state->fragment_descriptor.buffer_count = buffer;
+      state->fragment_descriptor.valid = true;
+   }
 
    return VK_SUCCESS;
 }
@@ -6769,9 +6662,12 @@ static uint32_t pvr_calc_shared_regs_count(
 {
    uint32_t shared_regs = gfx_pipeline->vs_data.common.shareds;
 
-   if (gfx_pipeline->shader_state.fragment.shader_bo) {
-      uint32_t fragment_regs = gfx_pipeline->fs_data.common.shareds;
-      shared_regs = MAX2(shared_regs, fragment_regs);
+   if (gfx_pipeline->shader_state.fragment.shader_bo)
+      shared_regs = MAX2(shared_regs, gfx_pipeline->fs_data.common.shareds);
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx_pipeline->native_fs); i++) {
+      const struct pvr_native_fragment_shader *native = gfx_pipeline->native_fs[i];
+      if (native)
+         shared_regs = MAX2(shared_regs, native->data.common.shareds);
    }
 
    return shared_regs;
@@ -6831,7 +6727,7 @@ static void pvr_setup_output_select(struct pvr_cmd_buffer *const cmd_buffer)
    struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
    struct pvr_ppp_state *const ppp_state = &cmd_buffer->state.ppp_state;
    const pco_data *const vs_data = &gfx_pipeline->vs_data;
-   const pco_data *const fs_data = &gfx_pipeline->fs_data;
+   const pco_data *const fs_data = pvr_draw_fs_data(&cmd_buffer->state);
    uint32_t output_selects;
    uint32_t varying[2];
 
@@ -6935,7 +6831,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
    const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &cmd_buffer->state.gfx_pipeline->shader_state.fragment;
+      pvr_draw_fs_state(&cmd_buffer->state);
    const struct pvr_render_pass_info *const pass_info =
       &cmd_buffer->state.render_pass_info;
    struct vk_dynamic_graphics_state *dynamic_state =
@@ -7348,76 +7244,78 @@ pvr_get_geom_region_clip_align_size(struct pvr_device_info *const dev_info)
    return 16U + 16U * (!PVR_HAS_FEATURE(dev_info, tile_size_16x16));
 }
 
-static VkResult
-pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
+struct pvr_depth_bias_plan {
+   bool active, need_row, need_ppp_update;
+   uint32_t index;
+};
+
+static struct pvr_depth_bias_plan
+pvr_plan_depth_bias(const struct pvr_cmd_buffer *cb, bool active,
+                    const struct pvr_depth_bias_state *bias)
 {
-   struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
-   struct pvr_ppp_state *const ppp_state = &cmd_buffer->state.ppp_state;
-   struct vk_dynamic_graphics_state *const dynamic_state =
-      &cmd_buffer->vk.dynamic_graphics_state;
-   const struct ROGUE_TA_STATE_ISPCTL *const ispctl =
-      &ppp_state->isp.control_struct;
-   struct pvr_device_info *const dev_info =
-      &cmd_buffer->device->pdevice->dev_info;
+   if (!active)
+      return (struct pvr_depth_bias_plan){ 0 };
 
-   if (ispctl->dbenable) {
-      const bool cache_hit =
-         cmd_buffer->depth_bias_array.size > 0 &&
-         cmd_buffer->depth_bias_valid &&
-         cmd_buffer->depth_bias_format == cmd_buffer->state.depth_format &&
-         fui(cmd_buffer->depth_bias_cached.constant_factor) ==
-            fui(dynamic_state->rs.depth_bias.constant_factor) &&
-         fui(cmd_buffer->depth_bias_cached.slope_factor) ==
-            fui(dynamic_state->rs.depth_bias.slope_factor) &&
-         fui(cmd_buffer->depth_bias_cached.clamp) ==
-            fui(dynamic_state->rs.depth_bias.clamp);
+   const bool reuse = cb->depth_bias_array.size && cb->depth_bias_valid &&
+      cb->depth_bias_format == cb->state.depth_format &&
+      fui(cb->depth_bias_cached.constant_factor) == fui(bias->constant_factor) &&
+      fui(cb->depth_bias_cached.slope_factor) == fui(bias->slope_factor) &&
+      fui(cb->depth_bias_cached.clamp) == fui(bias->clamp);
+   const uint32_t index = reuse ? cb->depth_bias_cached_index :
+      util_dynarray_num_elements(&cb->depth_bias_array, struct pvr_depth_bias_state);
+   const struct pvr_ppp_dbsc *indices =
+      &cb->state.ppp_state.depthbias_scissor_indices;
+   return (struct pvr_depth_bias_plan){
+      .active = true,
+      .need_row = !reuse,
+      .need_ppp_update = !reuse || !indices->depth_bias_active ||
+                         indices->depthbias_index != index,
+      .index = index,
+   };
+}
 
-      uint32_t db_idx;
+static VkResult
+pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *cmd_buffer,
+                                      bool bias_active)
+{
+   struct ROGUE_TA_STATE_HEADER *header = &cmd_buffer->state.emit_header;
+   struct pvr_ppp_state *ppp_state = &cmd_buffer->state.ppp_state;
+   const struct vk_dynamic_graphics_state *dynamic = &cmd_buffer->vk.dynamic_graphics_state;
+   struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
+   struct pvr_depth_bias_state bias = {
+      .constant_factor = dynamic->rs.depth_bias.constant_factor,
+      .slope_factor = dynamic->rs.depth_bias.slope_factor,
+      .clamp = dynamic->rs.depth_bias.clamp,
+   };
+   const struct pvr_depth_bias_plan plan = pvr_plan_depth_bias(cmd_buffer, bias_active, &bias);
+   if (plan.need_row) {
+      if (plan.index > UINT16_MAX)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-      if (cache_hit) {
-         db_idx = cmd_buffer->depth_bias_cached_index;
-      } else {
-         struct pvr_depth_bias_state depth_bias = {
-            .constant_factor = dynamic_state->rs.depth_bias.constant_factor,
-            .slope_factor = dynamic_state->rs.depth_bias.slope_factor,
-            .clamp = dynamic_state->rs.depth_bias.clamp,
-         };
+      const VkFormat format = cmd_buffer->state.depth_format;
+      const struct pvr_depth_bias_state key = bias;
+      bias.constant_factor = pvr_calculate_final_depth_bias_constant_factor(
+         dev_info, format, bias.constant_factor);
+      struct pvr_depth_bias_state *row =
+         util_dynarray_grow(&cmd_buffer->depth_bias_array, struct pvr_depth_bias_state, 1);
+      if (!row)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-         db_idx = util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
-                                            struct pvr_depth_bias_state);
-         if (db_idx > UINT16_MAX) {
-            return pvr_cmd_buffer_set_error_unwarned(
-               cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-
-         cmd_buffer->depth_bias_cached = depth_bias;
-         depth_bias.constant_factor =
-            pvr_calculate_final_depth_bias_constant_factor(
-               dev_info,
-               cmd_buffer->state.depth_format,
-               depth_bias.constant_factor);
-         util_dynarray_append(&cmd_buffer->depth_bias_array, depth_bias);
-         cmd_buffer->depth_bias_cached_index = db_idx;
-         cmd_buffer->depth_bias_format = cmd_buffer->state.depth_format;
-         cmd_buffer->depth_bias_valid = true;
-      }
-
-      if (!cache_hit ||
-          !ppp_state->depthbias_scissor_indices.depth_bias_active ||
-          ppp_state->depthbias_scissor_indices.depthbias_index != db_idx) {
-         ppp_state->depthbias_scissor_indices.depthbias_index = db_idx;
-         header->pres_ispctl_dbsc = true;
-      }
-   } else {
-      ppp_state->depthbias_scissor_indices.depthbias_index = 0;
+      *row = bias;
+      cmd_buffer->depth_bias_cached = key;
+      cmd_buffer->depth_bias_cached_index = plan.index;
+      cmd_buffer->depth_bias_format = format;
+      cmd_buffer->depth_bias_valid = true;
    }
-   ppp_state->depthbias_scissor_indices.depth_bias_active = ispctl->dbenable;
+   ppp_state->depthbias_scissor_indices.depthbias_index = plan.index;
+   ppp_state->depthbias_scissor_indices.depth_bias_active = plan.active;
+   header->pres_ispctl_dbsc |= plan.need_ppp_update;
 
-   if (ispctl->scenable) {
+   if (ppp_state->isp.control_struct.scenable) {
       const uint32_t region_clip_align_size =
          pvr_get_geom_region_clip_align_size(dev_info);
-      const VkViewport *const viewport = &dynamic_state->vp.viewports[0];
-      const VkRect2D *const scissor = &dynamic_state->vp.scissors[0];
+      const VkViewport *const viewport = &dynamic->vp.viewports[0];
+      const VkRect2D *const scissor = &dynamic->vp.scissors[0];
       struct pvr_scissor_words scissor_words;
       VkRect2D overlap_rect;
       uint32_t height;
@@ -7432,9 +7330,9 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
       uint32_t top;
 
       /* We don't support multiple viewport calculations. */
-      assert(dynamic_state->vp.viewport_count == 1);
+      assert(dynamic->vp.viewport_count == 1);
       /* We don't support multiple scissor calculations. */
-      assert(dynamic_state->vp.scissor_count == 1);
+      assert(dynamic->vp.scissor_count == 1);
 
       pvr_get_viewport_scissor_overlap(viewport, scissor, &overlap_rect);
 
@@ -7459,7 +7357,17 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
          return VK_SUCCESS;
       }
 
-      cmd_buffer->scissor_words = scissor_words;
+      const uint32_t scissor_idx =
+         util_dynarray_num_elements(&cmd_buffer->scissor_array, struct pvr_scissor_words);
+      if (scissor_idx > UINT16_MAX)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+      struct pvr_scissor_words *row =
+         util_dynarray_grow(&cmd_buffer->scissor_array, struct pvr_scissor_words, 1);
+      if (!row)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      *row = cmd_buffer->scissor_words = scissor_words;
+      ppp_state->depthbias_scissor_indices.scissor_index = scissor_idx;
 
       /* Calculate region clip. */
 
@@ -7491,20 +7399,6 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
          word1.bottom = bottom;
          word1.top = top;
       }
-
-      const uint32_t scissor_idx =
-         util_dynarray_num_elements(&cmd_buffer->scissor_array,
-                                    struct pvr_scissor_words);
-      if (scissor_idx > UINT16_MAX) {
-         return pvr_cmd_buffer_set_error_unwarned(
-            cmd_buffer,
-            VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      ppp_state->depthbias_scissor_indices.scissor_index = scissor_idx;
-
-      util_dynarray_append(&cmd_buffer->scissor_array,
-                           cmd_buffer->scissor_words);
 
       header->pres_ispctl_dbsc = true;
       header->pres_region_clip = true;
@@ -7621,9 +7515,8 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
                            struct pvr_pds_upload *pds_fragment_program)
 {
    const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-   const pco_data *fs_data = &state->gfx_pipeline->fs_data;
-   const struct pvr_fragment_shader_state *fragment_state =
-      &state->gfx_pipeline->shader_state.fragment;
+   const pco_data *fs_data = pvr_draw_fs_data(state);
+   const struct pvr_fragment_shader_state *fragment_state = pvr_draw_fs_state(state);
    const struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
 
@@ -7671,7 +7564,7 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &state->gfx_pipeline->shader_state.fragment;
+      pvr_draw_fs_state(state);
    const struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    const VkProvokingVertexModeEXT provoking_vertex =
@@ -7719,11 +7612,6 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
                             data,
                             varying_state->num_iterations,
                             doutis);
-   if (varying_state->has_z) {
-      cmd_buffer->pds_coeff_depth_bias = depth_bias_active;
-      cmd_buffer->pds_coeff_depth_bias_valid = true;
-   }
-
    return VK_SUCCESS;
 }
 
@@ -7733,26 +7621,54 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
                                   bool depth_bias_active)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
-   const pco_data *const fs_data = &state->gfx_pipeline->fs_data;
+   const pco_data *const fs_data = pvr_draw_fs_data(state);
+   const struct pvr_fragment_shader_state *fs = pvr_draw_fs_state(state);
+   const struct vk_dynamic_graphics_state *dynamic =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   const bool multisampled = dynamic->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT;
+   struct pvr_fragment_pds_cache *pds = &state->fragment_pds;
 
-   struct pvr_pds_upload pds_fragment_program;
-   struct pvr_pds_upload pds_coeff_program;
-   VkResult result;
-
-   result = setup_pds_fragment_program(cmd_buffer, &pds_fragment_program);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result = setup_pds_coeff_program(cmd_buffer,
-                                    &pds_coeff_program,
-                                    depth_bias_active);
-   if (result != VK_SUCCESS)
-      return result;
-
-   const struct pvr_physical_device *pdevice = cmd_buffer->device->pdevice;
    struct ROGUE_TA_STATE_HEADER *const header = &state->emit_header;
    struct pvr_ppp_state *const ppp_state = &state->ppp_state;
+   const bool programs_changed =
+      pds->shader != fs || pds->multisampled != multisampled ||
+      pds->provoking_vertex != dynamic->rs.provoking_vertex ||
+      pds->topology != dynamic->ia.primitive_topology ||
+      pds->depth_bias != depth_bias_active;
+   uint32_t uniform_base;
+   pvr_csb_pack (&uniform_base, TA_STATE_PDS_UNIFORMDATABASE, base) {
+      base.addr = PVR_DEV_ADDR(state->pds_fragment_descriptor_data_offset);
+   }
 
+   /* PPP pointer records are independent. If the programs are still live
+    * in this geometry phase, only update the uniform data base. Keep any
+    * pointer 0 update already requested by the triangle merge state. */
+   if (!programs_changed) {
+      if (ppp_state->pds.uniform_state_data_base != uniform_base) {
+         ppp_state->pds.uniform_state_data_base = uniform_base;
+         header->pres_pds_state_ptr3 = true;
+      }
+      return VK_SUCCESS;
+   }
+
+   struct pvr_fragment_pds_cache entry = {
+      .shader = fs,
+      .multisampled = multisampled,
+      .provoking_vertex = dynamic->rs.provoking_vertex,
+      .topology = dynamic->ia.primitive_topology,
+      .depth_bias = depth_bias_active,
+   };
+   VkResult result = setup_pds_fragment_program(cmd_buffer, &entry.kick);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = setup_pds_coeff_program(cmd_buffer, &entry.coeff, depth_bias_active);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pds = entry;
+
+   const struct pvr_physical_device *pdevice = cmd_buffer->device->pdevice;
    pdsc_program *descriptor_program =
       cmd_buffer->device->pdsc_precomp_programs.descriptor;
 
@@ -7761,7 +7677,7 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
                    ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_UNIFORMSIZE_UNIT_SIZE);
 
    const uint32_t pds_varying_state_size =
-      DIV_ROUND_UP(pds_coeff_program.data_size,
+      DIV_ROUND_UP(pds->coeff.data_size,
                    ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_VARYINGSIZE_UNIT_SIZE);
 
    const uint32_t usc_varying_size =
@@ -7792,7 +7708,7 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_pack (&ppp_state->pds.pixel_shader_base,
                  TA_STATE_PDS_SHADERBASE,
                  shader_base) {
-      shader_base.addr = PVR_DEV_ADDR(pds_fragment_program.data_offset);
+      shader_base.addr = PVR_DEV_ADDR(pds->kick.data_offset);
    }
 
    pvr_csb_pack (&ppp_state->pds.texture_uniform_code_base,
@@ -7822,28 +7738,24 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
 
    ppp_state->pds.size_info2 |= size_info2;
 
-   if (pds_coeff_program.pvr_bo) {
+   if (pds->coeff.pvr_bo) {
       header->pres_pds_state_ptr1 = true;
 
       pvr_csb_pack (&ppp_state->pds.varying_base,
                     TA_STATE_PDS_VARYINGBASE,
                     base) {
-         base.addr = PVR_DEV_ADDR(pds_coeff_program.data_offset);
+         base.addr = PVR_DEV_ADDR(pds->coeff.data_offset);
       }
-   } else {
-      ppp_state->pds.varying_base = 0U;
+   } else if (ppp_state->pds.varying_base) {
+      ppp_state->pds.varying_base = 0;
+      header->pres_pds_state_ptr1 = true;
    }
 
-   pvr_csb_pack (&ppp_state->pds.uniform_state_data_base,
-                 TA_STATE_PDS_UNIFORMDATABASE,
-                 base) {
-      base.addr = PVR_DEV_ADDR(state->pds_fragment_descriptor_data_offset);
-   }
-
+   ppp_state->pds.uniform_state_data_base = uniform_base;
    header->pres_pds_state_ptr0 = true;
    header->pres_pds_state_ptr3 = true;
 
-   return result;
+   return VK_SUCCESS;
 }
 
 static void pvr_setup_viewport(struct pvr_cmd_buffer *const cmd_buffer)
@@ -8007,7 +7919,9 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
 {
    const bool deferred_secondary = pvr_cmd_uses_deferred_cs_cmds(cmd_buffer);
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
-   struct ROGUE_TA_STATE_HEADER *const header = &state->emit_header;
+   /* Deferred DBSC changes what we pack, not which updates are pending. */
+   struct ROGUE_TA_STATE_HEADER packed_header = state->emit_header;
+   struct ROGUE_TA_STATE_HEADER *const header = &packed_header;
    struct pvr_csb *const control_stream = &sub_cmd->control_stream;
    struct pvr_ppp_state *const ppp_state = &state->ppp_state;
    uint32_t ppp_state_words[PVR_MAX_PPP_STATE_DWORDS];
@@ -8271,6 +8185,10 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_clear_relocation_mark(control_stream);
 
 emit_deferred_dbsc:
+   result = pvr_csb_get_status(control_stream);
+   if (result != VK_SUCCESS)
+      return result;
+
    if (emit_dbsc && cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       struct pvr_deferred_cs_command cmd;
 
@@ -8312,7 +8230,11 @@ emit_deferred_dbsc:
          };
       }
 
-      util_dynarray_append(&cmd_buffer->deferred_csb_commands, cmd);
+      struct pvr_deferred_cs_command *slot = util_dynarray_grow(
+         &cmd_buffer->deferred_csb_commands, struct pvr_deferred_cs_command, 1);
+      if (!slot)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+      *slot = cmd;
    }
 
    state->emit_header = (struct ROGUE_TA_STATE_HEADER){ 0 };
@@ -8446,13 +8368,13 @@ pvr_ppp_state_update_required(const struct pvr_cmd_buffer *cmd_buffer)
 
 static VkResult
 pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
-                         struct pvr_sub_cmd_gfx *const sub_cmd)
+                         struct pvr_sub_cmd_gfx *const sub_cmd,
+                         bool fs_changed)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
-   const struct pvr_fragment_shader_state *fragment_state =
-      &state->gfx_pipeline->shader_state.fragment;
+   const struct pvr_fragment_shader_state *fragment_state = pvr_draw_fs_state(state);
    VkResult result;
 
    /* TODO: The emit_header will be dirty only if
@@ -8465,7 +8387,7 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    const bool active = pvr_depth_bias_is_active(
       dynamic_state, pvr_ta_objtype(dynamic_state->ia.primitive_topology));
    const bool bias_changed = state->ppp_state.isp.control_struct.dbenable != active;
-   if (state->dirty.gfx_pipeline_binding)
+   if (fs_changed)
       cmd_buffer->pds_coeff_depth_bias_valid = false;
    const bool coeff_changed = fragment_state->varyings.has_z &&
       (!cmd_buffer->pds_coeff_depth_bias_valid ||
@@ -8473,7 +8395,7 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    if (!pvr_ppp_state_update_required(cmd_buffer) && !bias_changed && !coeff_changed)
       return VK_SUCCESS;
 
-   if (state->dirty.gfx_pipeline_binding) {
+   if (fs_changed) {
       struct ROGUE_TA_STATE_ISPA ispa;
 
       pvr_setup_output_select(cmd_buffer);
@@ -8489,14 +8411,18 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
                   !pvr_needs_fs_passthrough(dynamic_state);
    if (!dynamic_state->rs.rasterizer_discard_enable &&
        (state->dirty.fragment_descriptors || coeff_changed) &&
-       state->gfx_pipeline->shader_state.fragment.shader_bo &&
-       !state->gfx_pipeline->fs_data.common.uses.empty && !skip_fs) {
+       fragment_state->shader_bo && !pvr_draw_fs_data(state)->common.uses.empty &&
+       !skip_fs) {
       result = pvr_setup_fragment_state_pointers(cmd_buffer, sub_cmd, active);
       if (result != VK_SUCCESS)
          return result;
+      if (fragment_state->varyings.has_z) {
+         cmd_buffer->pds_coeff_depth_bias = active;
+         cmd_buffer->pds_coeff_depth_bias_valid = true;
+      }
    }
 
-   result = pvr_setup_isp_depth_bias_scissor_state(cmd_buffer);
+   result = pvr_setup_isp_depth_bias_scissor_state(cmd_buffer, active);
    if (result != VK_SUCCESS)
       return result;
 
@@ -8563,64 +8489,11 @@ void pvr_arch_calculate_vertex_cam_size(const struct pvr_device_info *dev_info,
                                         uint32_t *const cam_size_out,
                                         uint32_t *const vs_max_instances_out)
 {
-   /* First work out the size of a vertex in the UVS and multiply by 4 for
-    * column ordering.
-    */
-   const uint32_t uvs_vertex_vector_size_in_dwords =
-      (vs_output_size + 1U + raster_enable * 4U) * 4U;
-   const uint32_t vdm_cam_size =
-      PVR_GET_FEATURE_VALUE(dev_info, vdm_cam_size, 32U);
-
-   /* This is a proxy for 8XE. */
-   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
-       vdm_cam_size < 96U) {
-      /* Comparisons are based on size including scratch per vertex vector. */
-      if (uvs_vertex_vector_size_in_dwords < (14U * 4U)) {
-         *cam_size_out = MIN2(31U, vdm_cam_size - 1U);
-         *vs_max_instances_out = 16U;
-      } else if (uvs_vertex_vector_size_in_dwords < (20U * 4U)) {
-         *cam_size_out = 15U;
-         *vs_max_instances_out = 16U;
-      } else if (uvs_vertex_vector_size_in_dwords < (28U * 4U)) {
-         *cam_size_out = 11U;
-         *vs_max_instances_out = 12U;
-      } else if (uvs_vertex_vector_size_in_dwords < (44U * 4U)) {
-         *cam_size_out = 7U;
-         *vs_max_instances_out = 8U;
-      } else if (PVR_HAS_FEATURE(dev_info,
-                                 simple_internal_parameter_format_v2) ||
-                 uvs_vertex_vector_size_in_dwords < (64U * 4U)) {
-         *cam_size_out = 7U;
-         *vs_max_instances_out = 4U;
-      } else {
-         *cam_size_out = 3U;
-         *vs_max_instances_out = 2U;
-      }
-   } else {
-      /* Comparisons are based on size including scratch per vertex vector. */
-      if (uvs_vertex_vector_size_in_dwords <= (32U * 4U)) {
-         /* output size <= 27 + 5 scratch. */
-         *cam_size_out = MIN2(95U, vdm_cam_size - 1U);
-         *vs_max_instances_out = 0U;
-      } else if (uvs_vertex_vector_size_in_dwords <= 48U * 4U) {
-         /* output size <= 43 + 5 scratch */
-         *cam_size_out = 63U;
-         if (PVR_GET_FEATURE_VALUE(dev_info, uvs_vtx_entries, 144U) < 288U)
-            *vs_max_instances_out = 16U;
-         else
-            *vs_max_instances_out = 0U;
-      } else if (uvs_vertex_vector_size_in_dwords <= 64U * 4U) {
-         /* output size <= 59 + 5 scratch. */
-         *cam_size_out = 31U;
-         if (PVR_GET_FEATURE_VALUE(dev_info, uvs_vtx_entries, 144U) < 288U)
-            *vs_max_instances_out = 16U;
-         else
-            *vs_max_instances_out = 0U;
-      } else {
-         *cam_size_out = 15U;
-         *vs_max_instances_out = 16U;
-      }
-   }
+   pvr_rogue_calc_vertex_cam_size(dev_info,
+                                       vs_output_size,
+                                       raster_enable,
+                                       cam_size_out,
+                                       vs_max_instances_out);
 }
 
 static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
@@ -8750,6 +8623,62 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_clear_relocation_mark(csb);
 }
 
+static bool
+stage_uses_any_changed_set(const pco_data *data,
+                           const struct vk_pipeline_layout *layout,
+                           uint32_t mask)
+{
+   for (unsigned i = 0; i < layout->set_count; i++) {
+      if ((mask & BITFIELD_BIT(i)) && data->common.desc_sets[i].used)
+         return true;
+   }
+   return false;
+}
+
+static bool
+pvr_update_fragment_variant(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_graphics_pipeline *pipeline = state->gfx_pipeline;
+   const struct pvr_native_fragment_shader *previous = state->native_fs;
+   uint32_t set_mask = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(pipeline->native_fs); i++) {
+      if (pipeline->native_fs[i])
+         set_mask |= pipeline->native_fs[i]->checks.set_mask;
+   }
+
+   if (!set_mask || cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      state->native_fs = NULL;
+   } else if (state->dirty.gfx_pipeline_binding || state->dirty.gfx_desc_dirty ||
+              state->gfx_desc_state.push_set_dirty ||
+              (state->gfx_changed_set_mask & set_mask)) {
+      /* Ordinary descriptors cannot change under a valid recorded draw.
+       * Recheck on pipeline and relevant descriptor binds, not on every draw.
+       */
+      state->native_fs = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(pipeline->native_fs); i++) {
+         const struct pvr_native_fragment_shader *native = pipeline->native_fs[i];
+         if (!native)
+            continue;
+
+         unsigned j;
+         for (j = 0; j < native->checks.count; j++) {
+            const struct pvr_tex_fastpath_ref *ref = &native->checks.refs[j];
+            if (!PVR_PER_ARCH(descriptor_tex_fixup_clear)(
+                   state->gfx_desc_state.sets[ref->set], ref->binding,
+                   ref->element, ref->offset, ref->fixups))
+               break;
+         }
+         if (j == native->checks.count) {
+            state->native_fs = native;
+            break;
+         }
+      }
+   }
+
+   return state->dirty.gfx_pipeline_binding || previous != state->native_fs;
+}
+
 static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
@@ -8757,7 +8686,6 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       &cmd_buffer->vk.dynamic_graphics_state;
    const struct pvr_graphics_pipeline *const gfx_pipeline = state->gfx_pipeline;
    const pco_data *const vs_data = &gfx_pipeline->vs_data;
-   const pco_data *const fs_data = &gfx_pipeline->fs_data;
    struct pvr_sub_cmd_gfx *sub_cmd;
    bool fstencil_writemask_zero;
    bool bstencil_writemask_zero;
@@ -8770,6 +8698,11 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    result = pvr_arch_validate_xfb_state(cmd_buffer);
    if (result != VK_SUCCESS)
       return result;
+
+   const bool fs_changed = pvr_update_fragment_variant(cmd_buffer);
+   const pco_data *const fs_data = pvr_draw_fs_data(state);
+   const struct pvr_fragment_shader_state *fragment_shader_state =
+      pvr_draw_fs_state(state);
 
    sub_cmd = &state->current_sub_cmd->gfx;
    sub_cmd->empty_cmd = false;
@@ -8834,6 +8767,11 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    if (dynamic_state->ds.depth.write_enable)
       sub_cmd->modifies_depth = true;
 
+   /* A stride change alters both the DMA step and the robust fetch bounds.
+    * Propagate the runtime dirty bit to both upload and VDM address emission. */
+   state->dirty.vertex_bindings |=
+      BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
+
    /* If either the data or code changes for pds vertex attribs, regenerate the
     * data segment.
     */
@@ -8861,11 +8799,13 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    state->dirty.vertex_descriptors = state->dirty.gfx_pipeline_binding;
-   state->dirty.fragment_descriptors = state->dirty.vertex_descriptors;
+   state->dirty.fragment_descriptors = fs_changed;
 
    if (state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY].dirty) {
       result = pvr_cmd_upload_push_consts(cmd_buffer,
                                           PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY);
+      if (result != VK_SUCCESS)
+         return result;
 
       state->dirty.vertex_descriptors = true;
    }
@@ -8873,20 +8813,38 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    if (state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT].dirty) {
       result =
          pvr_cmd_upload_push_consts(cmd_buffer, PVR_STAGE_ALLOCATION_FRAGMENT);
+      if (result != VK_SUCCESS)
+         return result;
 
       state->dirty.fragment_descriptors = true;
    }
 
-   /* Account for dirty descriptor set. */
-   /* TODO: It could be the case that there are no descriptors for a specific
-    * stage, or that the update descriptors aren't active for a particular
-    * stage. In such cases we could avoid regenerating the descriptor PDS
-    * program.
-    */
-   state->dirty.vertex_descriptors |= state->dirty.gfx_desc_dirty;
-   state->dirty.fragment_descriptors |= state->dirty.gfx_desc_dirty;
+   /* Dynamic descriptor binds and skipped fragment emission require the
+    * original conservative behaviour. */
+   bool force_both = state->dirty.gfx_desc_dirty ||
+                     fragment_shader_state->is_passthrough ||
+                     dynamic_state->rs.rasterizer_discard_enable ||
+                     BITSET_TEST(dynamic_state->dirty,
+                                 MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
+   if (force_both) {
+      state->dirty.vertex_descriptors = true;
+      state->dirty.fragment_descriptors = true;
+   } else if (!state->dirty.gfx_pipeline_binding &&
+              state->gfx_changed_set_mask) {
+      state->dirty.vertex_descriptors |= stage_uses_any_changed_set(
+         vs_data, gfx_pipeline->base.layout, state->gfx_changed_set_mask);
+      state->dirty.fragment_descriptors |= stage_uses_any_changed_set(
+         fs_data, gfx_pipeline->base.layout, state->gfx_changed_set_mask);
+   }
 
-   if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
+   if (BITSET_TEST(dynamic_state->dirty,
+                   MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
+       BITSET_TEST(dynamic_state->dirty,
+                   MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+       BITSET_TEST(dynamic_state->dirty,
+                   MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
        BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
        BITSET_TEST(dynamic_state->dirty,
                    MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
@@ -8895,8 +8853,6 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       state->dirty.fragment_descriptors = true;
    }
 
-   const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &gfx_pipeline->shader_state.fragment;
    bool skip_fs = fragment_shader_state->is_passthrough &&
                   !pvr_needs_fs_passthrough(dynamic_state);
 
@@ -8908,7 +8864,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       result = pvr_setup_descriptor_mappings(
          cmd_buffer,
          PVR_STAGE_ALLOCATION_FRAGMENT,
-         &state->gfx_pipeline->shader_state.fragment.descriptor_state,
+         &fragment_shader_state->descriptor_state,
          NULL,
          &state->pds_fragment_descriptor_data_offset);
       if (result != VK_SUCCESS) {
@@ -8936,13 +8892,14 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
                                pds_vertex_descriptor_data_offset);
    }
 
-   result = pvr_emit_dirty_ppp_state(cmd_buffer, sub_cmd);
+   result = pvr_emit_dirty_ppp_state(cmd_buffer, sub_cmd, fs_changed);
    if (result != VK_SUCCESS)
       return result;
    pvr_emit_dirty_vdm_state(cmd_buffer, sub_cmd);
 
    vk_dynamic_graphics_state_clear_dirty(dynamic_state);
    state->dirty.gfx_desc_dirty = false;
+   state->gfx_changed_set_mask = 0;
    state->dirty.draw_base_instance = false;
    state->dirty.draw_variant = false;
    state->dirty.fragment_descriptors = false;
@@ -9515,8 +9472,8 @@ pvr_update_indirect_draw_byte_count_ext(struct pvr_cmd_buffer *cmd_buffer,
       .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
       .count4 = sizeof(VkDrawIndirectCommand) / sizeof(uint32_t),
       .src = pdsc_load_ref(
          *draw_program,
@@ -10142,8 +10099,9 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
    current_map = &pass->hw_setup->subpass_map[rp_info->subpass_idx];
    next_map = &pass->hw_setup->subpass_map[rp_info->subpass_idx + 1];
    next_hw_render = &pass->hw_setup->renders[next_map->render];
+   const bool starts_render = current_map->render != next_map->render;
 
-   if (current_map->render != next_map->render) {
+   if (starts_render) {
       result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
       if (result != VK_SUCCESS)
          return;
@@ -10159,45 +10117,16 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       if (result != VK_SUCCESS)
          return;
 
-      rp_info->enable_bg_tag = false;
-      rp_info->process_empty_tiles = false;
-
-      /* If this subpass contains any load ops the HW Background Object must be
-       * run to do the clears/loads.
-       */
-      if (next_hw_render->color_init_count > 0) {
-         rp_info->enable_bg_tag = true;
-
-         if (pass->multiview_enabled) {
-            /* TODO: A more optimized fix would be to selectively enable empty
-             * tile processing for renders depending on whether the render is
-             * the first use of a particular view in a renderpass. This would be
-             * a much larger and more invasive change but could be considered if
-             * empty tile processing in multiview workloads becomes a
-             * performance issue.
-             */
-            rp_info->process_empty_tiles = true;
-         } else {
-            for (uint32_t i = 0; i < next_hw_render->color_init_count; i++) {
-               /* Empty tiles need to be cleared too. */
-               if (next_hw_render->color_init[i].op ==
-                   VK_ATTACHMENT_LOAD_OP_CLEAR) {
-                  rp_info->process_empty_tiles = true;
-                  break;
-               }
-            }
-         }
-      }
-
-      /* Set isp_userpass to zero for new hw_render. This will be used to set
-       * ROGUE_CR_ISP_CTL::upass_start.
-       */
+      /* Start-of-render draws belong to user pass zero of the new render. */
       rp_info->isp_userpass = 0;
-      rp_info->subpass_idx++;
+   }
 
+   rp_info->subpass_idx++;
+   pvr_stash_depth_format(state, &state->current_sub_cmd->gfx);
+   if (starts_render) {
       pvr_perform_start_of_render_clears(cmd_buffer, false);
-   } else {
-      rp_info->subpass_idx++;
+      if (pass->multiview_enabled && rp_info->enable_bg_tag)
+         rp_info->process_empty_tiles = true;
    }
 
    hw_subpass = &next_hw_render->subpasses[next_map->subpass];
@@ -10215,6 +10144,9 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
     * subpass.
     */
    state->gfx_pipeline = NULL;
+   state->native_fs = NULL;
+   /* Also start a new metadata epoch for subpasses in the same HW render. */
+   state->fragment_meta.valid = false;
 
    /* User-pass spawn is 4 bits so if the driver has to wrap it, it will emit a
     * full screen transparent object to flush all tags up until now, then the
@@ -10235,24 +10167,6 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
 
    rp_info->pipeline_bind_point =
       pass->subpasses[rp_info->subpass_idx].pipeline_bind_point;
-
-   pvr_stash_depth_format(state, &state->current_sub_cmd->gfx);
-
-   /* GE8320 needs the explicit DS clear draw at every hardware render start,
-    * including those introduced when a render pass is split across subpasses.
-    */
-   if (current_map->render != next_map->render &&
-       next_hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
-       PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
-                       explicit_ds_clear_draw)) {
-      uint32_t ds_clear_mask = 0;
-      pvr_perform_start_of_render_attachment_clear(cmd_buffer,
-                                                   rp_info->rstate->layers,
-                                                   0,
-                                                   true,
-                                                   &ds_clear_mask,
-                                                   false);
-   }
 }
 
 static bool
@@ -10395,8 +10309,6 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    if (result != VK_SUCCESS)
       return result;
 
-   cmd_buffer->state.current_sub_cmd->gfx.dr_info = prev_sub_cmd->gfx.dr_info;
-   prev_sub_cmd->gfx.dr_info = NULL;
    assert(cmd_buffer->state.current_sub_cmd->gfx.dr_info ==
           cmd_buffer->state.render_pass_info.dr_info);
 

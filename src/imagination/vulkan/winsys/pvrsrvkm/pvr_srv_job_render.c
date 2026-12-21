@@ -192,7 +192,7 @@ static void pvr_srv_render_ctx_fw_static_state_init(
 {
    /* TODO: handle non-rogue GPUs */
    assert(arch == PVR_DEVICE_ARCH_ROGUE);
-   struct pvr_rogue_winsys_render_ctx_static_state *ws_static_state =
+   struct pvr_rogue_render_ctx_static_state *ws_static_state =
       &create_info->static_state.rogue;
 
    struct rogue_fwif_ta_regs_cswitch *regs =

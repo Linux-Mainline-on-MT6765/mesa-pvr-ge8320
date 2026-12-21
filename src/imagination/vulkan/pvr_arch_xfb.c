@@ -304,8 +304,8 @@ static VkResult pvr_xfb_end(struct pvr_cmd_buffer *cmd_buffer)
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
 
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
 
       .count4 = end_input.counter_buffer_count,
 
@@ -349,8 +349,8 @@ static VkResult pvr_xfb_end(struct pvr_cmd_buffer *cmd_buffer)
       .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
       .count4 = 2, /* 2 × 4-byte words: query result counters */
       .src = pdsc_load_ref(*end_program,
                            PVR_XFB_END_REF_ID_QUERY_RESULT_ST_SRC0),
@@ -660,8 +660,8 @@ static VkResult pvr_setup_xfb_event_program(struct pvr_cmd_buffer *cmd_buffer)
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
 
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
       .count4 = MAX2(cmd_buffer->state.xfb_state.counter_buffer_count, 1),
 
       .src = pdsc_load_ref(*p, PVR_XFB_INIT_REF_ID_COUNTER_BUFFER_ST_SRC0),
@@ -940,19 +940,23 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
       prev_sub_cmd = cmd_buffer->state.current_sub_cmd;
 
       result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
          return;
+      }
    }
 
    if (prev_sub_cmd) {
       result =
          pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, prev_sub_cmd->type);
-      assert(result == VK_SUCCESS);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
 
       if (prev_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
-         cmd_buffer->state.current_sub_cmd->gfx.dr_info =
-            prev_sub_cmd->gfx.dr_info;
-         prev_sub_cmd->gfx.dr_info = NULL;
+         assert(cmd_buffer->state.current_sub_cmd->gfx.dr_info ==
+                cmd_buffer->state.render_pass_info.dr_info);
 
          /* Use existing render setup, but load color attachments from HW
           * BGOBJ.
@@ -1011,8 +1015,8 @@ pvr_xfb_query_begin_program_generate(struct pvr_cmd_buffer *cmd_buffer,
       .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
       .count4 = 1, /* 1 × 4-byte word: availability flag */
       .src = pdsc_load_ref(*query_program,
                            PVR_XFB_QUERY_BEGIN_REF_ID_AVAILABILITY_ST_SRC0),
@@ -1022,8 +1026,8 @@ pvr_xfb_query_begin_program_generate(struct pvr_cmd_buffer *cmd_buffer,
       .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
       .count4 = 2, /* 2 × 4-byte words: query result counters */
       .src = pdsc_load_ref(*query_program,
                            PVR_XFB_QUERY_BEGIN_REF_ID_RESULT_ST_SRC0),
@@ -1100,8 +1104,8 @@ pvr_xfb_query_store_program_generate(struct pvr_cmd_buffer *cmd_buffer,
       .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
       .count4 = 2, /* 2 × 4-byte words: query result counters */
       .src = pdsc_load_ref(*query_program,
                            PVR_XFB_QUERY_END_REF_ID_RESULT_WRITTEN_ST_SRC0),
@@ -1111,8 +1115,8 @@ pvr_xfb_query_store_program_generate(struct pvr_cmd_buffer *cmd_buffer,
       .cmode = PDSC_CMODE_ST_WRITE_THROUGH,
       .slcmode = PDSC_SLC_MODE_ST_WRITE_THROUGH,
       .ccpri = 0,
-      .ccslc = PDSC_CCSLC_LD_NORMAL,
-      .ccmcu = PDSC_CCMCU_LD_NORMAL,
+      .ccslc = PDSC_CCSLC_ST_LAZY_WRITE_BACK,
+      .ccmcu = PDSC_CCMCU_ST_LAZY_WRITE_BACK,
       .count4 = 1, /* 1 × 4-byte word: availability flag */
       .src = pdsc_load_ref(*query_program,
                            PVR_XFB_QUERY_END_REF_ID_AVAILABILITY_ST_SRC0),

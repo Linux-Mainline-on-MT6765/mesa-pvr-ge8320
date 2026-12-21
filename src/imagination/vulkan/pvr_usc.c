@@ -28,6 +28,7 @@
 #include "pvr_sampler.h"
 #include "pvr_usc.h"
 #include "util/macros.h"
+#include "winsys/pvr_winsys.h"
 
 #define PVR_MAX_SAMPLE_COUNT 8
 
@@ -39,10 +40,9 @@
  * \param data Shader data.
  * \return The finalized PCO shader.
  */
-static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+static pco_shader *
+build_shader_from_lowered_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
-   pco_preprocess_nir(ctx, nir, data);
-   pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
@@ -51,6 +51,14 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    pco_encode_ir(ctx, shader);
 
    return shader;
+}
+
+static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+{
+   pco_preprocess_nir(ctx, nir, data);
+   pco_lower_nir(ctx, nir, data);
+
+   return build_shader_from_lowered_nir(ctx, nir, data);
 }
 
 /**
@@ -96,15 +104,20 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
                                      props->emit_count,
                                      props->shared_words ? "sh" : "imm");
 
-   /* TODO: tile buffer support. */
-
+   bool needs_lowering = props->shared_words &&
+                         props->emit_count > PVR_TRANSFER_MAX_RENDER_TARGETS;
    nir_intrinsic_instr *last_emit = NULL;
    for (unsigned u = 0; u < props->emit_count; ++u) {
+      if (props->shared_words &&
+          props->state_regs[u] != u * PVR_STATE_PBE_DWORDS)
+         needs_lowering = true;
+
       if (u > 0)
          nir_wop_pco(&b);
 
       if (props->tile_buffer_addrs[u]) {
          uint64_t tile_buffer_addr = props->tile_buffer_addrs[u];
+         needs_lowering = true;
 
          unsigned data_size =
             (PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 0U) *
@@ -168,6 +181,7 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
       }
 
       if (props->rta_element_stride[u]) {
+         needs_lowering = true;
          nir_def *state =
             nir_umad64_32(&b,
                           nir_imm_int(&b, props->rta_element_stride[u]),
@@ -185,13 +199,20 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
    assert(last_emit);
    nir_intrinsic_set_freep(last_emit, true);
 
-   /* Just return. */
-   nir_jump(&b, nir_jump_return);
-
    pco_data data = {
       .fs.uses.olchk_skip = true,
    };
-   return build_shader(ctx, b.shader, &data);
+
+   if (needs_lowering) {
+      nir_jump(&b, nir_jump_return);
+      return build_shader(ctx, b.shader, &data);
+   }
+
+   /* Immediate PBE state or standard transfer shared state emits only scalar
+    * constants or preamble loads, WOP and EMITPIX in a single block. Keep
+    * normal postprocessing, including constant CSE and rematerialization.
+    */
+   return build_shader_from_lowered_nir(ctx, b.shader, &data);
 }
 
 /**
@@ -1284,8 +1305,13 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
       b.shader->info.fs.uses_sample_shading = msaa;
 
       shared_regs = ALIGN_POT(shared_regs, 4);
+      nir_def *layer = load_op->clears_loads_state.rta_load_clear
+                          ? nir_load_layer_id(&b)
+                          : NULL;
 
       u_foreach_bit (rt_idx, load_op->clears_loads_state.rt_load_mask) {
+         const bool sample_3d = load_op->clears_loads_state.rt_2d_view_3d_mask &
+                                BITFIELD_BIT(rt_idx);
          nir_def *tex_state = nir_load_preamble(&b, 4, 32, .base = shared_regs);
          nir_def *tex_meta = nir_load_preamble(&b, PCO_IMAGE_META_COUNT, 32, .base = (shared_regs + ROGUE_NUM_TEXSTATE_DWORDS));
          shared_regs += sizeof(struct pvr_image_descriptor) / sizeof(uint32_t);
@@ -1301,16 +1327,15 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          assert(var);
          unsigned chans = glsl_get_vector_elements(var->type);
 
-         /* If this is for a rta then need to load the rta index and override
-          * the texture address to the required layer.
+         /* A layered 2D surface selects a layer by changing its address.
+          * Twiddled 3D surfaces instead select the Z coordinate below.
           */
          nir_def *addr_override = NULL;
-         if (load_op->clears_loads_state.rta_load_clear) {
-            nir_def *array_index = nir_load_layer_id(&b);
+         if (layer && !sample_3d) {
             nir_def *array_stride =
                nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
 
-            nir_def *array_offset = nir_imul(&b, array_index, array_stride);
+            nir_def *array_offset = nir_imul(&b, layer, array_stride);
 
             nir_def *base_addr = usclib_tex_state_address(&b, tex_state);
             nir_def *base_addr_lo = nir_channel(&b, base_addr, 0);
@@ -1337,10 +1362,12 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             .addr_hi = addr_override ? nir_channel(&b, addr_override, 1) : NULL,
          };
 
-         if (load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(rt_idx)) {
+         if (sample_3d) {
             params.sampler_dim = GLSL_SAMPLER_DIM_3D;
             params.coords = nir_pad_vector(&b, params.coords, 3);
             nir_def *z_slice = nir_channel(&b, tex_meta, PCO_IMAGE_META_Z_SLICE);
+            if (layer)
+               z_slice = nir_fadd(&b, z_slice, nir_i2f32(&b, layer));
             params.coords = nir_vector_insert_imm(&b, params.coords, z_slice, 2);
          }
 
@@ -1372,7 +1399,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
 
       shared_regs += tile_buffer_addr_dwords;
 
-      load_op->num_tile_buffers = data.fs.num_tile_buffers;
+      load_op->program.num_tile_buffers = data.fs.num_tile_buffers;
    }
 
    if (!has_non_tile_buffer_stores)
@@ -1380,8 +1407,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
 
    nir_jump(&b, nir_jump_return);
 
-   load_op->const_shareds_count = shared_regs;
-   load_op->shareds_count = shared_regs;
+   load_op->program.shareds_count = shared_regs;
 
    return build_shader(ctx, b.shader, &data);
 }

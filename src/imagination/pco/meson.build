@@ -31,6 +31,7 @@ libpowervr_compiler_files = files(
   'pco_schedule.c',
   'pco_trans_nir.c',
   'pco_validate.c',
+  'pvr_rogue_usc.c',
 )
 
 pco_pygen_dep_files = files('pco_pygen_common.py', 'pco_isa.py', 'pco_ops.py', 'pco_map.py')
@@ -138,7 +139,7 @@ libpowervr_compiler = static_library(
 subdir('uscgen')
 
 if with_tests
-  foreach pco_test : ['vec_passes', 'cf_passes', 'ra_vec_lanes', 'coissue_p0_p1', 'dual_drc']
+  foreach pco_test : ['vec_passes', 'cf_passes', 'ra_vec_lanes', 'coissue_p0_p1', 'dual_drc', 'tex_fastpath', 'barrier_memory', 'inline_ubo', 'fs_corpus']
     pco_test_name = 'pco_' + pco_test
     test(
       pco_test_name,
@@ -146,7 +147,8 @@ if with_tests
         pco_test_name,
         ['tests' / (pco_test + '.c'), pco_builder_ops_h, pco_common_h, pco_ops_h],
         include_directories : [inc_imagination, inc_include, inc_src],
-        dependencies : [dep_csbgen, idep_nir, idep_mesautil],
+        dependencies : [dep_csbgen, idep_nir, idep_mesautil] +
+          (pco_test == 'tex_fastpath' ? [idep_pco_uscgen_programs] : []),
         link_with : [libpowervr_compiler, libpowervr_common],
         c_args : [no_override_init_args, '-Wno-psabi'],
       ),

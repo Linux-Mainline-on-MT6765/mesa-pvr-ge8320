@@ -38,6 +38,13 @@ struct pvr_render_state {
    uint32_t height;
    uint32_t layers;
 
+   /* Dynamic-rendering states are reference counted and owned by the
+    * command buffers that reference them. Framebuffer states are embedded
+    * in the framebuffer allocation and are not reference counted.
+    */
+   bool is_dynamic;
+   uint32_t ref_count;
+
    uint32_t width_alignment;
    uint32_t height_alignment;
 
@@ -75,9 +82,19 @@ VkResult PVR_PER_ARCH(render_state_setup)(
    const VkAllocationCallbacks *pAllocator,
    struct pvr_render_state *rstate,
    uint32_t render_count,
-   const struct pvr_renderpass_hwsetup_render *renders);
+   const struct pvr_renderpass_hwsetup_render *renders,
+   bool defer_spm);
 
 #   define pvr_arch_render_state_setup PVR_PER_ARCH(render_state_setup)
+
+VkResult PVR_PER_ARCH(render_state_ensure_spm)(
+   struct pvr_device *device,
+   struct pvr_render_state *rstate,
+   const struct pvr_renderpass_hwsetup_render *hw_render,
+   bool needs_eot,
+   bool needs_bgobj);
+
+#   define pvr_arch_render_state_ensure_spm PVR_PER_ARCH(render_state_ensure_spm)
 
 VkResult PVR_PER_ARCH(ppp_state_create)(struct pvr_device *device,
                                         uint32_t width,

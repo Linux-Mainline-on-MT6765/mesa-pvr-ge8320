@@ -42,6 +42,7 @@
 
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/rogue_hw_utils.h"
+#include "pdsc/programs/pdsc_pixel_event.h"
 #include "pvr_bo.h"
 #include "vk_debug_utils.h"
 #include "pvr_buffer.h"
@@ -60,6 +61,7 @@
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
 #include "util/log.h"
+#include "util/u_atomic.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
@@ -160,31 +162,42 @@ err_release_lock:
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate)
 {
+   assert(rstate);
+   assert(!rstate->is_dynamic);
+
+   rstate->is_dynamic = true;
+   p_atomic_set(&rstate->ref_count, 1);
+
    simple_mtx_lock(&device->rs_mtx);
    list_addtail(&rstate->link, &device->render_states);
    simple_mtx_unlock(&device->rs_mtx);
 }
 
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate)
+void pvr_rstate_ref(struct pvr_render_state *rstate)
 {
+   if (!rstate || !rstate->is_dynamic)
+      return;
+
+   assert(p_atomic_read(&rstate->ref_count) > 0);
+   p_atomic_inc(&rstate->ref_count);
+}
+
+void pvr_rstate_entry_release(struct pvr_device *device,
+                              struct pvr_render_state *rstate)
+{
+   if (!rstate || !rstate->is_dynamic)
+      return;
+
+   assert(p_atomic_read(&rstate->ref_count) > 0);
+   if (!p_atomic_dec_zero(&rstate->ref_count))
+      return;
+
    simple_mtx_lock(&device->rs_mtx);
-   assert(rstate);
-
-   list_for_each_entry_safe (struct pvr_render_state,
-                             entry,
-                             &device->render_states,
-                             link) {
-      if (entry != rstate)
-         continue;
-
-      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
-      list_del(&entry->link);
-
-      vk_free(&device->vk.alloc, entry);
-   }
-
+   list_delinit(&rstate->link);
    simple_mtx_unlock(&device->rs_mtx);
+
+   pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
+   vk_free(&device->vk.alloc, rstate);
 }
 
 VkResult pvr_AllocateMemory(VkDevice _device,
@@ -272,17 +285,6 @@ VkResult pvr_AllocateMemory(VkDevice _device,
                             mem->bo->size);
          goto err_winsys_buffer_destroy;
       }
-
-      /* From the Vulkan spec:
-       *
-       *    "Importing memory from a file descriptor transfers ownership of
-       *    the file descriptor from the application to the Vulkan
-       *    implementation. The application must not perform any operations on
-       *    the file descriptor after a successful import."
-       *
-       * If the import fails, we leave the file descriptor open.
-       */
-      close(fd_info->fd);
    } else {
       /* Align physical allocations to the page size of the heap that will be
        * used when binding device memory (see pvr_bind_memory()) to ensure the
@@ -310,9 +312,16 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    if (!vk_memory_budget_try_add(device->pdevice->heaps_budget,
                                  mem_type->heapIndex,
                                  mem->bo->size, mem_heap->size)) {
-      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      result = vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                         "Memory heap %u limit exceeded allocating %" PRIu64
+                         " bytes (heap size %" PRIu64 " bytes)",
+                         mem_type->heapIndex, mem->bo->size, mem_heap->size);
       goto err_winsys_buffer_destroy;
    }
+
+   /* Ownership transfers only on success, including the heap limit check. */
+   if (fd_info && fd_info->handleType)
+      close(fd_info->fd);
 
    *pMem = pvr_device_memory_to_handle(mem);
 
@@ -405,8 +414,9 @@ void pvr_FreeMemory(VkDevice _device,
     *   If a memory object is mapped at the time it is freed, it is implicitly
     *   unmapped.
     */
-   if (mem->bo->map)
-      device->ws->ops->buffer_unmap(mem->bo, false);
+   if (mem->bo->map &&
+       device->ws->ops->buffer_unmap(mem->bo, false) != VK_SUCCESS)
+      mesa_loge("pvr: implicit unmap on FreeMemory failed; retaining the mapping");
 
    vk_memory_budget_sub(device->pdevice->heaps_budget,
                         mem_type->heapIndex,
@@ -440,7 +450,20 @@ VkResult pvr_MapMemory2(VkDevice _device,
       const VkMemoryMapPlacedInfoEXT *placed_info =
          vk_find_struct_const(pMemoryMapInfo->pNext,
                               MEMORY_MAP_PLACED_INFO_EXT);
+
+      if (!placed_info || !placed_info->pPlacedAddress)
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "Placed map without an address.");
+
       addr = placed_info->pPlacedAddress;
+
+      /* This driver does not advertise memoryMapRangePlaced: a placed map
+       * covers the whole BO at offset zero, and the requested address is the
+       * mapping base, never a range inside it.
+       */
+      if (offset != 0 || size != mem->bo->size)
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "Placed map must cover the whole BO.");
    }
 
    /* From the Vulkan spec version 1.0.32 docs for MapMemory:
@@ -974,6 +997,35 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+VkResult pvr_gpu_upload_eot_pds(struct pvr_device *device,
+                                const struct pvr_suballoc_bo *usc,
+                                uint32_t usc_temps,
+                                uint32_t alignment,
+                                struct pvr_pds_upload *upload)
+{
+   pdsc_program *program = device->pdsc_precomp_programs.pixel_event_eor;
+   VkResult result =
+      pvr_gpu_upload_pds(device,
+                         pdsc_program_data(program),
+                         pdsc_program_data_size(program) / sizeof(uint32_t),
+                         alignment,
+                         NULL,
+                         0,
+                         0,
+                         alignment,
+                         upload);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pdsc_patch_pixel_event(program,
+                          usc_temps,
+                          usc->dev_addr.addr,
+                          0,
+                          NULL,
+                          pvr_bo_suballoc_get_map_addr(upload->pvr_bo));
+   return VK_SUCCESS;
+}
+
 void pvr_render_targets_fini(struct pvr_render_target *render_targets,
                              uint32_t render_targets_count)
 {
@@ -991,13 +1043,13 @@ void pvr_render_state_cleanup(struct pvr_device *device,
       return;
 
    for (uint32_t i = 0; i < rstate->render_count; i++) {
-      pvr_spm_finish_bgobj_state(device,
-                                 &rstate->spm_bgobj_state_per_render[i]);
+      pvr_spm_finish_bgobj_state(&rstate->spm_bgobj_state_per_render[i]);
 
-      pvr_spm_finish_eot_state(device, &rstate->spm_eot_state_per_render[i]);
+      pvr_spm_finish_eot_state(&rstate->spm_eot_state_per_render[i]);
    }
 
-   pvr_spm_scratch_buffer_release(device, rstate->scratch_buffer);
+   if (rstate->scratch_buffer)
+      pvr_spm_scratch_buffer_release(device, rstate->scratch_buffer);
    pvr_render_targets_fini(rstate->render_targets,
                            rstate->render_targets_count);
    pvr_bo_suballoc_free(rstate->ppp_state_bo);
@@ -1092,7 +1144,19 @@ void pvr_GetDeviceImageMemoryRequirements(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
+   if (pvr_image_init(device, pInfo->pCreateInfo, &image) != VK_SUCCESS) {
+      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
+      vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {
+         if (sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            VkMemoryDedicatedRequirements *req =
+               (VkMemoryDedicatedRequirements *)ext;
+            req->prefersDedicatedAllocation = VK_FALSE;
+            req->requiresDedicatedAllocation = VK_FALSE;
+         }
+      }
+      vk_image_finish(&image.vk);
+      return;
+   }
 
    VkImageMemoryRequirementsInfo2 image_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,

@@ -32,38 +32,15 @@
 #include "pvr_common.h"
 #include "pvr_csb.h"
 #include "pvr_limits.h"
+#include "pvr_rogue_render.h"
 #include "pvr_types.h"
 
 struct pvr_device;
 struct pvr_device_info;
 struct pvr_render_ctx;
 struct pvr_rt_dataset;
+struct pvr_sub_cmd_gfx;
 struct vk_sync;
-
-/* Macrotile information. */
-struct pvr_rt_mtile_info {
-   uint32_t tile_size_x;
-   uint32_t tile_size_y;
-
-   uint32_t num_tiles_x;
-   uint32_t num_tiles_y;
-
-   uint32_t tiles_per_mtile_x;
-   uint32_t tiles_per_mtile_y;
-
-   uint32_t x_tile_max;
-   uint32_t y_tile_max;
-
-   uint32_t mtiles_x;
-   uint32_t mtiles_y;
-
-   uint32_t mtile_x1;
-   uint32_t mtile_y1;
-   uint32_t mtile_x2;
-   uint32_t mtile_y2;
-   uint32_t mtile_x3;
-   uint32_t mtile_y3;
-};
 
 /* FIXME: Turn 'struct pvr_sub_cmd' into 'struct pvr_job' and change 'struct
  * pvr_render_job' to subclass it? This is approximately what v3dv does
@@ -133,6 +110,11 @@ struct pvr_render_job {
     */
    uint32_t max_tiles_in_flight;
 
+   /* PBE slots that store to slices of a 3D image. The packed words
+    * hold the base slice; submission adds the current view index.
+    */
+   uint32_t pbe_3d_slice_mrt_mask;
+
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
    uint64_t pr_pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
@@ -142,7 +124,6 @@ struct pvr_render_job {
       struct {
          uint32_t pds_pixel_event_data_offset;
          uint64_t pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
-         uint64_t pr_pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
       } view[PVR_MAX_MULTIVIEW];
 
       /* True if pds_pixel_event_data_offset should be taken from the first
@@ -150,8 +131,8 @@ struct pvr_render_job {
        */
       bool force_pds_pixel_event_data_offset_zero : 1;
 
-      /* True if a partial render job uses the same EOT program data for a
-       * pixel event as the fragment job and not from the scratch buffer.
+      /* True if a partial render uses the fragment job's PBE state and
+       * pixel-event data instead of writing to the scratch buffer.
        */
       bool use_pds_pixel_event_data_offset : 1;
 
@@ -188,7 +169,8 @@ VkResult PVR_PER_ARCH(render_target_dataset_create)(
       PVR_PER_ARCH(render_target_dataset_create)
 
 VkResult PVR_PER_ARCH(render_job_submit)(struct pvr_render_ctx *ctx,
-                                         struct pvr_render_job *job,
+                                         const struct pvr_render_job *job,
+                                         const struct pvr_sub_cmd_gfx *sub_cmd,
                                          pvr_dev_addr_t depth_bias_table_addr,
                                          struct vk_sync *wait_geom,
                                          struct vk_sync *wait_frag,

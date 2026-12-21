@@ -63,6 +63,7 @@ struct pvr_device {
 
    struct pvr_queue *queues;
    uint32_t queue_count;
+   bool tex_fastpath;
 
    /* Running count of the number of job submissions across all queue. */
    uint32_t global_cmd_buffer_submit_count;
@@ -202,8 +203,17 @@ struct pvr_device {
       pdsc_program *xfb_query_end;
    } pdsc_precomp_programs;
 
+   struct {
+      struct pvr_suballoc_bo *usc;
+      struct pvr_pds_upload pds;
+   } empty_eot;
+
    simple_mtx_t rs_mtx;
    struct list_head render_states;
+
+   simple_mtx_t load_op_cache_mtx;
+   struct list_head load_op_cache;
+   uint32_t load_op_cache_count;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
@@ -259,6 +269,12 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
                             uint32_t code_alignment,
                             uint64_t min_alignment,
                             struct pvr_pds_upload *const pds_upload_out);
+VkResult pvr_gpu_upload_eot_pds(struct pvr_device *device,
+                                const struct pvr_suballoc_bo *usc,
+                                uint32_t usc_temps,
+                                uint32_t alignment,
+                                struct pvr_pds_upload *upload);
+
 VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             const void *code,
                             size_t code_size,
@@ -268,8 +284,10 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);
 
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate);
+void pvr_rstate_ref(struct pvr_render_state *rstate);
+
+void pvr_rstate_entry_release(struct pvr_device *device,
+                              struct pvr_render_state *rstate);
 
 void pvr_render_targets_fini(struct pvr_render_target *render_targets,
                              uint32_t render_targets_count);

@@ -50,7 +50,7 @@
 
 struct pvr_transfer_frag_store_entry_data {
    pvr_dev_addr_t kick_usc_pds_offset;
-   struct pvr_bo *kick_usc_pds_upload;
+   struct pvr_suballoc_bo *kick_usc_pds_upload;
 
    struct pvr_suballoc_bo *usc_upload;
    struct pvr_tq_frag_sh_reg_layout sh_reg_layout;
@@ -96,14 +96,29 @@ static uint32_t pvr_transfer_frag_shader_key(
 {
    const struct pvr_tq_layer_properties *layer = &shader_props->layer_props;
    uint32_t resolve_op_num = max_multisample + PVR_RESOLVE_SAMPLE0;
-
-   uint32_t num_layers_bits = util_logbase2_ceil(PVR_TRANSFER_MAX_LAYERS + 1U);
    uint32_t layer_float_bits = util_logbase2_ceil(PVR_INT_COORD_SET_FLOATS_NUM);
    uint32_t pixel_src_bits = util_logbase2_ceil(PVR_TRANSFER_PBE_PIXEL_SRC_NUM);
    uint32_t byte_unwind_bits = util_logbase2_ceil(PVR_TRANSFER_BYTE_UNWIND_MAX);
    uint32_t resolve_op_bits = util_logbase2_ceil(resolve_op_num);
    uint32_t sample_cnt_bits = util_last_bit(util_logbase2(max_multisample));
    uint32_t hash = 0U;
+
+   /* Every variable field must fit its key width. */
+   assert((uint32_t)layer->layer_floats < (1U << layer_float_bits));
+   assert((uint32_t)layer->sample <= 1U);
+   assert((uint32_t)layer->pbe_format < (1U << pixel_src_bits));
+   assert((uint32_t)layer->resolve_op < resolve_op_num);
+   assert(util_is_power_of_two_nonzero(layer->sample_count));
+   assert((uint32_t)util_logbase2(layer->sample_count) <
+          (1U << sample_cnt_bits));
+   assert((uint32_t)layer->msaa <= 1U);
+   assert(layer->byte_unwind < PVR_TRANSFER_BYTE_UNWIND_MAX);
+   assert((uint32_t)layer->linear <= 1U);
+   assert((uint32_t)shader_props->full_rate <= 1U);
+   assert((uint32_t)shader_props->iterated <= 1U);
+   assert((uint32_t)shader_props->pick_component <= 1U);
+   assert((uint32_t)shader_props->fetch_dst_texture <= 1U);
+   assert((uint32_t)shader_props->const_source <= 1U);
 
 #if MESA_DEBUG
    uint32_t max_shift = 0U;
@@ -118,63 +133,33 @@ static uint32_t pvr_transfer_frag_shader_key(
 #   define shift_hash(hash, num) hash <<= (num)
 #endif
 
-   /* Hash layer info. */
-
    shift_hash(hash, layer_float_bits);
-   hash |= (uint32_t)shader_props->layer_props.layer_floats;
-
+   hash |= (uint32_t)layer->layer_floats;
    shift_hash(hash, 1U);
-   hash |= layer->sample;
-
-   shift_hash(hash, 1U);
-   hash |= (uint32_t)false;
-
-   shift_hash(hash, 1U);
-   hash |= (uint32_t)false;
-
+   hash |= (uint32_t)layer->sample;
    shift_hash(hash, pixel_src_bits);
    hash |= (uint32_t)layer->pbe_format;
-
    shift_hash(hash, resolve_op_bits);
    hash |= (uint32_t)layer->resolve_op;
-
-   assert(util_is_power_of_two_nonzero(layer->sample_count));
    shift_hash(hash, sample_cnt_bits);
    hash |= (uint32_t)util_logbase2(layer->sample_count);
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)layer->msaa;
-
    shift_hash(hash, byte_unwind_bits);
    hash |= layer->byte_unwind;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)layer->linear;
 
-   /* End layer info. */
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->full_rate;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->iterated;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->pick_component;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->fetch_dst_texture;
-
    shift_hash(hash, 1U);
    hash |= (uint32_t)shader_props->const_source;
-
-   shift_hash(hash, num_layers_bits);
-   /* Just 1 layer. */
-   hash |= 1;
-
-   shift_hash(hash, 3U);
-   /* alpha type none */
-   hash |= 0;
 
 #undef shift_hash
 
@@ -284,23 +269,23 @@ static VkResult pvr_transfer_frag_store_entry_data_create(
                                            shader_props->full_rate),
    };
 
-   result = pvr_bo_alloc(device,
-                         device->heaps.pds_heap,
-                         pdsc_program_linked_size(p, 32),
-                         16,
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &entry_data->kick_usc_pds_upload);
+   /* This linked program is patched once, before the cache entry is
+    * published. Give it a private slice of the existing PDS heap backing.
+    */
+   const unsigned code_offset = 32;
+   result = pvr_bo_suballoc(&device->suballoc_pds,
+                            pdsc_program_linked_size(p, code_offset),
+                            code_offset,
+                            true,
+                            &entry_data->kick_usc_pds_upload);
    if (result != VK_SUCCESS)
       goto err_free_usc_upload;
 
-   void *patch_addr =
-      pdsc_program_write_linked(p,
-                                entry_data->kick_usc_pds_upload->bo->map,
-                                32);
-
+   void *map = pvr_bo_suballoc_get_map_addr(entry_data->kick_usc_pds_upload);
+   void *patch_addr = pdsc_program_write_linked(p, map, code_offset);
    pdsc_patch_kick_usc(p, &doutu, patch_addr);
 
-   dev_addr = entry_data->kick_usc_pds_upload->vma->dev_addr;
+   dev_addr = entry_data->kick_usc_pds_upload->dev_addr;
    dev_addr.addr -= device->heaps.pds_heap->base_addr.addr;
    entry_data->kick_usc_pds_offset = dev_addr;
 
@@ -318,19 +303,16 @@ err_free_entry:
 }
 
 static void inline pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(
-   struct pvr_device *device,
    const struct pvr_transfer_frag_store_entry_data *entry_data)
 {
-   pvr_bo_free(device, entry_data->kick_usc_pds_upload);
+   pvr_bo_suballoc_free(entry_data->kick_usc_pds_upload);
    pvr_bo_suballoc_free(entry_data->usc_upload);
 }
 
 static void inline pvr_transfer_frag_store_entry_data_destroy(
-   struct pvr_device *device,
    const struct pvr_transfer_frag_store_entry_data *entry_data)
 {
-   pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(device,
-                                                             entry_data);
+   pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(entry_data);
    /* Casting away the const :( */
    ralloc_free((void *)entry_data);
 }
@@ -364,7 +346,7 @@ static VkResult pvr_transfer_frag_store_get_entry(
                                       to_hash_table_key(key),
                                       (void *)entry_data);
       if (!entry) {
-         pvr_transfer_frag_store_entry_data_destroy(device, entry_data);
+         pvr_transfer_frag_store_entry_data_destroy(entry_data);
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
@@ -398,8 +380,7 @@ VkResult pvr_transfer_frag_store_get_shader_info(
    return VK_SUCCESS;
 }
 
-void pvr_transfer_frag_store_fini(struct pvr_device *device,
-                                  struct pvr_transfer_frag_store *store)
+void pvr_transfer_frag_store_fini(struct pvr_transfer_frag_store *store)
 {
    hash_table_foreach_remove(store->hash_table, entry)
    {
@@ -408,7 +389,6 @@ void pvr_transfer_frag_store_fini(struct pvr_device *device,
        * unliking.
        */
       pvr_transfer_frag_store_entry_data_destroy_no_ralloc_free(
-         device,
          to_pvr_entry_data(entry));
    }
 

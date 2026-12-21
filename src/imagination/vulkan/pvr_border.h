@@ -24,20 +24,23 @@
 #ifndef PVR_BORDER_H
 #define PVR_BORDER_H
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 
+#include "common/pvr_border.h"
 #include "util/bitset.h"
 
 #include "pvr_csb.h"
 #include "pvr_macros.h"
 
-#define PVR_BORDER_COLOR_TABLE_NR_ENTRIES \
-   (ROGUE_TEXSTATE_SAMPLER_WORD0_BORDERCOLOR_INDEX_MAX_SIZE + 1)
-
-#define PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES \
-   (VK_BORDER_COLOR_INT_OPAQUE_WHITE + 1)
+static_assert(PVR_BORDER_COLOR_TABLE_NR_ENTRIES ==
+                 ROGUE_TEXSTATE_SAMPLER_WORD0_BORDERCOLOR_INDEX_MAX_SIZE + 1,
+              "Border palette size must match the hardware index field");
+static_assert(PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES ==
+                 VK_BORDER_COLOR_INT_OPAQUE_WHITE + 1,
+              "Built-in border palette slots must match Vulkan border colors");
 
 #define PVR_BORDER_COLOR_TABLE_NR_CUSTOM_ENTRIES \
    (PVR_BORDER_COLOR_TABLE_NR_ENTRIES -          \

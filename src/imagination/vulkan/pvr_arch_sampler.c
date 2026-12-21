@@ -14,6 +14,7 @@
 #include "pvr_sampler.h"
 
 #include "vk_log.h"
+#include "util/u_math.h"
 
 #include "pvr_border.h"
 #include "pvr_csb.h"
@@ -117,6 +118,44 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          VK_COMPARE_OP_NEVER;
    }
 
+   /* GE8320 has no enhanced TPU border colour table, so its compressed
+    * border entry stores a raw ETC2 block.  An ETC2 RGB8A1 punchthrough block
+    * can only decode transparent texels as (0, 0, 0, 0), and ETC2 gather taps
+    * on border lanes lose custom border values.  Pass the linear clamped RGB
+    * bits (and quantized alpha for gather) through the sampler metadata dwords
+    * so the shader can apply additive punchthrough correction or gather lane
+    * replacement.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, sampler_etc2_border_meta) &&
+       pCreateInfo->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+      const float r = CLAMP(sampler->vk.border_color_value.float32[0], 0.0f, 1.0f);
+      const float g = CLAMP(sampler->vk.border_color_value.float32[1], 0.0f, 1.0f);
+      const float b = CLAMP(sampler->vk.border_color_value.float32[2], 0.0f, 1.0f);
+
+      bool punchthrough = sampler->vk.border_color_value.float32[3] < 0.5f &&
+          (sampler->vk.border_color_value.float32[0] != 0.0f ||
+           sampler->vk.border_color_value.float32[1] != 0.0f ||
+           sampler->vk.border_color_value.float32[2] != 0.0f);
+      bool gather = sampler->vk.format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+                    sampler->vk.format == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK ||
+                    sampler->vk.format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+
+      if (punchthrough || gather) {
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_R] = fui(r);
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_G] = fui(g);
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_B] = fui(b);
+         if (punchthrough)
+            sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] |=
+               PCO_SAMPLER_BORDER_PUNCHTHROUGH;
+         if (gather) {
+            unsigned alpha = float_to_ubyte(sampler->vk.border_color_value.float32[3]);
+            sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] |=
+               PCO_SAMPLER_BORDER_GATHER |
+               (alpha << PCO_SAMPLER_BORDER_ALPHA_SHIFT);
+         }
+      }
+   }
+
    pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       const float lod_clamp_max = (float)ROGUE_TEXSTATE_CLAMP_MAX /
@@ -203,6 +242,57 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
    }
 
+   /* Cache the GE8320 workaround eligibility predicates in the sampler meta
+    * word so shaders don't have to decode the full descriptor per fragment.
+    */
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 hw_word0;
+   uint32_t meta = sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP];
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0],
+                                       &hw_word0);
+
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, sampler_snorm_raw_filter)) {
+      bool normalized = !hw_word0.non_normalized_coords;
+      bool addr_u_ok = hw_word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_REPEAT ||
+                       hw_word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_FLIP ||
+                       hw_word0.addrmode_u ==
+                          ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+      bool addr_v_ok = hw_word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_REPEAT ||
+                       hw_word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_FLIP ||
+                       hw_word0.addrmode_v ==
+                          ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+
+      if (normalized)
+         meta |= PCO_SAMPLER_NORMALIZED;
+      if (hw_word0.anisoctl == ROGUE_TEXSTATE_ANISOCTL_DISABLED &&
+          hw_word0.magfilter == ROGUE_TEXSTATE_FILTER_LINEAR &&
+          hw_word0.minfilter == ROGUE_TEXSTATE_FILTER_LINEAR &&
+          (normalized ? addr_u_ok && addr_v_ok
+                      : hw_word0.addrmode_u ==
+                              ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE &&
+                           hw_word0.addrmode_v ==
+                              ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE))
+         meta |= PCO_SAMPLER_SNORM_RAW_FILTER;
+   }
+
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, sampler_etc2_border_meta)) {
+      if ((meta & PCO_SAMPLER_BORDER_PUNCHTHROUGH) &&
+          (hw_word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER ||
+           hw_word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER) &&
+          hw_word0.anisoctl == ROGUE_TEXSTATE_ANISOCTL_DISABLED &&
+          hw_word0.magfilter == hw_word0.minfilter)
+         meta |= PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK;
+      if (!hw_word0.mipfilter)
+         meta |= PCO_SAMPLER_MIPFILTER_POINT;
+      if (hw_word0.maxlod < 32)
+         meta |= PCO_SAMPLER_MAXLOD_LT_HALF;
+   }
+
+   if (meta & (PCO_SAMPLER_SNORM_RAW_FILTER |
+               PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK))
+      meta |= PCO_GE8320_TEX_FIXUP;
+
+   sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] = meta;
+
 #ifndef NDEBUG
    /* YUV plane addresses are stored in the sampler on rogue. We need to add
     * them whilst writing descriptor sets. We assert here that none of the
@@ -219,8 +309,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    /* Setup gather sampler. */
 
-   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0;
-   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0], &word0);
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0 = hw_word0;
    word0.mipfilter = false;
    word0.minfilter = ROGUE_TEXSTATE_FILTER_LINEAR;
    word0.magfilter = ROGUE_TEXSTATE_FILTER_LINEAR;

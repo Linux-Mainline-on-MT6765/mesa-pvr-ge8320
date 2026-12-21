@@ -44,8 +44,7 @@ struct pvr_transfer_frag_store {
 
 VkResult pvr_transfer_frag_store_init(struct pvr_device *device,
                                       struct pvr_transfer_frag_store *store);
-void pvr_transfer_frag_store_fini(struct pvr_device *device,
-                                  struct pvr_transfer_frag_store *store);
+void pvr_transfer_frag_store_fini(struct pvr_transfer_frag_store *store);
 
 VkResult pvr_transfer_frag_store_get_shader_info(
    struct pvr_device *device,

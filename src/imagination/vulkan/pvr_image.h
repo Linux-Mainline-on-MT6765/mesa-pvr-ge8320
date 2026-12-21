@@ -165,13 +165,21 @@ pvr_image_view_get_image(const struct pvr_image_view *const iview)
    return vk_to_pvr_image(iview->vk.image);
 }
 
+static inline bool
+pvr_image_view_is_3d_slice(const struct pvr_image_view *iview)
+{
+   return (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D ||
+           iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
+          iview->vk.image->image_type == VK_IMAGE_TYPE_3D;
+}
+
 void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout);
 
-void pvr_image_init(struct pvr_device *device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    struct pvr_image *image);
+VkResult pvr_image_init(struct pvr_device *device,
+                        const VkImageCreateInfo *pCreateInfo,
+                        struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
 
 #endif /* PVR_IMAGE_H */

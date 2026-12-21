@@ -300,7 +300,8 @@ dual_drc_counter_available(pco_func *func)
 
 bool pco_dual_drc_shader(const pco_shader *shader)
 {
-   return wdf_ge8320_fs(shader) && pco_dual_drc_enabled();
+   return wdf_ge8320_fs(shader) &&
+          (pco_ctx_perf_options(shader->ctx) & PCO_PERF_DUAL_DRC);
 }
 
 static void

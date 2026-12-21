@@ -1089,12 +1089,11 @@ static bool pvr_physical_device_setup_pipeline_cache(
    struct pvr_physical_device *const pdevice)
 {
 #ifdef ENABLE_SHADER_CACHE
-   const struct pvr_instance *instance = pdevice->instance;
    char device_id[BLAKE3_KEY_LEN * 2 + 1];
    char driver_id[BLAKE3_KEY_LEN * 2 + 1];
 
    _mesa_blake3_format(device_id, pdevice->device_uuid);
-   _mesa_blake3_format(driver_id, instance->driver_build_sha);
+   _mesa_blake3_format(driver_id, pdevice->cache_uuid);
 
    pdevice->vk.disk_cache = disk_cache_create(device_id, driver_id, 0U);
    return !!pdevice->vk.disk_cache;
@@ -1121,7 +1120,11 @@ static void
 pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
                    uint8_t uuid_out[const static BLAKE3_KEY_LEN])
 {
-   const struct pvr_instance *instance = pdevice->instance;
+   /* A distinct version tag keeps the Vulkan cache UUID and the Mesa disk
+    * namespace from reusing entries written for the removed compiled-pipeline
+    * cache.
+    */
+   static const char cache_version[] = "pvr-vk-cache-2";
    static const char *cache_str = "cache";
    blake3_hasher blake3_ctx;
 
@@ -1131,8 +1134,8 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
                      pdevice->device_uuid,
                      sizeof(pdevice->device_uuid));
    _mesa_blake3_update(&blake3_ctx,
-                     instance->driver_build_sha,
-                     sizeof(instance->driver_build_sha));
+                     cache_version,
+                     sizeof(cache_version) - 1);
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 

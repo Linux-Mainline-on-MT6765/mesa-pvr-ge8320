@@ -1227,7 +1227,7 @@ vk_queue_merge_submit(struct vk_queue *queue,
 static VkResult
 vk_queue_signal_sync(struct vk_queue *queue,
                      struct vk_sync *sync,
-                     uint32_t signal_value)
+                     uint32_t signal_payload)
 {
    struct vk_queue_submit *submit =
       vk_queue_submit_alloc(queue, 0, 0, 0, 0, 0, 0, 0, 1, false,
@@ -1235,7 +1235,7 @@ vk_queue_signal_sync(struct vk_queue *queue,
    if (unlikely(submit == NULL))
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   vk_queue_submit_add_sync_signal(queue, submit, sync, signal_value);
+   vk_queue_submit_add_sync_signal(queue, submit, sync, signal_payload);
 
    VkResult result;
    switch (queue->submit.mode) {

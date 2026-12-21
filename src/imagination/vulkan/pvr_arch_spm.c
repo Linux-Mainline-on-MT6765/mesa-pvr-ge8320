@@ -34,7 +34,6 @@
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_isa_pack.h"
 #include "pdsc/programs/pdsc_kick_usc.h"
-#include "pdsc/programs/pdsc_pixel_event.h"
 #include "pdsc/programs/pdsc_texture_uniform.h"
 
 struct pvr_spm_scratch_buffer {
@@ -367,47 +366,6 @@ static uint64_t pvr_spm_setup_pbe_eight_dword_write(
 }
 
 /**
- * \brief Create and upload the EOT PDS program.
- *
- * Essentially DOUTU the USC EOT shader.
- */
-/* TODO: See if we can dedup this with
- * pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload().
- */
-static VkResult pvr_pds_pixel_event_program_create_and_upload(
-   struct pvr_device *device,
-   const struct pvr_suballoc_bo *usc_eot_program,
-   uint32_t usc_temp_count,
-   struct pvr_pds_upload *const pds_upload_out)
-{
-   pdsc_program *pixel_event = device->pdsc_precomp_programs.pixel_event_eor;
-   VkResult result;
-
-   result =
-      pvr_gpu_upload_pds(device,
-                         pdsc_program_data(pixel_event),
-                         pdsc_program_data_size(pixel_event) / sizeof(uint32_t),
-                         4,
-                         NULL,
-                         0,
-                         0,
-                         4,
-                         pds_upload_out);
-   if (result != VK_SUCCESS)
-      return result;
-
-   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload_out->pvr_bo);
-   pdsc_patch_pixel_event(pixel_event,
-                          usc_temp_count,
-                          usc_eot_program->dev_addr.addr,
-                          0,
-                          NULL,
-                          pds_data);
-
-   return VK_SUCCESS;
-}
-
-/**
  * \brief Sets up the End of Tile (EOT) program for SPM.
  *
  * This sets up an EOT program to store the render pass'es on-chip and
@@ -561,13 +519,14 @@ VkResult pvr_arch_spm_init_eot_state(
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_pds_pixel_event_program_create_and_upload(
-      device,
-      spm_eot_state->usc_eot_program,
-      usc_temp_count,
-      &pds_eot_program);
+   result = pvr_gpu_upload_eot_pds(device,
+                                   spm_eot_state->usc_eot_program,
+                                   usc_temp_count,
+                                   4,
+                                   &pds_eot_program);
    if (result != VK_SUCCESS) {
       pvr_bo_suballoc_free(spm_eot_state->usc_eot_program);
+      spm_eot_state->usc_eot_program = NULL;
       return result;
    }
 
@@ -651,14 +610,14 @@ pvr_spm_setup_texture_state_words(struct pvr_device *device,
 /* FIXME: Can we dedup this with pvr_load_op_pds_data_create_and_upload() ? */
 static VkResult
 pvr_pds_bgnd_program_create_and_upload(struct pvr_device *device,
-                                       const struct pvr_bo *consts_buffer,
+                                       pvr_dev_addr_t consts_addr,
                                        uint32_t const_shared_regs,
                                        struct pvr_pds_upload *pds_upload_out)
 {
    VkResult result;
 
    struct pdsc_texture_uniform_arguments args = {
-      .buffer_addr = consts_buffer->vma->dev_addr.addr,
+      .buffer_addr = consts_addr.addr,
       .buffer_count = const_shared_regs,
    };
 
@@ -701,7 +660,6 @@ VkResult pvr_arch_spm_init_bgobj_state(
    struct pvr_spm_per_load_program_state *load_program_state;
    struct pvr_pds_upload pds_texture_data_upload;
    struct pvr_sampler_descriptor *descriptor;
-   uint64_t consts_buffer_size;
    uint32_t dword_count;
    uint32_t *mem_ptr;
    VkResult result;
@@ -726,18 +684,21 @@ VkResult pvr_arch_spm_init_bgobj_state(
 
    const uint32_t spm_load_program_idx = pvr_uscgen_spm_load_index(&props);
 
-   consts_buffer_size = PVR_DW_TO_BYTES(pvr_uscgen_spm_load_data_size(&props));
+   const uint32_t const_shared_regs = pvr_uscgen_spm_load_data_size(&props);
+   const uint32_t consts_buffer_size = PVR_DW_TO_BYTES(const_shared_regs);
 
-   result = pvr_bo_alloc(device,
-                         device->heaps.general_heap,
-                         consts_buffer_size,
-                         sizeof(uint32_t),
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &spm_bgobj_state->consts_buffer);
+   /* Preamble addresses can leave gaps between sampler, texture, and tile
+    * buffer entries. Clear unused words when recycling upload storage.
+    */
+   result = pvr_bo_suballoc(&device->suballoc_general,
+                           consts_buffer_size,
+                           sizeof(uint32_t),
+                           true,
+                           &spm_bgobj_state->consts_buffer);
    if (result != VK_SUCCESS)
       return result;
 
-   mem_ptr = spm_bgobj_state->consts_buffer->bo->map;
+   mem_ptr = pvr_bo_suballoc_get_map_addr(spm_bgobj_state->consts_buffer);
 
    for (unsigned u = 0; u < hw_render->tile_buffers_count; ++u) {
       unsigned tile_buffer_addr_location = pvr_uscgen_spm_buffer_data(u, true);
@@ -802,11 +763,11 @@ VkResult pvr_arch_spm_init_bgobj_state(
    load_program_state =
       &device->spm_load_state.load_program[spm_load_program_idx];
 
-   result =
-      pvr_pds_bgnd_program_create_and_upload(device,
-                                             spm_bgobj_state->consts_buffer,
-                                             consts_buffer_size,
-                                             &pds_texture_data_upload);
+   result = pvr_pds_bgnd_program_create_and_upload(
+      device,
+      spm_bgobj_state->consts_buffer->dev_addr,
+      const_shared_regs,
+      &pds_texture_data_upload);
    if (result != VK_SUCCESS)
       goto err_free_consts_buffer;
 
@@ -855,7 +816,7 @@ VkResult pvr_arch_spm_init_bgobj_state(
    return VK_SUCCESS;
 
 err_free_consts_buffer:
-   pvr_bo_free(device, spm_bgobj_state->consts_buffer);
+   pvr_bo_suballoc_free(spm_bgobj_state->consts_buffer);
 
    return result;
 }
