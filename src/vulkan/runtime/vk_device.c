@@ -722,6 +722,12 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
    uint32_t wait_count = 0, reset_count = 0, signal_count = 0;
    VkResult result = VK_SUCCESS;
 
+   if (waits == NULL || wait_points == NULL || resets == NULL ||
+       signals == NULL || signal_points == NULL) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail;
+   }
+
    for (uint32_t i = 0; i < wait_semaphore_count; i++) {
       VK_FROM_HANDLE(vk_semaphore, semaphore, wait_semaphores[i].semaphore);
 
@@ -732,7 +738,7 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
                        wait_semaphores[i].value : 0,
       };
       struct vk_sync_timeline_point *wait_point = NULL;
-      VkResult result = vk_sync_wait_unwrap(device, &wait, &wait_point);
+      result = vk_sync_wait_unwrap(device, &wait, &wait_point);
       if (unlikely(result != VK_SUCCESS))
          goto fail;
 
@@ -761,7 +767,7 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
                          signal_semaphores[i].value : 0,
       };
       struct vk_sync_timeline_point *signal_point = NULL;
-      VkResult result = vk_sync_signal_unwrap(device, &signal, &signal_point);
+      result = vk_sync_signal_unwrap(device, &signal, &signal_point);
       if (unlikely(result != VK_SUCCESS))
          goto fail;
 
@@ -778,7 +784,7 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
          .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
       };
       struct vk_sync_timeline_point *signal_point = NULL;
-      VkResult result = vk_sync_signal_unwrap(device, &signal, &signal_point);
+      result = vk_sync_signal_unwrap(device, &signal, &signal_point);
       if (unlikely(result != VK_SUCCESS))
          goto fail;
 
@@ -848,6 +854,11 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
    }
 
 fail:
+
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if (wait_points[i] != NULL)
+         vk_sync_timeline_point_unref(device, wait_points[i]);
+   }
 
    for (uint32_t i = 0; i < signal_count; i++) {
       if (signal_points[i] != NULL)
