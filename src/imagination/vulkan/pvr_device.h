@@ -29,6 +29,7 @@
 #include "pdsc/pdsc.h"
 #include "pvr_bo.h"
 #include "pvr_common.h"
+#include "pvr_eot_cache.h"
 #include "pvr_macros.h"
 #include "pvr_spm.h"
 #include "pvr_usc.h"
@@ -207,6 +208,7 @@ struct pvr_device {
       struct pvr_suballoc_bo *usc;
       struct pvr_pds_upload pds;
    } empty_eot;
+   struct pvr_eot_cache eot_cache;
 
    simple_mtx_t rs_mtx;
    struct list_head render_states;

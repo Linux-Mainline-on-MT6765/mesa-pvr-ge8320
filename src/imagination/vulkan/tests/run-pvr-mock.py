@@ -17,6 +17,7 @@ TARGETS = {
     "rt-dataset-cache": ("pvr_rt_dataset.c", "pvr_rt_dataset_cache_test.c",
                          ("src/util/futex.c",)),
     "dynamic-render-info": ("pvr_arch_cmd_buffer.c", "pvr_dynamic_render_info_test.c", ()),
+    "eot-cache": ("pvr_eot_cache.c", "pvr_eot_cache_test.c", ("src/util/futex.c",)),
 }
 
 

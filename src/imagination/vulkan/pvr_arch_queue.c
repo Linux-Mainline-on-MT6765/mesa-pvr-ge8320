@@ -117,9 +117,11 @@ void PVR_PER_ARCH(dump_submit_stats)(const struct pvr_device *device)
       fprintf(stderr, " fallback_%s=%" PRIu64, fallback_names[i],
               LOAD_STAT(fallback_counts[i]));
    fprintf(stderr, " rt_cache_hits=%" PRIu64 " rt_cache_misses=%" PRIu64
-           " rt_cache_evictions=%" PRIu64,
+           " rt_cache_evictions=%" PRIu64 " eot_cache_hits=%" PRIu64
+           " eot_cache_misses=%" PRIu64,
            device->rt_cache_hits, device->rt_cache_misses,
-           device->rt_cache_evictions);
+           device->rt_cache_evictions, device->eot_cache.hits,
+           device->eot_cache.misses);
    fputc('\n', stderr);
 #undef LOAD_STAT
 }

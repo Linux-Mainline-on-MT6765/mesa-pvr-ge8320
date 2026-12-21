@@ -270,6 +270,8 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer,
       list_del(&suballoc_bo->link);
       pvr_bo_suballoc_free(suballoc_bo);
    }
+   pvr_eot_cache_unpin(&cmd_buffer->device->eot_cache,
+                       &cmd_buffer->eot_cache_slots);
 
    /* At the end of any graphics job, all of these get moved elsewhere */
    assert(list_is_empty(&cmd_buffer->deferred_clears));
@@ -558,33 +560,6 @@ pvr_arch_cmd_buffer_upload_general(struct pvr_cmd_buffer *const cmd_buffer,
    return VK_SUCCESS;
 }
 
-static VkResult
-pvr_cmd_buffer_upload_usc(struct pvr_cmd_buffer *const cmd_buffer,
-                          const void *const code,
-                          const size_t code_size,
-                          uint64_t code_alignment,
-                          struct pvr_suballoc_bo **const pvr_bo_out)
-{
-   struct pvr_device *const device = cmd_buffer->device;
-   const uint32_t cache_line_size =
-      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
-   struct pvr_suballoc_bo *suballoc_bo;
-   VkResult result;
-
-   code_alignment = MAX2(code_alignment, cache_line_size);
-
-   result =
-      pvr_gpu_upload_usc(device, code, code_size, code_alignment, &suballoc_bo);
-   if (result != VK_SUCCESS)
-      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-
-   list_add(&suballoc_bo->link, &cmd_buffer->bo_list);
-
-   *pvr_bo_out = suballoc_bo;
-
-   return VK_SUCCESS;
-}
-
 VkResult
 pvr_arch_cmd_buffer_upload_pds(struct pvr_cmd_buffer *const cmd_buffer,
                                const uint32_t *data,
@@ -644,6 +619,7 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
    const unsigned *tile_buffer_ids,
    unsigned long *layer_size,
    unsigned pixel_output_width,
+   bool cacheable,
    struct pvr_pds_upload *const pds_upload_out)
 {
    struct pvr_device *const device = cmd_buffer->device;
@@ -656,7 +632,6 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
       .state_words = pbe_cs_words,
    };
    uint32_t usc_temp_count;
-   pco_shader *eot;
    VkResult result;
 
    bool has_tile_buffers = false;
@@ -683,20 +658,23 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
          props.msaa_samples = 1;
    }
 
-   eot =
-      pvr_usc_eot(device->pdevice->pco_ctx, &props, &device->pdevice->dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
+   if (cacheable) {
+      result = pvr_eot_cache_get(device,
+                                 &cmd_buffer->eot_cache_slots,
+                                 &props,
+                                 &usc_eot_program,
+                                 &usc_temp_count);
+      if (result != VK_SUCCESS)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   }
 
-   result = pvr_cmd_buffer_upload_usc(cmd_buffer,
-                                      pco_shader_binary_data(eot),
-                                      pco_shader_binary_size(eot),
-                                      4,
-                                      &usc_eot_program);
-
-   ralloc_free(eot);
-
-   if (result != VK_SUCCESS)
-      return result;
+   const bool cached = usc_eot_program != NULL;
+   if (!cached) {
+      result = pvr_gpu_upload_eot_usc(device, &props, &usc_eot_program,
+                                      &usc_temp_count);
+      if (result != VK_SUCCESS)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   }
 
    result = pvr_gpu_upload_eot_pds(device,
                                    usc_eot_program,
@@ -704,18 +682,15 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
                                    16,
                                    pds_upload_out);
    if (result != VK_SUCCESS) {
-      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-      goto err_free_usc_pixel_program;
+      if (!cached)
+         pvr_bo_suballoc_free(usc_eot_program);
+      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
    }
 
+   if (!cached)
+      list_add(&usc_eot_program->link, &cmd_buffer->bo_list);
    list_add(&pds_upload_out->pvr_bo->link, &cmd_buffer->bo_list);
    return VK_SUCCESS;
-
-err_free_usc_pixel_program:
-   list_del(&usc_eot_program->link);
-   pvr_bo_suballoc_free(usc_eot_program);
-
-   return result;
 }
 
 static VkResult pvr_sub_cmd_gfx_build_terminate_ctrl_stream(
@@ -1774,6 +1749,22 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             job->view_state.view[view_idx].pds_pixel_event_data_offset =
                cmd_buffer->device->empty_eot.pds.data_offset;
          } else {
+            const bool cacheable =
+               cmd_buffer->device->eot_cache.enabled &&
+               hw_render->eot_surface_count == 1 && hw_render->pbe_emits == 1 &&
+               !hw_render->eot_surfaces[0].need_resolve &&
+               !hw_render->multiview_enabled && hw_render->view_mask == 1 &&
+               rstate->layers == 1 &&
+               hw_render->sample_count == VK_SAMPLE_COUNT_1_BIT &&
+               hw_render->tile_buffers_count == 0 &&
+               !hw_render->requires_frag_pr && !sub_cmd->barrier_load &&
+               !cmd_buffer->state.current_sub_cmd->is_suspend &&
+               !cmd_buffer->state.current_sub_cmd->is_resume &&
+               !sub_cmd->geom_only && !sub_cmd->view_index_wanted &&
+               hw_render->depth_resolve_mode == VK_RESOLVE_MODE_NONE &&
+               hw_render->stencil_resolve_mode == VK_RESOLVE_MODE_NONE &&
+               emit_state.pbe_3d_slice_mrt_mask == 0 &&
+               emit_state.tile_buffer_ids[0] == ~0u;
             result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
                cmd_buffer,
                emit_state.emit_count,
@@ -1781,6 +1772,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                emit_state.tile_buffer_ids,
                emit_state.layer_size,
                pixel_output_width,
+               cacheable,
                &pds_pixel_event_program);
             if (result != VK_SUCCESS)
                return result;
@@ -9841,6 +9833,9 @@ static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    primary_sub_cmd->type = sec_sub_cmd->type;
+   /* The secondary must remain valid while the primary can execute it.
+    * It retains ownership of its PDS BOs and any matching EOT cache pins.
+    */
    primary_sub_cmd->owned = false;
    primary_sub_cmd->is_dynamic_render = sec_sub_cmd->is_dynamic_render;
    primary_sub_cmd->is_suspend = sec_sub_cmd->is_suspend;

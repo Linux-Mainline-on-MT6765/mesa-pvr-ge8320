@@ -943,6 +943,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->rt_cache_stats_enabled = device->dynamic_rt_reuse &&
                                     debug_get_bool_option("PVR_SUBMIT_STATS", false);
 
+   simple_mtx_init(&device->eot_cache.mtx, mtx_plain);
+   device->eot_cache.enabled = debug_get_bool_option("PVR_EOT_CACHE", false);
+   device->eot_cache.stats_enabled = device->eot_cache.enabled &&
+                                     debug_get_bool_option("PVR_SUBMIT_STATS", false);
+
    simple_mtx_init(&device->load_op_cache_mtx, mtx_plain);
    list_inithead(&device->load_op_cache);
 
@@ -1047,6 +1052,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_spm_finish_scratch_buffer_store(device);
    pvr_arch_queues_destroy(device);
    pvr_arch_dump_submit_stats(device);
+   pvr_eot_cache_finish(&device->eot_cache);
    pvr_device_finish_tile_buffer_state(device);
    pvr_arch_device_finish_spm_load_state(device);
    pvr_device_finish_graphics_static_clear_state(device);
