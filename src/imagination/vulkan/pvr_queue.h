@@ -68,7 +68,7 @@ VkResult PVR_PER_ARCH(queues_create)(struct pvr_device *device,
                                      const VkDeviceCreateInfo *pCreateInfo);
 #   define pvr_arch_queues_create PVR_PER_ARCH(queues_create)
 
-void PVR_PER_ARCH(dump_submit_stats)(void);
+void PVR_PER_ARCH(dump_submit_stats)(const struct pvr_device *device);
 #   define pvr_arch_dump_submit_stats PVR_PER_ARCH(dump_submit_stats)
 
 void PVR_PER_ARCH(queues_destroy)(struct pvr_device *device);

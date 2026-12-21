@@ -475,6 +475,7 @@ struct pvr_winsys {
    struct {
       bool supports_threaded_submit : 1;
       bool supports_async_submit_boundary : 1;
+      bool supports_dynamic_rt_reuse : 1;
       bool supports_batched_transfer_submit : 1;
    } features;
 

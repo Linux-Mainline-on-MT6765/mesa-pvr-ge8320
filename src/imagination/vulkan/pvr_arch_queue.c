@@ -103,7 +103,7 @@ static const char *const fallback_names[] = {
       atomic_fetch_add_explicit(&(counter), (value), memory_order_relaxed); \
 } while (0)
 
-void PVR_PER_ARCH(dump_submit_stats)(void)
+void PVR_PER_ARCH(dump_submit_stats)(const struct pvr_device *device)
 {
    if (!debug_get_option_pvr_submit_stats())
       return;
@@ -116,6 +116,10 @@ void PVR_PER_ARCH(dump_submit_stats)(void)
    for (unsigned i = SUBMIT_ASYNC + 1; i < SUBMIT_FALLBACK_COUNT; i++)
       fprintf(stderr, " fallback_%s=%" PRIu64, fallback_names[i],
               LOAD_STAT(fallback_counts[i]));
+   fprintf(stderr, " rt_cache_hits=%" PRIu64 " rt_cache_misses=%" PRIu64
+           " rt_cache_evictions=%" PRIu64,
+           device->rt_cache_hits, device->rt_cache_misses,
+           device->rt_cache_evictions);
    fputc('\n', stderr);
 #undef LOAD_STAT
 }

@@ -312,22 +312,6 @@ void pvr_arch_destroy_mrt_setup(const struct pvr_device *device,
    memset(setup, 0, sizeof(*setup));
 }
 
-static bool
-pvr_rendering_info_needs_load(const struct pvr_dynamic_render_info *dr_info)
-{
-   for (unsigned i = 0; i < dr_info->hw_render.color_init_count; i++) {
-      const uint32_t index = dr_info->hw_render.color_init[i].index;
-      if (index == VK_ATTACHMENT_UNUSED)
-         continue;
-
-      const VkAttachmentLoadOp op = dr_info->hw_render.color_init[i].op;
-      if (op == VK_ATTACHMENT_LOAD_OP_LOAD || op == VK_ATTACHMENT_LOAD_OP_CLEAR)
-         return true;
-   }
-
-   return false;
-}
-
 #define PVR_LOAD_OP_CACHE_MAX_ENTRIES 64
 
 /* Every word, including formats in inactive slots, participates in the key.
@@ -456,16 +440,14 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
                                      const struct pvr_render_pass_info *rp_info,
                                      struct pvr_load_op *load_op)
 {
-   const struct pvr_dynamic_render_info *dr_info = rp_info->dr_info;
+   const struct pvr_renderpass_hwsetup_render *hw = &rp_info->dr_info->hw_render;
 
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
    load_op->clears_loads_state.rta_load_clear = rp_info->rstate->layers > 1;
 
-   assert(dr_info->hw_render.color_init_count <=
-          PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS);
-   for (unsigned i = 0; i < dr_info->hw_render.color_init_count; i++) {
-      const struct pvr_renderpass_colorinit *color_init =
-         &dr_info->hw_render.color_init[i];
+   assert(hw->color_init_count <= PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS);
+   for (unsigned i = 0; i < hw->color_init_count; i++) {
+      const struct pvr_renderpass_colorinit *color_init = &hw->color_init[i];
 
       assert(color_init->index < rp_info->attachment_count);
       const struct pvr_image_view *view = rp_info->attachments[color_init->index];
@@ -474,28 +456,20 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
       if (view->vk.image->samples > VK_SAMPLE_COUNT_1_BIT)
          load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(i);
 
-      switch (color_init->op) {
-      case VK_ATTACHMENT_LOAD_OP_CLEAR:
+      if (color_init->op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
          load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
-         break;
-      case VK_ATTACHMENT_LOAD_OP_LOAD:
+      } else {
+         assert(color_init->op == VK_ATTACHMENT_LOAD_OP_LOAD);
          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
          if (pvr_image_view_is_3d_slice(view))
             load_op->clears_loads_state.rt_2d_view_3d_mask |= BITFIELD_BIT(i);
-         break;
-      case VK_ATTACHMENT_LOAD_OP_DONT_CARE:
-      case VK_ATTACHMENT_LOAD_OP_NONE:
-         break;
-      default:
-         UNREACHABLE("unsupported loadOp");
       }
    }
 
-   load_op->clears_loads_state.mrt_setup = &dr_info->hw_render.init_setup;
-
-   load_op->view_mask = dr_info->hw_render.view_mask;
+   load_op->clears_loads_state.mrt_setup = &hw->init_setup;
+   load_op->view_mask = hw->view_mask;
    load_op->is_hw_object = true;
-   load_op->hw_render = &dr_info->hw_render;
+   load_op->hw_render = hw;
 
    return pvr_arch_mrt_load_op_program_init(device, load_op);
 }
@@ -676,25 +650,19 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_dynamic_render_info *dr_info =
       state->render_pass_info.dr_info;
    struct pvr_device *device = cmd_buffer->device;
-   VkResult result = VK_SUCCESS;
 
    /* The dynamic-rendering caller already ensured capacity for this count. */
    assert(dr_info->mrt_setup->num_tile_buffers ==
           dr_info->hw_render.tile_buffers_count);
 
-   if (!pvr_rendering_info_needs_load(dr_info))
+   if (!dr_info->hw_render.color_init_count)
       return VK_SUCCESS;
 
-   result =
-      pvr_mrt_add_missing_output_register_write(device, dr_info->mrt_setup);
+   VkResult result = pvr_mrt_add_missing_output_register_write(device, dr_info->mrt_setup);
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_mrt_load_op_state_create(device,
-                                         &state->render_pass_info,
-                                         load_op_state);
-
-   return result;
+   return pvr_mrt_load_op_state_create(device, &state->render_pass_info, load_op_state);
 }
 
 static VkResult pvr_pds_fragment_program_create_and_upload(

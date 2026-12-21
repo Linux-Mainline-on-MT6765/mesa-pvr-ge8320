@@ -43,6 +43,7 @@ struct pvr_render_state {
     * in the framebuffer allocation and are not reference counted.
     */
    bool is_dynamic;
+   bool rt_dataset_reusable;
    uint32_t ref_count;
 
    uint32_t width_alignment;
