@@ -88,10 +88,9 @@ if [[ "$NO_DOCKER" -eq 0 && -f /etc/alpine-release ]] && command -v abuild >/dev
 	NO_DOCKER=1
 fi
 
-run_native_abuild() {
-	local work_dir
+run_native_abuild() (
 	work_dir="$(mktemp -d)"
-	trap 'rm -rf "$work_dir"' EXIT
+	trap 'rm -rf -- "$work_dir"' EXIT
 
 	cp "$APKBUILD_TEMPLATE" "$work_dir/APKBUILD"
 	sed -i "s|^pkgver=.*|pkgver=$PKGVER|" "$work_dir/APKBUILD"
@@ -118,7 +117,7 @@ run_native_abuild() {
 	(cd "$work_dir" && abuild $abuild_flags)
 
 	find "$REPODEST" -type f \( -name "mesa-pvr-ge8320-*.apk" -o -name "APKINDEX.tar.gz" \) -exec cp -v {} "$OUT_DIR/" \;
-}
+)
 
 if [[ "$NO_DOCKER" -eq 1 ]]; then
 	echo "==> Building mesa-pvr-ge8320 ($PKGVER) natively with abuild"
@@ -173,13 +172,13 @@ else
 			fi
 
 			echo "==> Creating aarch64 sysroot..."
-			mkdir -p /sysroot-aarch64/etc/apk
+			mkdir -p /sysroot-aarch64/etc/apk/keys
 			cp /etc/apk/repositories /sysroot-aarch64/etc/apk/repositories
-			cp -r /etc/apk/keys /sysroot-aarch64/etc/apk/keys
-			apk --root /sysroot-aarch64 --arch aarch64 --initdb --no-cache --no-scripts --allow-untrusted add \
+			cp /usr/share/apk/keys/aarch64/*.rsa.pub /sysroot-aarch64/etc/apk/keys/
+			apk --root /sysroot-aarch64 --arch aarch64 --initdb --no-cache --no-scripts add \
 				musl-dev g++ gcc linux-headers \
-				libdrm-dev wayland-dev wayland-protocols \
-				libx11-dev libxcb-dev libxext-dev libxrandr-dev libxshmfence-dev libxxf86vm-dev xorgproto \
+				libdisplay-info-dev libdrm-dev wayland-dev wayland-protocols \
+				libx11-dev libxcb-dev libxext-dev libxfixes-dev libxrandr-dev libxshmfence-dev libxxf86vm-dev xorgproto \
 				zlib-dev zstd-dev expat-dev elfutils-dev eudev-dev \
 				vulkan-loader-dev glslang-dev spirv-tools-dev
 

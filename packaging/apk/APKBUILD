@@ -1,10 +1,11 @@
 # Contributor: Local Build <local@localhost.localdomain>
 # Maintainer: Local Build <local@localhost.localdomain>
 pkgname=mesa-pvr-ge8320
-pkgver=27.0.0_git0
+pkgver=27.0.0_git135
+_commit=ed22b38aeaa402cbcb74134b73e5ba93bc84712b
 pkgrel=0
 pkgdesc="Mesa 3D graphics library with PowerVR GE8320 (Imagination Vulkan + Zink, Wayland)"
-url="https://www.mesa3d.org"
+url="https://github.com/Linux-Mainline-on-MT6765/mesa-pvr-ge8320"
 arch="aarch64"
 license="MIT AND SGI-B-2.0 AND BSL-1.0"
 depends="
@@ -18,7 +19,7 @@ depends="
 	wayland-libs-client
 	wayland-libs-server
 	zlib
-	zstd
+	zstd-libs
 	"
 makedepends="
 	bison
@@ -29,10 +30,12 @@ makedepends="
 	flex
 	glslang-dev
 	libclc-dev
+	libdisplay-info-dev
 	libdrm-dev
 	libx11-dev
 	libxcb-dev
 	libxext-dev
+	libxfixes-dev
 	libxrandr-dev
 	libxshmfence-dev
 	libxxf86vm-dev
@@ -59,6 +62,7 @@ provides="
 	mesa-gbm=$pkgver-r$pkgrel
 	mesa-gl=$pkgver-r$pkgrel
 	mesa-gles=$pkgver-r$pkgrel
+	mesa-vulkan-imagination=$pkgver-r$pkgrel
 	mesa-vulkan-powervr=$pkgver-r$pkgrel
 	"
 replaces="
@@ -68,35 +72,30 @@ replaces="
 	mesa-gbm
 	mesa-gl
 	mesa-gles
+	mesa-vulkan-imagination
 	mesa-vulkan-powervr
 	"
+provider_priority=999
 subpackages="$pkgname-dev"
 options="!check"
-source=""
-builddir="${MESA_SRC_DIR:-$startdir/../..}"
+source="$pkgname-$_commit.tar.gz::https://codeload.github.com/Linux-Mainline-on-MT6765/mesa-pvr-ge8320/tar.gz/$_commit"
+builddir="$srcdir/$pkgname-$_commit"
 
 build() {
 	cd "$builddir"
 
-	local _cross_args=""
 	if [ -n "${MESON_CROSS_FILE:-}" ]; then
-		_cross_args="--cross-file $MESON_CROSS_FILE"
+		# The Docker build has already built these tools on the build machine.
+		set -- --cross-file "$MESON_CROSS_FILE" \
+			-Dmesa-clc=system -Dprecomp-compiler=system -Dllvm=disabled
 		unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_PATH
-	fi
-
-	local _clc_args
-	if command -v mesa_clc >/dev/null 2>&1 && command -v vtn_bindgen2 >/dev/null 2>&1; then
-		_clc_args="-Dmesa-clc=system -Dllvm=disabled"
 	else
-		_clc_args="-Dllvm=enabled -Dshared-llvm=enabled"
-	fi
-	if command -v pco_clc >/dev/null 2>&1; then
-		_clc_args="$_clc_args -Dprecomp-compiler=system"
+		set -- -Dllvm=enabled -Dshared-llvm=enabled
 	fi
 
 	rm -rf "$srcdir/build"
 	meson setup "$srcdir/build" \
-		$_cross_args \
+		"$@" \
 		--prefix=/usr \
 		--sysconfdir=/etc \
 		--mandir=/usr/share/man \
@@ -114,8 +113,7 @@ build() {
 		-Dvalgrind=disabled \
 		-Dlibunwind=disabled \
 		-Dbuild-tests=false \
-		-Dbuildtype=debugoptimized \
-		$_clc_args
+		-Dbuildtype=debugoptimized
 
 	ninja -C "$srcdir/build"
 }
@@ -132,3 +130,14 @@ package() {
 		sed -i 's/^\(Version: .*\)-devel$/\1/' "$pkgdir"/usr/lib/pkgconfig/*.pc
 	fi
 }
+
+sha512sums="
+58b2b1c858bd6cb328490de2188aa5bea083ad08670a293483ee3b4c8cce9516a5d1094f98f5e41a45094fd8310bc7b985b5ff4f2a96c37fd4995dda85b53a87  mesa-pvr-ge8320-ed22b38aeaa402cbcb74134b73e5ba93bc84712b.tar.gz
+"
+
+# build-apk.sh packages the current checkout instead of the pinned pmaports source.
+if [ -n "${MESA_SRC_DIR:-}" ]; then
+	source=""
+	sha512sums=""
+	builddir="$MESA_SRC_DIR"
+fi
