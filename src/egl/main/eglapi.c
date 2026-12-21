@@ -1191,11 +1191,16 @@ _fixupNativePixmap(struct _egl_display *disp, void *native_pixmap)
 
 static EGLSurface
 _eglCreatePixmapSurfaceCommon(struct _egl_display *disp, EGLConfig config,
-                              void *native_pixmap, const EGLint *attrib_list)
+                              void *native_pixmap, const EGLint *attrib_list,
+                              bool platform_entrypoint)
 {
    struct _egl_config *conf = _eglLookupConfig(config, disp);
    struct _egl_surface *surf = NULL;
    EGLSurface ret;
+
+   if (disp && disp->Platform == _EGL_PLATFORM_SURFACELESS &&
+       !platform_entrypoint)
+      _EGL_CHECK_CONFIG(disp, conf, EGL_NO_SURFACE);
 
    if (disp && (disp->Platform == _EGL_PLATFORM_SURFACELESS ||
                 disp->Platform == _EGL_PLATFORM_DEVICE)) {
@@ -1206,8 +1211,7 @@ _eglCreatePixmapSurfaceCommon(struct _egl_display *disp, EGLConfig config,
        *   surfaceless platform.  It returns EGL_NO_SURFACE and generates
        *   EGL_BAD_NATIVE_PIXMAP.
        *
-       * This check must occur before checking the EGLConfig, which emits
-       * EGL_BAD_CONFIG.
+       * For platform entrypoints this check precedes EGLConfig validation.
        */
       RETURN_EGL_ERROR(disp, EGL_BAD_NATIVE_PIXMAP, EGL_NO_SURFACE);
    }
@@ -1241,7 +1245,7 @@ eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig config,
    _EGL_FUNC_START(disp, EGL_OBJECT_DISPLAY_KHR, NULL);
    STATIC_ASSERT(sizeof(void *) == sizeof(pixmap));
    return _eglCreatePixmapSurfaceCommon(disp, config, (void *)pixmap,
-                                        attrib_list);
+                                        attrib_list, false);
 }
 
 static EGLSurface EGLAPIENTRY
@@ -1254,7 +1258,7 @@ eglCreatePlatformPixmapSurfaceEXT(EGLDisplay dpy, EGLConfig config,
    _EGL_FUNC_START(disp, EGL_OBJECT_DISPLAY_KHR, NULL);
    native_pixmap = _fixupNativePixmap(disp, native_pixmap);
    return _eglCreatePixmapSurfaceCommon(disp, config, native_pixmap,
-                                        attrib_list);
+                                        attrib_list, true);
 }
 
 PUBLIC EGLSurface EGLAPIENTRY
@@ -1274,7 +1278,8 @@ eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig config,
 
    native_pixmap = _fixupNativePixmap(disp, native_pixmap);
    surface =
-      _eglCreatePixmapSurfaceCommon(disp, config, native_pixmap, int_attribs);
+      _eglCreatePixmapSurfaceCommon(disp, config, native_pixmap, int_attribs,
+                                    true);
    free(int_attribs);
    return surface;
 }

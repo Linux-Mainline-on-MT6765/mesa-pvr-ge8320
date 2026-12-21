@@ -50,6 +50,7 @@ struct pipe_loader_ops {
                                         bool sw_vk);
 
    const struct driOptionDescription *(*get_driconf)(struct pipe_loader_device *dev,
+                                                     bool sw_vk,
                                                      unsigned *count);
 
    void (*release)(struct pipe_loader_device **dev);

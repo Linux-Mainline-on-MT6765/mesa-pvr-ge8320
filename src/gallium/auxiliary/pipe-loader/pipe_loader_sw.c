@@ -32,6 +32,7 @@
 #include "pipe_loader_priv.h"
 
 #include "util/os_file.h"
+#include "util/u_debug.h"
 #include "util/u_memory.h"
 #include "sw/dri/dri_sw_winsys.h"
 #include "sw/kms-dri/kms_dri_sw_winsys.h"
@@ -332,20 +333,32 @@ pipe_loader_sw_release(struct pipe_loader_device **dev)
    pipe_loader_base_release(dev);
 }
 
+#ifdef HAVE_ZINK
+static const driOptionDescription zink_driconf[] = {
+      #include "gallium/drivers/zink/driinfo_zink.h"
+};
+#endif
+
 static const struct driOptionDescription *
-pipe_loader_sw_get_driconf(struct pipe_loader_device *dev, unsigned *count)
+pipe_loader_sw_get_driconf(struct pipe_loader_device *dev, bool sw_vk,
+                          unsigned *count)
 {
+#ifdef HAVE_ZINK
+   /* Match sw_screen_create_vk(): the software loader may create Zink
+    * from GALLIUM_DRIVER, including when EGL retries via swrast. */
+   if (!sw_vk && !strcmp(debug_get_option("GALLIUM_DRIVER", ""), "zink")) {
+      *count = ARRAY_SIZE(zink_driconf);
+      return zink_driconf;
+   }
+#endif
    *count = 0;
    return NULL;
 }
 
 #if defined(HAVE_DRI) && defined(HAVE_ZINK)
-static const driOptionDescription zink_driconf[] = {
-      #include "gallium/drivers/zink/driinfo_zink.h"
-};
-
 static const struct driOptionDescription *
-pipe_loader_vk_get_driconf(struct pipe_loader_device *dev, unsigned *count)
+pipe_loader_vk_get_driconf(struct pipe_loader_device *dev, bool sw_vk,
+                          unsigned *count)
 {
    *count = ARRAY_SIZE(zink_driconf);
    return zink_driconf;

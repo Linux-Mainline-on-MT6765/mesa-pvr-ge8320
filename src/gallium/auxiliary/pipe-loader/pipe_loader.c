@@ -116,16 +116,17 @@ merge_driconf(const driOptionDescription *driver_driconf, unsigned driver_count,
  * This function can be called multiple times.
  *
  * \param dev Device for which options should be loaded.
+ * \param sw_vk Whether the screen is for software Vulkan.
  */
 static void
-pipe_loader_load_options(struct pipe_loader_device *dev)
+pipe_loader_load_options(struct pipe_loader_device *dev, bool sw_vk)
 {
    if (dev->option_info.info)
       return;
 
    unsigned driver_count, merged_count;
    const driOptionDescription *driver_driconf =
-      dev->ops->get_driconf(dev, &driver_count);
+      dev->ops->get_driconf(dev, sw_vk, &driver_count);
 
    const driOptionDescription *merged_driconf =
       merge_driconf(driver_driconf, driver_count, &merged_count);
@@ -174,7 +175,7 @@ pipe_loader_create_screen_vk(struct pipe_loader_device *dev, bool sw_vk, bool dr
 
    util_cpu_trace_init();
 
-   pipe_loader_load_options(dev);
+   pipe_loader_load_options(dev, sw_vk);
    config.driver_name_is_inferred = driver_name_is_inferred;
    config.options_info = &dev->option_info;
    config.options = &dev->option_cache;
