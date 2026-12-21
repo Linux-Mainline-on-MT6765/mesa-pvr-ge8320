@@ -90,6 +90,10 @@ build() {
 			-Dmesa-clc=system -Dprecomp-compiler=system -Dllvm=disabled
 		unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_PATH
 	else
+		# pmbootstrap only has a native Clang, not a cross GCC.
+		if [ "${PMB_CROSS:-}" = crossdirect ]; then
+			export CC=clang CXX=clang++
+		fi
 		set -- -Dllvm=enabled -Dshared-llvm=enabled
 	fi
 
