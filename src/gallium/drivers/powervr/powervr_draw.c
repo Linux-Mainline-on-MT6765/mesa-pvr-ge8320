@@ -588,40 +588,37 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          };
       }
 
-      if (ctx->fs) {
-         uint64_t varyings =
-            ctx->fs->nir->info.inputs_read &
-            BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
+      for (unsigned varying = VARYING_SLOT_VAR0;
+           varying < VARYING_SLOT_VAR0 + MAX_VARYING; varying++) {
+         pco_range fs_range = fs_data->fs.varyings[varying];
+         pco_range vs_range = variant->vs_data.vs.varyings[varying];
+         enum glsl_interp_mode interp = variant->fs_interp[varying];
+         unsigned count, vtxout;
 
-         u_foreach_bit64 (varying, varyings) {
-            pco_range fs_range = fs_data->fs.varyings[varying];
-            pco_range vs_range = variant->vs_data.vs.varyings[varying];
-            nir_variable *var =
-               nir_find_variable_with_location(ctx->fs->nir,
-                                               nir_var_shader_in,
-                                               varying);
-            unsigned count = fs_range.count / ROGUE_USC_COEFFICIENT_SET_SIZE;
-            unsigned vtxout = vs_range.start - 2;
+         if (!fs_range.count || !vs_range.count)
+            continue;
 
-            if (!fs_data->fs.uses.z)
-               vtxout -= 1;
-            if (!fs_data->fs.uses.w)
-               vtxout -= 1;
+         count = fs_range.count / ROGUE_USC_COEFFICIENT_SET_SIZE;
+         vtxout = vs_range.start - 2;
 
-            doutis[num_iterations++] = (struct pdsc_douti_src0){
-               .f32_offset = vtxout * sizeof(uint16_t),
-               .f16_offset = vtxout * sizeof(uint16_t),
-               .shademodel =
-                  (var && var->data.interpolation == INTERP_MODE_FLAT)
-                     ? PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2
-                     : PDSC_DOUTI_SHADEMODEL_GOURAUD,
-               .size = PDSC_DOUTI_SIZE_1D + count - 1,
-               .dest = fs_range.start / ROGUE_USC_COEFFICIENT_SET_SIZE,
-               .perspective =
-                  var ? var->data.interpolation == INTERP_MODE_SMOOTH : true,
-               .last_issue = false,
-            };
-         }
+         if (!fs_data->fs.uses.z)
+            vtxout -= 1;
+         if (!fs_data->fs.uses.w)
+            vtxout -= 1;
+
+         doutis[num_iterations++] = (struct pdsc_douti_src0){
+            .f32_offset = vtxout * sizeof(uint16_t),
+            .f16_offset = vtxout * sizeof(uint16_t),
+            .shademodel =
+               interp == INTERP_MODE_FLAT
+                  ? PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2
+                  : PDSC_DOUTI_SHADEMODEL_GOURAUD,
+            .size = PDSC_DOUTI_SIZE_1D + count - 1,
+            .dest = fs_range.start / ROGUE_USC_COEFFICIENT_SET_SIZE,
+            .perspective =
+               interp != INTERP_MODE_FLAT && interp != INTERP_MODE_NOPERSPECTIVE,
+            .last_issue = false,
+         };
       }
 
       if (num_iterations)
@@ -793,8 +790,8 @@ powervr_emit_ppp(struct powervr_batch *batch,
       /* The shader was normalized to 0<=z<=w; compensate the window
        * transform.
        */
-      m2 *= 2;
-      a2 -= fui(ctx->viewport.scale[2]);
+      m2 = fui(2.0f * ctx->viewport.scale[2]);
+      a2 = fui(ctx->viewport.translate[2] - ctx->viewport.scale[2]);
    }
 
    params = (struct powervr_ppp_params){
@@ -818,7 +815,16 @@ powervr_emit_ppp(struct powervr_batch *batch,
       .varying_f32_linear = variant->vs_data.vs.f32_smooth,
       .varying_f32_flat = variant->vs_data.vs.f32_flat,
       .varying_f32_npc = variant->vs_data.vs.f32_npc,
+      .fs_passtype =
+         variant->fs_data.fs.uses.depth_feedback
+            ? ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK
+            : variant->fs_data.fs.uses.discard
+                 ? ROGUE_TA_PASSTYPE_PUNCH_THROUGH
+                 : variant->fs_data.fs.uses.fbfetch
+                      ? ROGUE_TA_PASSTYPE_TRANSLUCENT
+                      : ROGUE_TA_PASSTYPE_OPAQUE,
       .fs_uses_z = variant->fs_data.fs.uses.z,
+      .fs_uses_w = variant->fs_data.fs.uses.w,
       .has_psiz = variant->vs_data.vs.varyings[VARYING_SLOT_PSIZ].count > 0,
       .flatshade_last_vertex =
          !ctx->rasterizer || !ctx->rasterizer->base.flatshade_first,
@@ -1047,10 +1053,9 @@ powervr_draw_vbo(struct pipe_context *pctx,
       };
 
       if (info->index_size) {
-         struct pipe_resource *ib = info->index.resource;
          pvr_dev_addr_t ib_addr;
 
-         if (!ib && info->index.user) {
+         if (info->has_user_indices) {
             struct pipe_resource *upload = NULL;
             unsigned size = draw->count * info->index_size;
 
@@ -1064,7 +1069,9 @@ powervr_draw_vbo(struct pipe_context *pctx,
                goto next;
 
             pipe_resource_reference(&upload, NULL);
-         } else if (ib) {
+         } else if (info->index.resource) {
+            struct pipe_resource *ib = info->index.resource;
+
             ib_addr = PVR_DEV_ADDR_OFFSET(powervr_resource(ib)->dev_addr,
                                           draw->start * info->index_size);
          } else {

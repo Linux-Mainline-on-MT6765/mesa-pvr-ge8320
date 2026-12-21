@@ -62,6 +62,9 @@ struct powervr_variant {
    pco_data vs_data;
    pco_data fs_data;
 
+   /* Final linked fragment input interpolation modes, indexed by varying. */
+   uint8_t fs_interp[VARYING_SLOT_MAX];
+
    struct powervr_pool_alloc vs_usc;
    struct powervr_pool_alloc fs_usc;
 

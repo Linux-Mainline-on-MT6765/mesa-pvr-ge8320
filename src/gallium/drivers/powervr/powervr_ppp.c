@@ -35,7 +35,7 @@ powervr_ppp_pack_ispctl(uint32_t *dst)
       ispctl.upass = 0;
       ispctl.tagwritedisable = false;
       ispctl.two_sided = false;
-      ispctl.bpres = false;
+      ispctl.bpres = true;
       ispctl.dbenable = false;
       ispctl.vistest = false;
       ispctl.scenable = true;
@@ -44,11 +44,12 @@ powervr_ppp_pack_ispctl(uint32_t *dst)
 }
 
 static uint32_t
-powervr_ppp_pack_ispa(uint32_t *dst)
+powervr_ppp_pack_ispa(uint32_t *dst,
+                      const struct powervr_ppp_params *params)
 {
    POWERVR_PACK (dst, TA_STATE_ISPA, ispa) {
       ispa.objtype = ROGUE_TA_OBJTYPE_TRIANGLE;
-      ispa.passtype = ROGUE_TA_PASSTYPE_OPAQUE;
+      ispa.passtype = params->fs_passtype;
       ispa.dcmpmode = ROGUE_TA_CMPMODE_ALWAYS;
       ispa.dwritedisable = true;
       ispa.pointlinewidth = 15;
@@ -99,7 +100,7 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
    dst += ROGUE_TA_STATE_HEADER_length;
 
    dst += powervr_ppp_pack_ispctl(dst);
-   dst += powervr_ppp_pack_ispa(dst);
+   dst += powervr_ppp_pack_ispa(dst, params);
    dst += powervr_ppp_pack_ispb(dst);
 
    POWERVR_PACK (dst, TA_STATE_ISPDBSC, ispdbsc) {
@@ -154,7 +155,7 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
    dst += ROGUE_TA_WCLAMP_length;
 
    POWERVR_PACK (dst, TA_OUTPUT_SEL, outsel) {
-      outsel.rhw_pres = true;
+      outsel.rhw_pres = params->fs_uses_w;
       outsel.tsp_unclamped_z_pres = params->fs_uses_z;
       outsel.vtxsize = params->vtxsize;
       outsel.psprite_size_pres = params->has_psiz;

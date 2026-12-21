@@ -31,8 +31,10 @@ struct powervr_ppp_params {
    uint32_t varying_f32_flat;
    uint32_t varying_f32_npc;
    uint32_t ppp_ctrl;
+   uint32_t fs_passtype;
 
    bool fs_uses_z;
+   bool fs_uses_w;
    bool has_psiz;
    bool flatshade_last_vertex;
 };

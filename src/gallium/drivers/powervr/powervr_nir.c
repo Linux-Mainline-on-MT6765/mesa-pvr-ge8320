@@ -55,7 +55,8 @@ powervr_lower_load_ubo(nir_builder *b,
     * offset and component encoding first.
     */
    if (intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
-      nir_def *offset = nir_imul_imm(b, intr->src[1].ssa, 16);
+      nir_def *offset = nir_imul_imm(
+         b, nir_iadd_imm(b, intr->src[1].ssa, nir_intrinsic_base(intr)), 16);
       unsigned component = nir_intrinsic_component(intr);
 
       if (component) {

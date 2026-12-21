@@ -491,6 +491,10 @@ powervr_program_compile(struct powervr_context *ctx,
 
       pco_process_ir(screen->pco, vs_pco);
       pco_encode_ir(screen->pco, vs_pco);
+      /* Register allocation updates the metadata on the PCO shader, so copy
+       * it back before the shader is freed.
+       */
+      vs_data = *pco_shader_data(vs_pco);
    }
 
    if (fs_nir) {
@@ -500,6 +504,8 @@ powervr_program_compile(struct powervr_context *ctx,
 
       pco_process_ir(screen->pco, fs_pco);
       pco_encode_ir(screen->pco, fs_pco);
+      /* See the vertex shader above. */
+      fs_data = *pco_shader_data(fs_pco);
    }
 
    variant = rzalloc(NULL, struct powervr_variant);
@@ -510,6 +516,17 @@ powervr_program_compile(struct powervr_context *ctx,
    variant->refcount = 1;
    variant->vs_data = vs_data;
    variant->fs_data = fs_data;
+
+   if (fs_nir) {
+      /* Record the final linked interpolation qualifiers for the DOUTI
+       * coefficient loads.
+       */
+      nir_foreach_variable_with_modes (var, fs_nir, nir_var_shader_in) {
+         if (var->data.location >= VARYING_SLOT_VAR0 &&
+             var->data.location < VARYING_SLOT_VAR0 + MAX_VARYING)
+            variant->fs_interp[var->data.location] = var->data.interpolation;
+      }
+   }
 
    if (vs_pco) {
       variant->vs_entry = vs_data.common.entry_offset;
