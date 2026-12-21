@@ -2745,6 +2745,9 @@ void pvr_arch_reset_graphics_dirty_state(struct pvr_cmd_buffer *const cmd_buffer
 
    cmd_buffer->depth_bias_valid = false;
    cmd_buffer->pds_coeff_depth_bias_valid = false;
+   cmd_buffer->state.fragment_pds.shader = NULL;
+   cmd_buffer->state.fragment_meta.valid = false;
+   cmd_buffer->state.fragment_descriptor.valid = false;
 
    if (start_geom) {
       /*
@@ -3357,13 +3360,21 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(pvr_buffer, buffer, pBuffers[i]);
-      const uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
+      const VkDeviceSize offset = pOffsets[i];
+      const VkDeviceSize size = vk_buffer_range(&buffer->vk,
+                                                offset,
+                                                pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+      struct pvr_vertex_binding *binding = &vb[firstBinding + i];
+      if (binding->buffer == buffer && binding->offset == offset &&
+          binding->size == size)
+         continue;
 
-      vb[firstBinding + i] = (struct pvr_vertex_binding){
+      *binding = (struct pvr_vertex_binding){
          .buffer = buffer,
-         .offset = pOffsets[i],
-         .size = vk_buffer_range(&buffer->vk, pOffsets[i], size),
+         .offset = offset,
+         .size = size,
       };
+      cmd_buffer->state.dirty.vertex_bindings = true;
    }
 
    if (pStrides != NULL) {
@@ -3372,8 +3383,6 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
                                         bindingCount,
                                         pStrides);
    }
-
-   cmd_buffer->state.dirty.vertex_bindings = true;
 }
 
 void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
@@ -5861,6 +5870,28 @@ pvr_draw_fs_data(const struct pvr_cmd_buffer_state *state)
                            : &state->gfx_pipeline->fs_data;
 }
 
+static bool
+pvr_fragment_descriptor_matches(const struct pvr_cmd_buffer_state *state,
+                                const struct pdsc_descriptor_arguments *args,
+                                unsigned buffer_count)
+{
+   const struct pdsc_descriptor_arguments *prev = &state->fragment_descriptor.args;
+   if (!state->fragment_descriptor.valid ||
+       state->fragment_descriptor.buffer_count != buffer_count ||
+       args->sec_shader_addr != prev->sec_shader_addr ||
+       args->sec_shader_temps != prev->sec_shader_temps)
+      return false;
+
+   /* Compare only used entries; unused entries are always zero. */
+   for (unsigned i = 0; i < buffer_count; i++) {
+      if (args->buffer[i].addr != prev->buffer[i].addr ||
+          args->buffer[i].start != prev->buffer[i].start ||
+          args->buffer[i].count != prev->buffer[i].count)
+         return false;
+   }
+   return true;
+}
+
 static VkResult pvr_setup_descriptor_mappings(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
@@ -6200,15 +6231,21 @@ static VkResult pvr_setup_descriptor_mappings(
          fs_meta |= BITFIELD_BIT(PVR_FS_META_SAMPLE_SHADING);
       }
 
-      struct pvr_suballoc_bo *fs_meta_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  &fs_meta,
-                                                  sizeof(fs_meta),
-                                                  &fs_meta_bo);
-      if (result != VK_SUCCESS)
-         return result;
+      if (!state->fragment_meta.valid || state->fragment_meta.value != fs_meta) {
+         struct pvr_suballoc_bo *fs_meta_bo;
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                     &fs_meta,
+                                                     sizeof(fs_meta),
+                                                     &fs_meta_bo);
+         if (result != VK_SUCCESS)
+            return result;
 
-      args.buffer[buffer].addr = fs_meta_bo->dev_addr.addr;
+         state->fragment_meta.dev_addr = fs_meta_bo->dev_addr;
+         state->fragment_meta.value = fs_meta;
+         state->fragment_meta.valid = true;
+      }
+
+      args.buffer[buffer].addr = state->fragment_meta.dev_addr.addr;
       args.buffer[buffer].start = data->fs.meta.start;
       args.buffer[buffer].count = data->fs.meta.count;
       buffer++;
@@ -6370,6 +6407,15 @@ static VkResult pvr_setup_descriptor_mappings(
       buffer++;
    }
 
+   /* Reuse the immutable PDS data, not descriptor contents. Rebuild the
+    * DMA arguments first: push descriptors, dynamic offsets, per-draw
+    * constants and scratch still get their original storage and addresses. */
+   if (stage == PVR_STAGE_ALLOCATION_FRAGMENT &&
+       pvr_fragment_descriptor_matches(state, &args, buffer)) {
+      *descriptor_data_offset_out = state->pds_fragment_descriptor_data_offset;
+      return VK_SUCCESS;
+   }
+
    struct pvr_pds_upload pds_upload;
 
    result = pvr_cmd_buffer_upload_pds_data(
@@ -6387,6 +6433,16 @@ static VkResult pvr_setup_descriptor_mappings(
    *descriptor_data_offset_out =
       pds_upload.pvr_bo->dev_addr.addr -
       cmd_buffer->device->heaps.pds_heap->base_addr.addr;
+
+   if (stage == PVR_STAGE_ALLOCATION_FRAGMENT) {
+      assert(descriptor_data_offset_out == &state->pds_fragment_descriptor_data_offset);
+      state->fragment_descriptor.args.sec_shader_addr = args.sec_shader_addr;
+      state->fragment_descriptor.args.sec_shader_temps = args.sec_shader_temps;
+      memcpy(state->fragment_descriptor.args.buffer, args.buffer,
+             buffer * sizeof(args.buffer[0]));
+      state->fragment_descriptor.buffer_count = buffer;
+      state->fragment_descriptor.valid = true;
+   }
 
    return VK_SUCCESS;
 }
@@ -7864,11 +7920,6 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
                             data,
                             varying_state->num_iterations,
                             doutis);
-   if (varying_state->has_z) {
-      cmd_buffer->pds_coeff_depth_bias = depth_bias_active;
-      cmd_buffer->pds_coeff_depth_bias_valid = true;
-   }
-
    return VK_SUCCESS;
 }
 
@@ -7879,25 +7930,58 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const pco_data *const fs_data = pvr_draw_fs_data(state);
+   const struct pvr_fragment_shader_state *fs = pvr_draw_fs_state(state);
+   const struct vk_dynamic_graphics_state *dynamic =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   const bool multisampled = dynamic->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT;
+   struct pvr_fragment_pds_cache *pds = &state->fragment_pds;
 
-   struct pvr_pds_upload pds_fragment_program;
-   struct pvr_pds_upload pds_coeff_program;
-   VkResult result;
-
-   result = setup_pds_fragment_program(cmd_buffer, &pds_fragment_program);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result = setup_pds_coeff_program(cmd_buffer,
-                                    &pds_coeff_program,
-                                    depth_bias_active);
-   if (result != VK_SUCCESS)
-      return result;
-
-   const struct pvr_physical_device *pdevice = cmd_buffer->device->pdevice;
    struct ROGUE_TA_STATE_HEADER *const header = &state->emit_header;
    struct pvr_ppp_state *const ppp_state = &state->ppp_state;
+   const bool programs_changed =
+      pds->shader != fs || pds->multisampled != multisampled ||
+      pds->provoking_vertex != dynamic->rs.provoking_vertex ||
+      pds->topology != dynamic->ia.primitive_topology ||
+      pds->depth_bias != depth_bias_active;
+   uint32_t uniform_base;
+   pvr_csb_pack (&uniform_base, TA_STATE_PDS_UNIFORMDATABASE, base) {
+      base.addr = PVR_DEV_ADDR(state->pds_fragment_descriptor_data_offset);
+   }
 
+   if (fs->varyings.has_z) {
+      cmd_buffer->pds_coeff_depth_bias = depth_bias_active;
+      cmd_buffer->pds_coeff_depth_bias_valid = true;
+   }
+
+   /* PPP pointer records are independent. If the programs are still live
+    * in this geometry phase, only update the uniform data base. Keep any
+    * pointer 0 update already requested by the triangle merge state. */
+   if (!programs_changed) {
+      if (ppp_state->pds.uniform_state_data_base != uniform_base) {
+         ppp_state->pds.uniform_state_data_base = uniform_base;
+         header->pres_pds_state_ptr3 = true;
+      }
+      return VK_SUCCESS;
+   }
+
+   struct pvr_fragment_pds_cache entry = {
+      .shader = fs,
+      .multisampled = multisampled,
+      .provoking_vertex = dynamic->rs.provoking_vertex,
+      .topology = dynamic->ia.primitive_topology,
+      .depth_bias = depth_bias_active,
+   };
+   VkResult result = setup_pds_fragment_program(cmd_buffer, &entry.kick);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = setup_pds_coeff_program(cmd_buffer, &entry.coeff, depth_bias_active);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *pds = entry;
+
+   const struct pvr_physical_device *pdevice = cmd_buffer->device->pdevice;
    pdsc_program *descriptor_program =
       cmd_buffer->device->pdsc_precomp_programs.descriptor;
 
@@ -7906,7 +7990,7 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
                    ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_UNIFORMSIZE_UNIT_SIZE);
 
    const uint32_t pds_varying_state_size =
-      DIV_ROUND_UP(pds_coeff_program.data_size,
+      DIV_ROUND_UP(pds->coeff.data_size,
                    ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_VARYINGSIZE_UNIT_SIZE);
 
    const uint32_t usc_varying_size =
@@ -7937,7 +8021,7 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_pack (&ppp_state->pds.pixel_shader_base,
                  TA_STATE_PDS_SHADERBASE,
                  shader_base) {
-      shader_base.addr = PVR_DEV_ADDR(pds_fragment_program.data_offset);
+      shader_base.addr = PVR_DEV_ADDR(pds->kick.data_offset);
    }
 
    pvr_csb_pack (&ppp_state->pds.texture_uniform_code_base,
@@ -7967,29 +8051,24 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
 
    ppp_state->pds.size_info2 |= size_info2;
 
-   if (pds_coeff_program.pvr_bo) {
+   if (pds->coeff.pvr_bo) {
       header->pres_pds_state_ptr1 = true;
 
       pvr_csb_pack (&ppp_state->pds.varying_base,
                     TA_STATE_PDS_VARYINGBASE,
                     base) {
-         base.addr = PVR_DEV_ADDR(pds_coeff_program.data_offset);
+         base.addr = PVR_DEV_ADDR(pds->coeff.data_offset);
       }
    } else if (ppp_state->pds.varying_base) {
       ppp_state->pds.varying_base = 0;
       header->pres_pds_state_ptr1 = true;
    }
 
-   pvr_csb_pack (&ppp_state->pds.uniform_state_data_base,
-                 TA_STATE_PDS_UNIFORMDATABASE,
-                 base) {
-      base.addr = PVR_DEV_ADDR(state->pds_fragment_descriptor_data_offset);
-   }
-
+   ppp_state->pds.uniform_state_data_base = uniform_base;
    header->pres_pds_state_ptr0 = true;
    header->pres_pds_state_ptr3 = true;
 
-   return result;
+   return VK_SUCCESS;
 }
 
 static void pvr_setup_viewport(struct pvr_cmd_buffer *const cmd_buffer)
@@ -9039,6 +9118,11 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    /* Set depth modified flag if depth write is enabled. */
    if (dynamic_state->ds.depth.write_enable)
       sub_cmd->modifies_depth = true;
+
+   /* A stride change alters both the DMA step and the robust fetch bounds.
+    * Propagate the runtime dirty bit to both upload and VDM address emission. */
+   state->dirty.vertex_bindings |=
+      BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
 
    /* If either the data or code changes for pds vertex attribs, regenerate the
     * data segment.
@@ -10413,6 +10497,8 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
     */
    state->gfx_pipeline = NULL;
    state->native_fs = NULL;
+   /* Also start a new metadata epoch for subpasses in the same HW render. */
+   state->fragment_meta.valid = false;
 
    /* User-pass spawn is 4 bits so if the driver has to wrap it, it will emit a
     * full screen transparent object to flush all tags up until now, then the

@@ -22,6 +22,7 @@
 #include "pvr_hw_pass.h"
 #include "pvr_types.h"
 
+#include "pdsc/programs/pdsc_descriptor.h"
 #include "util/perf/u_trace.h"
 
 struct pvr_pds_upload;
@@ -493,6 +494,18 @@ struct pvr_cmd_buffer_xfb_state {
    struct pvr_query_pool *pool;
 };
 
+/* The fragment kick and coefficient programs do not depend on descriptor
+ * bindings. Their uploads live in the command buffer's BO list. */
+struct pvr_fragment_pds_cache {
+   const struct pvr_fragment_shader_state *shader;
+   VkProvokingVertexModeEXT provoking_vertex;
+   VkPrimitiveTopology topology;
+   bool multisampled;
+   bool depth_bias;
+   struct pvr_pds_upload kick;
+   struct pvr_pds_upload coeff;
+};
+
 static_assert(PVR_MAX_DESCRIPTOR_SETS <= 32, "descriptor set mask is too small");
 
 struct pvr_cmd_buffer_state {
@@ -583,6 +596,20 @@ struct pvr_cmd_buffer_state {
    /* Address of data segment for vertex attrib upload program. */
    uint32_t pds_vertex_attrib_offset;
 
+   struct pvr_fragment_pds_cache fragment_pds;
+
+   /* Immutable upload owned by this command buffer's BO list. */
+   struct {
+      pvr_dev_addr_t dev_addr;
+      uint32_t value;
+      bool valid;
+   } fragment_meta;
+
+   struct {
+      struct pdsc_descriptor_arguments args;
+      unsigned buffer_count;
+      bool valid;
+   } fragment_descriptor;
    uint32_t pds_fragment_descriptor_data_offset;
    uint32_t pds_compute_descriptor_data_offset;
 };
