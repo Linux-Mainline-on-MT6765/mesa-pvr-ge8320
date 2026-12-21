@@ -34,6 +34,9 @@
 #include "lima/drm/lima_drm_public.h"
 #include "asahi/drm/asahi_drm_public.h"
 #include "zink/drm/zink_drm_public.h"
+#ifdef GALLIUM_POWERVR
+#include "powervr/drm/powervr_drm_public.h"
+#endif
 #include "xf86drm.h"
 
 #include "pipe/p_screen.h"
@@ -106,6 +109,11 @@ struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
 #if defined(GALLIUM_LIMA)
          ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
          screen = lima_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
+#endif
+      } else if (strcmp(render_dev_name, "powervr") == 0) {
+#if defined(GALLIUM_POWERVR)
+         ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
+         screen = powervr_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
 #endif
       } else if (strcmp(render_dev_name, "panfrost") == 0 ||
                strcmp(render_dev_name, "panthor") == 0) {

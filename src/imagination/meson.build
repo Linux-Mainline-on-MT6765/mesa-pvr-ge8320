@@ -11,7 +11,7 @@ inc_imagination = include_directories([
   'include',
 ])
 
-if with_imagination_vk or with_tools.contains('imagination')
+if with_imagination_vk or with_gallium_powervr or with_tools.contains('imagination')
   subdir('csbgen')
   subdir('common')
   subdir('pco')
@@ -23,7 +23,7 @@ if with_imagination_vk or with_tools.contains('imagination')
   subdir('ds')
 endif
 
-if with_imagination_vk
+if with_imagination_vk or with_gallium_powervr
   subdir('winsys')
 endif
 

@@ -1274,7 +1274,12 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
                PVR_POINT_SIZE_RANGE_MIN,
                PVR_POINT_SIZE_RANGE_MAX);
 
-      if (!internal)
+      /* Mesa's fixed-function vertex shader is marked internal, but may
+       * draw points without an explicit size. Supply the Gallium default
+       * just as for an application vertex shader; leave Vulkan's internal
+       * shader layouts alone.
+       */
+      if (!internal || gallium)
          NIR_PASS(_, nir, pco_nir_point_size);
 
       NIR_PASS(_, nir, pco_nir_pvi, &data->vs);

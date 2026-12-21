@@ -1,0 +1,185 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef POWERVR_BATCH_H
+#define POWERVR_BATCH_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pipe/p_state.h"
+
+#include "util/list.h"
+#include "util/u_dynarray.h"
+
+#include "pvr_types.h"
+#include "winsys/pvr_drm.h"
+
+#include "powervr_pool.h"
+
+struct powervr_context;
+struct powervr_dataset;
+struct powervr_query;
+struct powervr_framebuffer_state;
+struct powervr_variant;
+
+struct powervr_batch_bo_ref {
+   struct pvr_drm_bo *bo;
+   bool write;
+};
+
+struct powervr_batch {
+   struct powervr_context *ctx;
+
+   struct powervr_framebuffer_state *fb;
+   struct powervr_dataset *rt;
+   uint32_t rt_data_index;
+
+   /* VDM control stream words. */
+   struct util_dynarray vdm;
+   /* Pool allocations kept alive until completion. */
+   struct util_dynarray uploads;
+   /* Resources kept alive until completion. */
+   struct util_dynarray resources;
+   /* Shader variants referenced by the recorded geometry, held until the
+    * batch completes so the screen cache cannot evict them mid-flight.
+    */
+   struct util_dynarray variants;
+   /* Backing BOs for hazard tracking. */
+   struct util_dynarray bos;
+
+   struct pipe_fence_handle *fence;
+   struct list_head link;
+
+   bool has_clear;
+   bool has_depth_clear;
+   bool has_stencil_clear;
+   bool has_draws;
+   /* Geometry that writes color, as opposed to a depth/stencil-only clear
+    * draw. Controls the PBE z-only render bit independently of draws.
+    */
+   bool has_color_writes;
+   /* A recorded draw blends (or applies a logic op): the shaded result
+    * depends on the destination, so pixels from different primitives must
+    * not be merged before the PBE write.
+    */
+   bool has_blend;
+   /* RT0 tile contents must be loaded from memory before shading. */
+   bool needs_color_load;
+   /* RT0 tile contents are known to be fully defined (a full clear). */
+   bool color_initialized;
+   /* Which render targets received writes / need their stored contents
+    * loaded, indexed by Gallium color buffer slot. */
+   uint32_t rt_store_mask;
+   uint32_t rt_load_mask;
+   uint32_t clear_color[4];
+   uint32_t clear_depth;
+   uint32_t clear_stencil;
+
+   /* Scissor of the pending clear, if it is smaller than the target. */
+   struct pipe_scissor_state clear_scissor;
+   bool has_clear_scissor;
+
+   /* ISP scissor table rows (two dwords each), indexed by the scindex of
+    * the PPP record that references them.
+    */
+   struct util_dynarray scissor_rows;
+
+   uint32_t max_shared_regs;
+
+   /* EOT cache slots referenced by this batch's pixel-event PDS, pinned
+    * until the batch completes.
+    */
+   uint32_t eot_cache_slots;
+   /* Background USC cache slots referenced by this batch, pinned until the
+    * batch completes.
+    */
+   uint32_t bg_cache_slots;
+
+   /* Visibility counter slot used by this batch, UINT32_MAX when no
+    * occlusion query is active. The slot is owned by vis_query until the
+    * batch fence is attached to its segment.
+    */
+   uint32_t vis_slot;
+   struct powervr_query *vis_query;
+};
+
+struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
+void powervr_batch_destroy(struct powervr_batch *batch);
+
+bool powervr_batch_add_upload(struct powervr_batch *batch,
+                              const struct powervr_pool_alloc *alloc);
+bool powervr_batch_add_resource(struct powervr_batch *batch,
+                                struct pipe_resource *res);
+bool powervr_batch_add_variant(struct powervr_batch *batch,
+                               struct powervr_variant *variant);
+bool powervr_batch_add_bo(struct powervr_batch *batch,
+                          struct pvr_drm_bo *bo,
+                          bool write);
+
+/* Record a full-target color clear. Returns false if the batch already has
+ * geometry and the caller must flush first.
+ */
+bool powervr_batch_clear(struct powervr_batch *batch,
+                         const union pipe_color_union *color,
+                         enum pipe_format format);
+
+/* Seal the batch and submit it. On success the batch is moved to the
+ * context's submitted list and fence_out (if non-NULL) receives a reference to
+ * the completion fence.
+ */
+bool powervr_batch_submit(struct powervr_batch *batch,
+                          struct pipe_fence_handle **fence_out);
+
+/* Helpers shared with the draw path. */
+bool powervr_batch_ensure(struct powervr_context *ctx);
+
+/* Pack a GL clear color into the internal accumulation representation. The
+ * PBE performs the final memory permutation.
+ */
+void powervr_get_hw_clear_color(enum pipe_format format,
+                               const union pipe_color_union *color,
+                               uint32_t packed_out[4]);
+
+void *powervr_batch_upload(struct powervr_batch *batch,
+                          struct powervr_pool *pool,
+                          uint64_t size,
+                          uint64_t alignment,
+                          struct powervr_pool_alloc *alloc_out);
+
+/* Append an ISP scissor box and return its table row index. */
+uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
+                                   const struct pipe_scissor_state *box);
+bool powervr_batch_pds_upload(struct powervr_batch *batch,
+                              pdsc_program *program,
+                              uint32_t code_offset,
+                              const void *data,
+                              uint32_t data_size,
+                              struct powervr_pds_upload *upload_out);
+
+struct powervr_pds_raw {
+   struct powervr_pool_alloc alloc;
+   void *map;
+
+   uint32_t data_offset;
+   uint32_t data_size;
+   uint32_t code_offset;
+   uint32_t code_size;
+};
+
+bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
+                                  const uint32_t *data,
+                                  uint32_t data_dwords,
+                                  const uint32_t *code,
+                                  uint32_t code_dwords,
+                                  struct powervr_pds_raw *raw_out);
+
+void powervr_eot_cache_init(struct powervr_screen *screen);
+void powervr_eot_cache_fini(struct powervr_screen *screen);
+
+void powervr_bg_cache_init(struct powervr_screen *screen);
+void powervr_bg_cache_fini(struct powervr_screen *screen);
+
+#endif /* POWERVR_BATCH_H */

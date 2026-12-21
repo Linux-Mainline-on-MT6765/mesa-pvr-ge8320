@@ -1,0 +1,343 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "powervr_shader.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "util/hash_table.h"
+#include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/u_memory.h"
+
+#include "powervr_context.h"
+#include "powervr_format.h"
+#include "powervr_screen.h"
+#include "powervr_state.h"
+
+static uint64_t powervr_shader_serial;
+
+static void *
+powervr_create_shader_state(struct pipe_context *pctx,
+                            const struct pipe_shader_state *state,
+                            mesa_shader_stage stage)
+{
+   struct powervr_shader_state *shader;
+
+   shader = CALLOC_STRUCT(powervr_shader_state);
+   if (!shader)
+      return NULL;
+
+   shader->base = *state;
+   shader->stage = stage;
+   shader->serial = ++powervr_shader_serial;
+
+   /* Adopt the input NIR: Gallium transfers ownership of pipe_shader_state's
+    * NIR to the driver, and the backend links and rewrites variants of it.
+    * Cloning here would leak the original.
+    */
+   shader->nir = state->ir.nir;
+   if (!shader->nir) {
+      FREE(shader);
+      return NULL;
+   }
+
+   return shader;
+}
+
+static void *
+powervr_create_vs_state(struct pipe_context *pctx,
+                        const struct pipe_shader_state *state)
+{
+   return powervr_create_shader_state(pctx, state, MESA_SHADER_VERTEX);
+}
+
+static void *
+powervr_create_fs_state(struct pipe_context *pctx,
+                        const struct pipe_shader_state *state)
+{
+   return powervr_create_shader_state(pctx, state, MESA_SHADER_FRAGMENT);
+}
+
+static void *
+powervr_create_cs_state(struct pipe_context *pctx,
+                        const struct pipe_compute_state *state)
+{
+   /* GL compute shaders arrive through the generic compute-state entry
+    * point with NIR payload.
+    */
+   struct pipe_shader_state shader = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = (nir_shader *)state->prog,
+   };
+
+   return powervr_create_shader_state(pctx, &shader, MESA_SHADER_COMPUTE);
+}
+
+static void
+powervr_bind_vs_state(struct pipe_context *pctx, void *state)
+{
+   powervr_context(pctx)->vs = state;
+}
+
+static void
+powervr_bind_fs_state(struct pipe_context *pctx, void *state)
+{
+   powervr_context(pctx)->fs = state;
+}
+
+static void
+powervr_bind_cs_state(struct pipe_context *pctx, void *state)
+{
+   powervr_context(pctx)->cs = state;
+}
+
+static void
+powervr_delete_shader_state(struct pipe_context *pctx, void *state)
+{
+   struct powervr_shader_state *shader = state;
+
+   if (!shader)
+      return;
+
+   ralloc_free(shader->nir);
+   FREE(shader);
+}
+
+static void
+powervr_variant_key_init(struct powervr_context *ctx,
+                         struct powervr_shader_state *vs,
+                         struct powervr_shader_state *fs,
+                         bool clip_halfz,
+                         struct powervr_variant_key *key)
+{
+   memset(key, 0, sizeof(*key));
+   key->vs_serial = vs ? vs->serial : 0;
+   key->fs_serial = fs ? fs->serial : 0;
+   key->clip_halfz = clip_halfz;
+   key->perf_options = pco_get_perf_options();
+
+   /* Match the Gallium color buffer span, holes included: the variant's
+    * outputs and blend state are indexed by Gallium slot.
+    */
+   const unsigned nr_rt = ctx->fb ? MIN2(ctx->fb->nr_atts, PIPE_MAX_COLOR_BUFS) : 0;
+   for (unsigned i = 0; i < nr_rt; i++) {
+      if (!ctx->fb->att[i].present)
+         continue;
+      key->fs_output_format[i] =
+         powervr_fs_output_format(ctx->fb->att[i].format);
+   }
+
+   if (ctx->blend) {
+      const struct pipe_blend_state *blend = &ctx->blend->base;
+
+      for (unsigned i = 0; i < nr_rt; i++) {
+         const struct pipe_rt_blend_state *rt =
+            &blend->rt[blend->independent_blend_enable ? i : 0];
+
+         key->blend_rt[i] = (struct powervr_blend_rt_key){
+            .blend_enable = rt->blend_enable,
+            .colormask = rt->colormask,
+            .rgb_func = rt->rgb_func,
+            .alpha_func = rt->alpha_func,
+            .rgb_src = rt->rgb_src_factor,
+            .rgb_dst = rt->rgb_dst_factor,
+            .alpha_src = rt->alpha_src_factor,
+            .alpha_dst = rt->alpha_dst_factor,
+         };
+      }
+      key->logicop_enable = blend->logicop_enable;
+      key->logicop_func = blend->logicop_func;
+   } else {
+      for (unsigned i = 0; i < nr_rt; i++)
+         key->blend_rt[i].colormask = 0xf;
+   }
+
+   if (ctx->velems) {
+      for (unsigned i = 0; i < ctx->velems->count; i++) {
+         const struct pipe_vertex_element *elem = &ctx->velems->elements[i];
+
+         if (i >= VERT_ATTRIB_MAX)
+            continue;
+
+         key->attrib_format[VERT_ATTRIB_GENERIC0 + i] = elem->src_format;
+         key->attrib_location_mask |= 1u << ((VERT_ATTRIB_GENERIC0 + i) & 31);
+      }
+   }
+
+   if (vs) {
+      struct pipe_constant_buffer *cb =
+         &ctx->stage[MESA_SHADER_VERTEX].const_bufs[0];
+
+      key->vs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
+      key->vs_ubo_size = cb->buffer_size;
+      key->vs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+   }
+
+   if (fs) {
+      struct pipe_constant_buffer *cb =
+         &ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0];
+
+      key->fs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
+      key->fs_ubo_size = cb->buffer_size;
+      key->fs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+   }
+}
+
+/* Bounded variant cache. Every entry owns one reference; a variant is only
+ * evicted while that is the sole reference, i.e. no context or in-flight
+ * batch still uses its USC code.
+ */
+#define POWERVR_VARIANT_CACHE_MAX 64
+
+static void
+powervr_variant_cache_trim(struct powervr_screen *screen)
+{
+   while (_mesa_hash_table_num_entries(screen->programs) >
+          POWERVR_VARIANT_CACHE_MAX) {
+      struct hash_entry *victim = NULL;
+
+      hash_table_foreach (screen->programs, entry) {
+         struct powervr_variant *variant = entry->data;
+
+         if (variant->refcount == 1) {
+            victim = entry;
+            break;
+         }
+      }
+
+      if (!victim)
+         break;
+
+      struct powervr_variant *variant = victim->data;
+
+      free((void *)victim->key);
+      _mesa_hash_table_remove(screen->programs, victim);
+      powervr_program_destroy(variant);
+   }
+}
+
+static struct powervr_variant *
+powervr_variant_lookup(struct powervr_context *ctx,
+                       struct powervr_shader_state *vs,
+                       struct powervr_shader_state *fs,
+                       struct powervr_shader_state *cs,
+                       struct powervr_variant_key *key)
+{
+   struct powervr_screen *screen = ctx->screen;
+   struct hash_entry *entry;
+   struct powervr_variant *variant;
+
+   simple_mtx_lock(&screen->program_lock);
+   entry = _mesa_hash_table_search(screen->programs, key);
+   if (entry) {
+      variant = entry->data;
+      variant->refcount++;
+      simple_mtx_unlock(&screen->program_lock);
+      return variant;
+   }
+   simple_mtx_unlock(&screen->program_lock);
+
+   variant = powervr_program_compile(ctx, vs, fs, cs, key);
+   if (!variant)
+      return NULL;
+
+   simple_mtx_lock(&screen->program_lock);
+   entry = _mesa_hash_table_search(screen->programs, key);
+   if (entry) {
+      /* Lost the race: use the existing entry. */
+      struct powervr_variant *existing = entry->data;
+
+      existing->refcount++;
+      simple_mtx_unlock(&screen->program_lock);
+      powervr_program_destroy(variant);
+      return existing;
+   }
+
+   _mesa_hash_table_insert(screen->programs,
+                           mem_dup(key, sizeof(*key)),
+                           variant);
+   /* Pin the new variant across trimming: the cache owns one reference and
+    * the caller receives another, so the entry just inserted can never be
+    * evicted (and freed) before it is returned.
+    */
+   variant->refcount++;
+   powervr_variant_cache_trim(screen);
+   simple_mtx_unlock(&screen->program_lock);
+
+   return variant;
+}
+
+struct powervr_variant *
+powervr_variant_get(struct powervr_context *ctx,
+                    struct powervr_shader_state *vs,
+                    struct powervr_shader_state *fs,
+                    bool clip_halfz)
+{
+   struct powervr_variant_key key;
+
+   powervr_variant_key_init(ctx, vs, fs, clip_halfz, &key);
+
+   return powervr_variant_lookup(ctx, vs, fs, NULL, &key);
+}
+
+struct powervr_variant *
+powervr_compute_variant_get(struct powervr_context *ctx,
+                            struct powervr_shader_state *cs)
+{
+   struct powervr_variant_key key;
+
+   memset(&key, 0, sizeof(key));
+   key.cs_serial = cs ? cs->serial : 0;
+   key.perf_options = pco_get_perf_options();
+
+   if (cs) {
+      struct pipe_constant_buffer *cb =
+         &ctx->stage[MESA_SHADER_COMPUTE].const_bufs[0];
+
+      key.cs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
+      key.cs_ubo_size = cb->buffer_size;
+      key.cs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+   }
+
+   return powervr_variant_lookup(ctx, NULL, NULL, cs, &key);
+}
+
+void powervr_variant_ref(struct powervr_variant *variant)
+{
+   if (!variant)
+      return;
+
+   variant->refcount++;
+}
+
+void powervr_variant_unref(struct powervr_context *ctx,
+                           struct powervr_variant *variant)
+{
+   if (!variant)
+      return;
+
+   /* The screen cache keeps one reference (released only by eviction); the
+    * context and any in-flight batch references are dropped here.
+    */
+   (void)ctx;
+   assert(variant->refcount > 1);
+   variant->refcount--;
+}
+
+void powervr_shader_context_init(struct pipe_context *pctx)
+{
+   pctx->create_vs_state = powervr_create_vs_state;
+   pctx->create_fs_state = powervr_create_fs_state;
+   pctx->create_compute_state = powervr_create_cs_state;
+   pctx->bind_vs_state = powervr_bind_vs_state;
+   pctx->bind_fs_state = powervr_bind_fs_state;
+   pctx->bind_compute_state = powervr_bind_cs_state;
+   pctx->delete_vs_state = powervr_delete_shader_state;
+   pctx->delete_fs_state = powervr_delete_shader_state;
+   pctx->delete_compute_state = powervr_delete_shader_state;
+}
