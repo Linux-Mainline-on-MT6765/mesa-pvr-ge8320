@@ -289,14 +289,17 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          common->sys_vals[SYSTEM_VALUE_BASE_VERTEX].start;
    }
 
-   /* Size pass. */
-   pvr_pds_generate_vertex_primary_program(&input, NULL, &info, false, dev_info);
-
-   entries = ralloc_size(NULL, MAX2(info.entries_size_in_bytes, 4));
+   /* Size pass. The generator writes const-map entries even when only
+    * counting, so it needs a valid upper-bound buffer up front (the Vulkan
+    * driver does the same with its computed maximum).
+    */
+   info.entries_size_in_bytes = 4096;
+   entries = ralloc_size(NULL, info.entries_size_in_bytes);
    if (!entries)
       return false;
 
    info.entries = (struct pvr_const_map_entry *)entries;
+   pvr_pds_generate_vertex_primary_program(&input, NULL, &info, false, dev_info);
 
    if (!powervr_batch_pds_raw_upload(batch,
                                      NULL,
@@ -1111,11 +1114,11 @@ powervr_clear(struct pipe_context *pctx,
    if (!powervr_batch_ensure(ctx))
       return;
 
-   if (!powervr_batch_clear(ctx->recording, color)) {
+   if (!powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format)) {
       powervr_context_flush(ctx, NULL, 0);
       if (!powervr_batch_ensure(ctx))
          return;
-      powervr_batch_clear(ctx->recording, color);
+      powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format);
    }
 }
 

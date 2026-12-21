@@ -177,9 +177,12 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
    if (!map)
       return false;
 
-   if (data_dwords)
+   /* The size pass passes NULL for both sources: it only reserves space and
+    * reports the offsets, and the caller writes the code in a later pass.
+    */
+   if (data && data_dwords)
       memcpy(map, data, data_bytes);
-   if (code_dwords)
+   if (code && code_dwords)
       memcpy(map + data_aligned, code, code_bytes);
 
    heap_base = pvr_drm_heap_base_addr(
@@ -267,14 +270,14 @@ bool powervr_batch_ensure(struct powervr_context *ctx)
 }
 
 bool powervr_batch_clear(struct powervr_batch *batch,
-                         const union pipe_color_union *color)
+                         const union pipe_color_union *color,
+                         enum pipe_format format)
 {
    if (batch->has_draws)
       return false;
 
    batch->has_clear = true;
-   for (unsigned i = 0; i < 4; i++)
-      batch->clear_color[i] = _mesa_float_to_unorm(color->f[i], 8);
+   powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
 }
@@ -402,6 +405,9 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
       struct pdsc_texture_uniform_arguments args = {
          .buffer_addr = color_alloc.dev_addr.addr,
          .buffer_start = 0,
+         /* The clear program loads one dword (the packed colour) from
+          * common register 0.
+          */
          .buffer_count = 1,
       };
       pdsc_patch_texture_uniform(p, &args, tex.map);
@@ -416,9 +422,14 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
       value.texturedata_addr = PVR_DEV_ADDR(tex.data_offset);
    }
 
+   /* The clear program reads one dword from common register 0, but PCO does
+    * not account for the preamble load in common.shareds.
+    */
+   const uint32_t clear_shareds = MAX2(clear_usc.shareds, 1);
+
    POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
       value.usc_sharedsize =
-         DIV_ROUND_UP(clear_usc.shareds,
+         DIV_ROUND_UP(clear_shareds,
                       ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
       value.pds_texturestatesize = DIV_ROUND_UP(
          tex.data_size,
@@ -430,7 +441,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
 
    *kick_out = kick;
    *tex_out = tex;
-   *shareds_out = clear_usc.shareds;
+   *shareds_out = clear_shareds;
    *temps_out = clear_usc.temps;
 
    ralloc_free(clear_usc.shader);

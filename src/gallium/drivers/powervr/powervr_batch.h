@@ -70,7 +70,8 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
  * geometry and the caller must flush first.
  */
 bool powervr_batch_clear(struct powervr_batch *batch,
-                         const union pipe_color_union *color);
+                         const union pipe_color_union *color,
+                         enum pipe_format format);
 
 /* Seal the batch and submit it. On success the batch is moved to the
  * context's submitted list and fence_out (if non-NULL) receives a reference to

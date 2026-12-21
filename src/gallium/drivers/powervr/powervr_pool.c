@@ -207,8 +207,10 @@ bool powervr_pool_upload_pds(struct powervr_pool *pool,
 {
    const uint32_t alignment = 16;
    uint32_t data_aligned = ALIGN_POT(data_size, alignment);
-   uint32_t code_size =
-      program && code_offset ? pdsc_program_code_size(program) : 0;
+   /* code_offset is a placement hint, not a flag: zero means "right after
+    * the data section".
+    */
+   uint32_t code_size = program ? pdsc_program_code_size(program) : 0;
    uint32_t code_off = code_size ? MAX2(code_offset, data_aligned) : 0;
    uint32_t total = code_size ? code_off + ALIGN_POT(code_size, alignment)
                               : data_aligned;
