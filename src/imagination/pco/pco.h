@@ -43,7 +43,39 @@ void pco_link_nir(pco_ctx *ctx,
                   pco_data *producer_data,
                   pco_data *consumer_data);
 void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer);
+struct pco_tex_ref {
+   unsigned set, binding;
+   unsigned element; /* UINT_MAX if not statically known. */
+};
+
+enum pco_tex_fixup {
+   PCO_TEX_FIXUP_FILTERED = 1u << 0, /* SNORM raw taps or ETC2 punch-through */
+   PCO_TEX_FIXUP_GATHER_MIRRORED = 1u << 1,
+   PCO_TEX_FIXUP_GATHER_BORDER = 1u << 2,
+   PCO_TEX_FIXUP_NONSEAMLESS_CUBE = 1u << 3,
+   /* Alternative proofs for replacing the dynamic Dref clamp. */
+   PCO_TEX_FIXUP_SHADOW_UNORM = 1u << 4,
+   PCO_TEX_FIXUP_SHADOW_FLOAT = 1u << 5,
+   PCO_TEX_FIXUP_SHADOW_DREF = PCO_TEX_FIXUP_SHADOW_UNORM |
+                              PCO_TEX_FIXUP_SHADOW_FLOAT,
+};
+
+/* Return true only if the descriptor pair proves the requested specialization.
+ * For Dref, exactly one depth class may be proven for a descriptor pair. */
+typedef bool (*pco_skip_tex_fixup_cb)(void *data, struct pco_tex_ref image,
+                                    struct pco_tex_ref sampler,
+                                    unsigned fixups);
+
+/* Conservative prefilter, usable before descriptor and texture lowering. */
+unsigned pco_tex_possible_fixups(const nir_tex_instr *tex,
+                                 const struct pvr_device_info *dev_info);
+unsigned pco_tex_shadow_dref_proof(uint32_t image_pck_info);
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
+void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
+                                    pco_data *data,
+                                    pco_skip_tex_fixup_cb skip_fixup,
+                                    void *cb_data);
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 
 pco_shader *

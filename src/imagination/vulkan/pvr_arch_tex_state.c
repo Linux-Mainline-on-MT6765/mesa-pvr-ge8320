@@ -380,6 +380,12 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    state->meta[PCO_IMAGE_META_PCK_INFO] =
       setup_pck_info(info->format) |
       setup_ge8320_tex_meta(dev_info, state);
+   if (info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE &&
+       info->aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+       vk_format_has_depth(info->format) &&
+       (state->meta[PCO_IMAGE_META_PCK_INFO] & PVR_PCK_INFO_UNORM_BIT ||
+        vk_format_has_float_depth(info->format)))
+      state->meta[PCO_IMAGE_META_PCK_INFO] |= PCO_IMAGE_PCK_DEPTH_VIEW;
 
    /* Cube sampling views also carry the 2D image state of a single face.
     * The compiler uses it to emulate VK_EXT_non_seamless_cube_map on cores

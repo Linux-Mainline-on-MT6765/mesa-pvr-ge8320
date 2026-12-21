@@ -939,6 +939,14 @@ nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
  */
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   pco_lower_nir_with_tex_fixup_cb(ctx, nir, data, NULL, NULL);
+}
+
+void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
+                                    pco_data *data,
+                                    pco_skip_tex_fixup_cb skip_fixup,
+                                    void *cb_data)
+{
    bool internal = nir->info.internal;
 
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
@@ -1073,7 +1081,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                .lower_txd_cube_map = true,
                .lower_tg4_offsets = true,
             });
-   NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+   NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx, skip_fixup, cb_data);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       if (!internal)

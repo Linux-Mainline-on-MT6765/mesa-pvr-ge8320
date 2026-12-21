@@ -116,6 +116,32 @@ vk_to_pvr_descriptor_set_layout(struct vk_descriptor_set_layout *layout)
 
 #ifdef PVR_PER_ARCH
 
+/* Only ordinary combined descriptors are stable enough to specialize at
+ * record time. In particular, updating an ordinary set after it is bound in
+ * a recording or executable command buffer invalidates that command buffer.
+ */
+static inline const struct pvr_descriptor_set_layout_binding *
+pvr_tex_fastpath_binding(const struct pvr_descriptor_set_layout *layout,
+                         unsigned binding, unsigned element)
+{
+   if (layout->flags || layout->dynamic_buffer_count ||
+       binding >= layout->binding_count)
+      return NULL;
+
+   const struct pvr_descriptor_set_layout_binding *b = &layout->bindings[binding];
+   if (b->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->flags ||
+       b->immutable_sampler_count || element >= b->descriptor_count)
+      return NULL;
+
+   return b;
+}
+
+bool PVR_PER_ARCH(descriptor_tex_fixup_clear)(const struct pvr_descriptor_set *set,
+                                             unsigned binding,
+                                             unsigned element,
+                                             unsigned expected_offset,
+                                             unsigned fixups);
+
 void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
    struct pvr_descriptor_set_layout *layout,
    struct pvr_descriptor_set *set);

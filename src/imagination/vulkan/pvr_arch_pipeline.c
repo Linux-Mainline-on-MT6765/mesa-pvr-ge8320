@@ -481,7 +481,7 @@ lookup_ycbcr_conversion(const void *_state,
  ******************************************************************************/
 
 /* Bump this whenever the key layout or the cached compilation inputs change. */
-#define PVR_PIPELINE_CACHE_VERSION 3u
+#define PVR_PIPELINE_CACHE_VERSION 4u
 
 static void pvr_pipeline_destroy_shader_data(pco_data *data, bool vs);
 static void
@@ -1175,6 +1175,21 @@ pvr_graphics_pipeline_state_fini(
    gfx_pipeline->shader_state.vertex.shader_bo = NULL;
    ralloc_free(gfx_pipeline->shader_state.fragment.varyings.p);
    gfx_pipeline->shader_state.fragment.varyings.p = NULL;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx_pipeline->native_fs); i++) {
+      struct pvr_native_fragment_shader *native = gfx_pipeline->native_fs[i];
+      if (!native)
+         continue;
+
+      pvr_pds_descriptor_program_destroy(device, allocator,
+                                         &native->state.descriptor_state);
+      pvr_bo_suballoc_free(native->state.shader_bo);
+      ralloc_free(native->state.varyings.p);
+      pvr_pipeline_destroy_shader_data(&native->data, false);
+      vk_free2(&device->vk.alloc, allocator, native);
+      gfx_pipeline->native_fs[i] = NULL;
+   }
+
    pvr_pipeline_xfb_shader_state_fini(device, gfx_pipeline, allocator);
 
    pvr_pipeline_destroy_shader_data(&gfx_pipeline->vs_data, true);
@@ -1343,18 +1358,13 @@ static void pvr_graphics_pipeline_setup_vertex_dma(
    }
 }
 
-static void pvr_graphics_pipeline_setup_fragment_coeff_program(
-   struct pvr_graphics_pipeline *gfx_pipeline,
-   nir_shader *fs)
+static void pvr_init_fragment_varyings(struct pvr_varying_state *varying_state,
+                                       const pco_vs_data *vs_data,
+                                       const pco_fs_data *fs_data,
+                                       nir_shader *fs)
 {
-   struct pvr_fragment_shader_state *fragment_state =
-      &gfx_pipeline->shader_state.fragment;
-   struct pvr_varying_state *varying_state = &fragment_state->varyings;
-
    uint64_t varyings_used = fs->info.inputs_read &
                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
-   pco_vs_data *vs_data = &gfx_pipeline->vs_data.vs;
-   pco_fs_data *fs_data = &gfx_pipeline->fs_data.fs;
 
    unsigned fpu = 0;
    unsigned dest = 0;
@@ -1402,12 +1412,12 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
          nir_find_variable_with_location(fs, nir_var_shader_in, varying);
       assert(var);
 
-      pco_range *cf_range = &fs_data->varyings[varying];
+      const pco_range *cf_range = &fs_data->varyings[varying];
       assert(cf_range->count > 0);
       assert(!(cf_range->start % ROGUE_USC_COEFFICIENT_SET_SIZE));
       assert(!(cf_range->count % ROGUE_USC_COEFFICIENT_SET_SIZE));
 
-      pco_range *vtxout_range = &vs_data->varyings[varying];
+      const pco_range *vtxout_range = &vs_data->varyings[varying];
       assert(vtxout_range->count > 0);
       assert(vtxout_range->start >= 4);
 
@@ -1451,8 +1461,6 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
    }
 
    varying_state->num_iterations = fpu;
-
-   varying_state->p = pdsc_coeff_loading(NULL, 0, fpu);
 }
 
 static void set_var(pco_range *allocation_list,
@@ -2528,7 +2536,7 @@ pvr_preprocess_shader_data(pco_data *data,
    }
 
    case MESA_SHADER_FRAGMENT: {
-      VkFormat d_format;
+      VkFormat d_format = VK_FORMAT_UNDEFINED;
       if (pGraphicsCreateInfo->renderPass) {
          VK_FROM_HANDLE(pvr_render_pass, pass, pGraphicsCreateInfo->renderPass);
          const struct pvr_render_subpass *const subpass =
@@ -3078,6 +3086,7 @@ pvr_graphics_pipeline_cache_key(
    const VkGraphicsPipelineCreateInfo *const info,
    VkPipelineCreateFlags2KHR pipeline_flags,
    const struct vk_graphics_pipeline_state *const state,
+   bool tex_fastpath,
    blake3_hash *const key_out)
 {
    static const char magic[] = "PVR graphics pipeline cache";
@@ -3090,6 +3099,7 @@ pvr_graphics_pipeline_cache_key(
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, magic, sizeof(magic) - 1);
    pvr_pipeline_cache_update_u32(&ctx, version);
+   pvr_pipeline_cache_update_u32(&ctx, tex_fastpath);
    pvr_pipeline_cache_update_u32(&ctx, pco_get_perf_options());
 
    pipeline_flags = pvr_pipeline_cache_compile_flags(pipeline_flags);
@@ -3139,11 +3149,75 @@ pvr_graphics_pipeline_cache_key(
       _mesa_blake3_update(&ctx, state->cb, sizeof(*state->cb));
 
    pvr_graphics_pipeline_cache_hash_multisample(&ctx, state->ms);
+   /* The compiler allocates FS clamp registers for static depth clamp. */
+   pvr_pipeline_cache_update_u32(&ctx, state->rs && state->rs->depth_clamp_enable);
 
    /* Dynamic-state mask changes which state is compiled in. */
    _mesa_blake3_update(&ctx, state->dynamic, sizeof(state->dynamic));
 
    _mesa_blake3_final(&ctx, *key_out);
+}
+
+struct pvr_native_fs_payload {
+   struct pvr_stage_payload stage;
+   struct pvr_varying_state varyings;
+   struct pvr_tex_fastpath_checks checks;
+};
+
+static const unsigned pvr_native_fs_dref[PVR_NATIVE_FS_COUNT] = {
+   [PVR_NATIVE_FS_UNORM] = PCO_TEX_FIXUP_SHADOW_UNORM,
+   [PVR_NATIVE_FS_FLOAT] = PCO_TEX_FIXUP_SHADOW_FLOAT,
+};
+
+static void
+pvr_native_fs_payloads_destroy(struct vk_device *device,
+                               struct pvr_native_fs_payload *const *payloads)
+{
+   for (unsigned i = 0; i < PVR_NATIVE_FS_COUNT; i++) {
+      struct pvr_native_fs_payload *payload = payloads[i];
+      if (payload) {
+         pvr_stage_payload_fini(device, &payload->stage, false);
+         vk_free2(&device->alloc, NULL, payload);
+      }
+   }
+}
+
+static void
+pvr_restore_fragment_state(struct pvr_fragment_shader_state *state,
+                           const pco_data *data,
+                           const struct pvr_varying_state *varyings)
+{
+   pvr_fragment_state_metadata_init(state, data);
+   state->varyings = *varyings;
+   state->varyings.p = pdsc_coeff_loading(NULL, 0, varyings->num_iterations);
+}
+
+static VkResult
+pvr_install_native_fs(struct pvr_device *device,
+                      const VkAllocationCallbacks *allocator,
+                      const struct pvr_native_fs_payload *payload,
+                      struct pvr_native_fragment_shader **native_out)
+{
+   if (!payload)
+      return VK_SUCCESS;
+
+   struct pvr_native_fragment_shader *native =
+      vk_zalloc2(&device->vk.alloc, allocator, sizeof(*native), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!native)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   *native_out = native;
+   VkResult result = pvr_pipeline_install_stage(device, allocator,
+                                                &payload->stage, false, false,
+                                                &native->data, NULL,
+                                                &native->state.shader_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   native->checks = payload->checks;
+   pvr_restore_fragment_state(&native->state, &native->data, &payload->varyings);
+   return VK_SUCCESS;
 }
 
 struct pvr_graphics_pipeline_cache_entry {
@@ -3153,9 +3227,9 @@ struct pvr_graphics_pipeline_cache_entry {
    struct vk_pipeline_layout *layout;
    struct pvr_stage_payload vs_stage;
    struct pvr_stage_payload fs_stage;
+   struct pvr_native_fs_payload *native_fs[PVR_NATIVE_FS_COUNT];
 
    struct pvr_varying_state fs_varyings;
-   enum ROGUE_TA_PASSTYPE fs_pass_type;
    bool has_fs;
    bool fs_is_passthrough;
 };
@@ -3168,6 +3242,7 @@ pvr_graphics_pipeline_cache_entry_destroy(
    struct pvr_graphics_pipeline_cache_entry *const entry =
       container_of(object, struct pvr_graphics_pipeline_cache_entry, base);
 
+   pvr_native_fs_payloads_destroy(device, entry->native_fs);
    pvr_stage_payload_fini(device, &entry->fs_stage, false);
    pvr_stage_payload_fini(device, &entry->vs_stage, true);
    vk_pipeline_layout_unref(device, entry->layout);
@@ -3187,6 +3262,7 @@ pvr_graphics_pipeline_cache_insert(
    const struct pvr_graphics_pipeline *const gfx_pipeline,
    struct pvr_stage_payload *vs_stage,
    struct pvr_stage_payload *fs_stage,
+   struct pvr_native_fs_payload **native_fs,
    bool has_fs)
 {
    struct pvr_graphics_pipeline_cache_entry *entry;
@@ -3207,13 +3283,14 @@ pvr_graphics_pipeline_cache_insert(
    memset(vs_stage, 0, sizeof(*vs_stage));
    entry->fs_stage = *fs_stage;
    memset(fs_stage, 0, sizeof(*fs_stage));
+   memcpy(entry->native_fs, native_fs, sizeof(entry->native_fs));
+   memset(native_fs, 0, sizeof(entry->native_fs));
    entry->layout = vk_pipeline_layout_ref(gfx_pipeline->base.layout);
 
    if (has_fs) {
       entry->fs_varyings = gfx_pipeline->shader_state.fragment.varyings;
       /* Command emission patches the coefficient program's bookkeeping. */
       entry->fs_varyings.p = NULL;
-      entry->fs_pass_type = gfx_pipeline->shader_state.fragment.pass_type;
       entry->fs_is_passthrough =
          gfx_pipeline->shader_state.fragment.is_passthrough;
       entry->has_fs = true;
@@ -3312,15 +3389,19 @@ pvr_graphics_pipeline_apply_cache_entry(
          return result;
 
       fragment_state->is_passthrough = entry->fs_is_passthrough;
-      fragment_state->pass_type = entry->fs_pass_type;
-      fragment_state->varyings = entry->fs_varyings;
-      fragment_state->varyings.p =
-         pdsc_coeff_loading(NULL, 0, fragment_state->varyings.num_iterations);
-      fragment_state->stage_state.pds_temps_count = ~0;
+      pvr_restore_fragment_state(fragment_state, &gfx_pipeline->fs_data,
+                                 &entry->fs_varyings);
    } else if (!pvr_pipeline_shader_data_copy(&gfx_pipeline->fs_data,
                                              &entry->fs_stage.data,
                                              false)) {
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(entry->native_fs); i++) {
+      result = pvr_install_native_fs(device, allocator, entry->native_fs[i],
+                                     &gfx_pipeline->native_fs[i]);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    return pvr_graphics_pipeline_upload_vertex_attribs(device,
@@ -3328,6 +3409,180 @@ pvr_graphics_pipeline_apply_cache_entry(
                                                       pCreateInfo,
                                                       state,
                                                       gfx_pipeline);
+}
+
+struct pvr_tex_fastpath_compile {
+   const struct vk_pipeline_layout *layout;
+   struct pvr_tex_fastpath_checks checks;
+   unsigned dref_proof;
+   bool unsupported;
+   bool specialize;
+};
+
+static bool
+pvr_tex_fastpath_check_pair(void *data, struct pco_tex_ref image,
+                            struct pco_tex_ref sampler, unsigned fixups)
+{
+   struct pvr_tex_fastpath_compile *fastpath = data;
+   if (fastpath->unsupported)
+      return false;
+
+   const bool shadow_dref = fixups & PCO_TEX_FIXUP_SHADOW_DREF;
+   if (shadow_dref && fastpath->specialize && fixups != fastpath->dref_proof)
+      return false;
+
+   if (image.set != sampler.set || image.binding != sampler.binding ||
+       image.element != sampler.element || image.element == UINT_MAX)
+      goto unsupported;
+
+   /* A recorded reference already proves the immutable combined layout. */
+
+   struct pvr_tex_fastpath_checks *checks = &fastpath->checks;
+   for (unsigned i = 0; i < checks->count; i++) {
+      struct pvr_tex_fastpath_ref *ref = &checks->refs[i];
+      if (ref->set == image.set && ref->binding == image.binding &&
+          ref->element == image.element) {
+         if (fastpath->specialize) {
+            if (fixups & ~ref->fixups)
+               goto unsupported;
+            return true;
+         }
+         ref->fixups |= fixups;
+         return false;
+      }
+   }
+
+   /* The second pass may only specialize fixups recorded by the first. */
+   if (fastpath->specialize || checks->count == ARRAY_SIZE(checks->refs) ||
+       image.set >= fastpath->layout->set_count ||
+       !fastpath->layout->set_layouts[image.set])
+      goto unsupported;
+
+   const struct pvr_descriptor_set_layout *layout =
+      vk_to_pvr_descriptor_set_layout(fastpath->layout->set_layouts[image.set]);
+   const struct pvr_descriptor_set_layout_binding *binding =
+      pvr_tex_fastpath_binding(layout, image.binding, image.element);
+   if (!binding)
+      goto unsupported;
+
+   checks->refs[checks->count++] = (struct pvr_tex_fastpath_ref){
+      .set = image.set,
+      .binding = image.binding,
+      .element = image.element,
+      .offset = binding->offset + image.element * binding->stride,
+      .fixups = fixups,
+   };
+   checks->set_mask |= BITFIELD_BIT(image.set);
+   return false;
+
+unsupported:
+   /* An unprovable Dref keeps the generic clamp for that sample. Do not
+    * disable the pre-existing non-shadow specializations in mixed shaders. */
+   if (!shadow_dref)
+      fastpath->unsupported = true;
+   return false;
+}
+
+/* Compile at pipeline creation so recording cannot introduce compilation or
+ * mutate the pipeline. The generic pass has already collected every pair
+ * for which a specializable workaround would be emitted.
+ */
+static VkResult
+pvr_compile_native_fs(struct pvr_device *device,
+                      const VkGraphicsPipelineCreateInfo *info,
+                      const struct pvr_graphics_pipeline *pipeline,
+                      struct usc_mrt_setup *mrt_setup,
+                      struct pvr_tex_fastpath_compile *fastpath,
+                      nir_shader *nir, pco_data *data,
+                      const struct pvr_stage_payload *generic,
+                      struct pvr_native_fs_payload **payload_out)
+{
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+   fastpath->specialize = true;
+   pco_lower_nir_with_tex_fixup_cb(ctx, nir, data,
+                                  pvr_tex_fastpath_check_pair, fastpath);
+   if (fastpath->unsupported)
+      return VK_SUCCESS;
+
+   pco_postprocess_nir(ctx, nir, data);
+   pvr_postprocess_shader_data(data, nir, info, pipeline->base.layout, mrt_setup);
+   pco_shader *native = pco_trans_nir(ctx, nir, data, nir);
+   if (!native)
+      return VK_SUCCESS;
+
+   pco_process_ir(ctx, native);
+   pco_encode_ir(ctx, native);
+   if (pco_shader_binary_size(native) >= generic->binary_size ||
+       pco_shader_data(native)->common.temps > generic->data.common.temps)
+      return VK_SUCCESS;
+
+   struct pvr_native_fs_payload *payload =
+      vk_zalloc2(&device->vk.alloc, NULL, sizeof(*payload), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!payload)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   *payload_out = payload;
+   if (!pvr_stage_payload_init(&device->vk, &payload->stage,
+                               pco_shader_data(native), native, false))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pvr_init_fragment_varyings(&payload->varyings, &pipeline->vs_data.vs,
+                              &payload->stage.data.fs, nir);
+   payload->checks = fastpath->checks;
+   for (unsigned i = 0; i < payload->checks.count; i++) {
+      struct pvr_tex_fastpath_ref *ref = &payload->checks.refs[i];
+      ref->fixups &= ~PCO_TEX_FIXUP_SHADOW_DREF | fastpath->dref_proof;
+   }
+   return VK_SUCCESS;
+}
+
+/* Use the same opcode/dimension prefilter as lower_tex(), including Dref.
+ * The lowering callback still checks final element indices (which NIR may
+ * fold), the descriptor pairs, and the implementation's check limit. */
+static bool
+pvr_fs_may_specialize_textures(nir_shader *nir,
+                               const struct vk_pipeline_layout *layout,
+                               const struct pvr_device_info *dev_info)
+{
+   nir_foreach_function_with_impl (_, impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (!pco_tex_possible_fixups(tex, dev_info))
+               continue;
+
+            nir_def *image = nir_get_tex_src(tex, nir_tex_src_texture_deref);
+            nir_def *sampler = nir_get_tex_src(tex, nir_tex_src_sampler_deref);
+            if (!image || !sampler)
+               return true;
+
+            const nir_variable *img =
+               nir_deref_instr_get_variable(nir_def_as_deref(image));
+            const nir_variable *smp =
+               nir_deref_instr_get_variable(nir_def_as_deref(sampler));
+            if (!img || !smp)
+               return true;
+
+            unsigned set = img->data.descriptor_set;
+            unsigned binding = img->data.binding;
+            if (set != smp->data.descriptor_set || binding != smp->data.binding ||
+                set >= layout->set_count || !layout->set_layouts[set])
+               continue;
+
+            /* Element zero tests the binding itself. Don't guess whether an
+             * element expression will be constant after NIR lowering. */
+            const struct pvr_descriptor_set_layout *set_layout =
+               vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+            if (pvr_tex_fastpath_binding(set_layout, binding, 0))
+               return true;
+         }
+      }
+   }
+   return false;
 }
 
 /* Compiles and uploads shaders and PDS programs. */
@@ -3353,6 +3608,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    struct usc_mrt_setup mrt_setup = { 0 };
    struct pvr_stage_payload vs_payload = { 0 };
    struct pvr_stage_payload fs_payload = { 0 };
+   struct pvr_native_fs_payload *native_payload[PVR_NATIVE_FS_COUNT] = { 0 };
+   pco_data native_data = { 0 };
+   nir_shader *native_nir = NULL;
+   struct pvr_tex_fastpath_compile fastpath = { .layout = layout };
 
    if (!pCreateInfo->renderPass) {
       const struct vk_render_pass_state *rp = state->rp;
@@ -3490,7 +3749,25 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                nir_pvr_lower_ycbcr_tex,
                lookup_ycbcr_conversion,
                &ycbcr_state);
-      pco_lower_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
+      const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+      if (stage == MESA_SHADER_FRAGMENT && !build_fs_passthrough &&
+          device->tex_fastpath &&
+          !pvr_pipeline_create_captures_stats(pipeline_flags) &&
+          !pvr_pipeline_create_captures_internal(pipeline_flags) &&
+          pvr_fs_may_specialize_textures(nir_shaders[stage], layout, dev_info)) {
+         native_nir = nir_shader_clone(shader_mem_ctx, nir_shaders[stage]);
+         if (!native_nir || !pvr_pipeline_shader_data_copy(&native_data,
+                                                          &shader_data[stage],
+                                                          false)) {
+            result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto cleanup;
+         }
+         pco_lower_nir_with_tex_fixup_cb(pco_ctx, nir_shaders[stage],
+                                        &shader_data[stage],
+                                        pvr_tex_fastpath_check_pair, &fastpath);
+      } else {
+         pco_lower_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
+      }
 
       pco_postprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
 
@@ -3573,17 +3850,52 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (result != VK_SUCCESS)
          goto cleanup;
 
-      pvr_fragment_state_metadata_init(fragment_state, &fs_payload.data);
+      struct pvr_varying_state varyings = { 0 };
+      pvr_init_fragment_varyings(&varyings, &gfx_pipeline->vs_data.vs,
+                                 &gfx_pipeline->fs_data.fs,
+                                 nir_shaders[MESA_SHADER_FRAGMENT]);
+      pvr_restore_fragment_state(fragment_state, &gfx_pipeline->fs_data, &varyings);
       fragment_state->is_passthrough = build_fs_passthrough;
 
-      if (capture_internal) {
+      if (capture_internal)
          gfx_pipeline->fs_nir_str =
             nir_shader_as_str(nir_shaders[MESA_SHADER_FRAGMENT], NULL);
-      }
+   }
 
-      pvr_graphics_pipeline_setup_fragment_coeff_program(
-         gfx_pipeline,
-         nir_shaders[MESA_SHADER_FRAGMENT]);
+   if (native_nir && fastpath.checks.count && !fastpath.unsupported) {
+      bool has_dref = false;
+      for (unsigned i = 0; i < fastpath.checks.count; i++)
+         has_dref |= (fastpath.checks.refs[i].fixups & PCO_TEX_FIXUP_SHADOW_DREF) != 0;
+
+      /* Retain the single existing variant when there is no Dref proof to
+       * collect. Shadow shaders use one variant per supported depth class;
+       * a mix of the classes falls back to the generic shader. */
+      for (unsigned i = 0; i < (has_dref ? ARRAY_SIZE(native_payload) : 1); i++) {
+         nir_shader *nir = native_nir;
+         pco_data copy = { 0 };
+         pco_data *data = &native_data;
+         if (i == 0 && has_dref) {
+            nir = nir_shader_clone(shader_mem_ctx, native_nir);
+            if (!nir || !pvr_pipeline_shader_data_copy(&copy, data, false)) {
+               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               goto cleanup;
+            }
+            data = &copy;
+         }
+
+         struct pvr_tex_fastpath_compile variant = fastpath;
+         variant.dref_proof = has_dref ? pvr_native_fs_dref[i] : 0;
+         result = pvr_compile_native_fs(device, pCreateInfo, gfx_pipeline,
+                                        &mrt_setup, &variant, nir, data,
+                                        &fs_payload, &native_payload[i]);
+         pvr_pipeline_destroy_shader_data(&copy, false);
+         ralloc_free(nir);
+         if (result == VK_SUCCESS)
+            result = pvr_install_native_fs(device, allocator, native_payload[i],
+                                           &gfx_pipeline->native_fs[i]);
+         if (result != VK_SUCCESS)
+            goto cleanup;
+      }
    }
 
    result = pvr_graphics_pipeline_upload_vertex_attribs(device,
@@ -3607,10 +3919,13 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                          gfx_pipeline,
                                          &vs_payload,
                                          &fs_payload,
+                                         native_payload,
                                          *fs != NULL);
    }
 
 cleanup:
+   pvr_native_fs_payloads_destroy(&device->vk, native_payload);
+   pvr_pipeline_destroy_shader_data(&native_data, false);
    pvr_pipeline_destroy_shader_data(&shader_data[MESA_SHADER_VERTEX], true);
    pvr_pipeline_destroy_shader_data(&shader_data[MESA_SHADER_FRAGMENT], false);
    pvr_stage_payload_fini(&device->vk, &vs_payload, true);
@@ -3800,6 +4115,7 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       pvr_graphics_pipeline_cache_key(pCreateInfo,
                                        gfx_pipeline->base.pipeline_flags,
                                        &state,
+                                       device->tex_fastpath,
                                        &cache_key);
       entry = pvr_graphics_pipeline_cache_lookup(cache, &cache_key);
    }

@@ -44,6 +44,7 @@
 #include "pvr_utrace.h"
 #include "pvr_usc.h"
 #include "util/os_misc.h"
+#include "util/u_debug.h"
 
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
 #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
@@ -793,6 +794,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    device->instance = instance;
    device->pdevice = pdevice;
+   device->tex_fastpath = debug_get_bool_option("PVR_TEX_FASTPATH", true);
    device->ws = ws;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);

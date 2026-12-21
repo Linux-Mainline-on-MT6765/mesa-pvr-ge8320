@@ -136,6 +136,32 @@ struct pvr_compute_pipeline {
    const char *cs_nir_str;
 };
 
+/* Bound the per-bind proof cost. More complex shaders stay generic. */
+#define PVR_MAX_TEX_FASTPATH_REFS 8
+
+struct pvr_tex_fastpath_ref {
+   unsigned set, binding, element, offset;
+   unsigned fixups; /* union of enum pco_tex_fixup for this pair */
+};
+
+struct pvr_tex_fastpath_checks {
+   uint32_t set_mask;
+   unsigned count;
+   struct pvr_tex_fastpath_ref refs[PVR_MAX_TEX_FASTPATH_REFS];
+};
+
+enum pvr_native_fs_variant {
+   PVR_NATIVE_FS_UNORM, /* Also used when no Dref specialization is needed. */
+   PVR_NATIVE_FS_FLOAT,
+   PVR_NATIVE_FS_COUNT,
+};
+
+struct pvr_native_fragment_shader {
+   pco_data data;
+   struct pvr_fragment_shader_state state;
+   struct pvr_tex_fastpath_checks checks;
+};
+
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 
@@ -146,6 +172,7 @@ struct pvr_graphics_pipeline {
 
    pco_data vs_data;
    pco_data fs_data;
+   struct pvr_native_fragment_shader *native_fs[PVR_NATIVE_FS_COUNT];
 
    struct {
       struct pvr_vertex_shader_state vertex;

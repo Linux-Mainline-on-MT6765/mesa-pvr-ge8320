@@ -193,6 +193,9 @@ enum pco_sampler_meta {
  * test both descriptors with one AND. */
 #define PCO_GE8320_TEX_FIXUP (1u << 21)
 
+/* The sample descriptor names a UNORM or float depth-only view. */
+#define PCO_IMAGE_PCK_DEPTH_VIEW (1u << 22)
+
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
    pco_range range; /** Descriptor location range. */

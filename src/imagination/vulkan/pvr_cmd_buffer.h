@@ -498,6 +498,7 @@ static_assert(PVR_MAX_DESCRIPTOR_SETS <= 32, "descriptor set mask is too small")
 struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
+   const struct pvr_native_fragment_shader *native_fs;
 
    const struct pvr_compute_pipeline *compute_pipeline;
 

@@ -11,6 +11,7 @@
 #include "vk_log.h"
 #include "vk_util.h"
 
+#include "pco/pco.h"
 #include "pvr_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
@@ -145,6 +146,72 @@ write_image_sampler(const struct pvr_descriptor_set *set,
    }
 
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
+}
+
+bool PVR_PER_ARCH(descriptor_tex_fixup_clear)(const struct pvr_descriptor_set *set,
+                                             unsigned binding,
+                                             unsigned element,
+                                             unsigned expected_offset,
+                                             unsigned fixups)
+{
+   if (!set || !set->pool || !set->mapping)
+      return false;
+
+   const struct pvr_descriptor_set_layout_binding *b =
+      pvr_tex_fastpath_binding(set->layout, binding, element);
+   if (!b || b->stride != sizeof(struct pvr_combined_image_sampler_descriptor))
+      return false;
+
+   const unsigned offset = b->offset + element * b->stride;
+   if (offset != expected_offset || offset > set->size ||
+       set->size - offset < b->stride)
+      return false;
+
+   /* Inspect the same bytes the shader consumes. Writes, template updates
+    * and descriptor copies all update this backing store, so there is no
+    * shadow eligibility state to go stale. Null images stay on the generic
+    * path.
+    */
+   const struct pvr_combined_image_sampler_descriptor *desc =
+      (const void *)((const uint8_t *)set->mapping + offset);
+   if (!(desc->image.words[0] || desc->image.words[1]))
+      return false;
+
+   const uint32_t image_meta = desc->image.meta[PCO_IMAGE_META_PCK_INFO];
+   const uint32_t sampler_meta = desc->sampler.meta[PCO_SAMPLER_META_COMPARE_OP];
+   if ((fixups & PCO_TEX_FIXUP_FILTERED) &&
+       (image_meta & sampler_meta & PCO_GE8320_TEX_FIXUP))
+      return false;
+
+   if ((fixups & PCO_TEX_FIXUP_SHADOW_DREF) &&
+       (fixups & PCO_TEX_FIXUP_SHADOW_DREF) != pco_tex_shadow_dref_proof(image_meta))
+      return false;
+
+   if ((fixups & PCO_TEX_FIXUP_GATHER_BORDER) &&
+       (sampler_meta & PCO_SAMPLER_BORDER_GATHER))
+      return false;
+
+   if (fixups & PCO_TEX_FIXUP_GATHER_MIRRORED) {
+      const uint64_t packed = desc->sampler.gather_words[0];
+      struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0;
+      ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&packed, &word0);
+      /* Only normalized MIRRORED_REPEAT on either axis can need this
+       * correction. Leave those samplers to the shader's NPOT check. */
+      if (!word0.non_normalized_coords &&
+          (word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_FLIP ||
+           word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_FLIP))
+         return false;
+   }
+
+   if (fixups & PCO_TEX_FIXUP_NONSEAMLESS_CUBE) {
+      const uint64_t packed = desc->sampler.words[1];
+      struct ROGUE_TEXSTATE_SAMPLER_WORD1 word1;
+      ROGUE_TEXSTATE_SAMPLER_WORD1_unpack(&packed, &word1);
+      if (word1.cemedge_dontfilter)
+         return false;
+   }
+
+   return true;
 }
 
 static void

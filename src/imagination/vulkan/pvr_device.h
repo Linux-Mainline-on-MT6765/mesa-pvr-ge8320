@@ -63,6 +63,7 @@ struct pvr_device {
 
    struct pvr_queue *queues;
    uint32_t queue_count;
+   bool tex_fastpath;
 
    /* Running count of the number of job submissions across all queue. */
    uint32_t global_cmd_buffer_submit_count;

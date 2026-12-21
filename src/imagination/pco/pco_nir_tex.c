@@ -36,7 +36,20 @@
 struct state {
    pco_data *data;
    pco_ctx *ctx;
+   pco_skip_tex_fixup_cb skip_fixup;
+   void *fixup_cb_data;
 };
+
+static struct pco_tex_ref
+tex_ref(unsigned set, unsigned binding, nir_def *element)
+{
+   nir_src src = nir_src_for_ssa(element);
+   return (struct pco_tex_ref){
+      .set = set,
+      .binding = binding,
+      .element = nir_src_is_const(src) ? nir_src_as_uint(src) : UINT_MAX,
+   };
+}
 
 static bool
 pco_ge8320_texel_buffer(const struct pvr_device_info *dev_info,
@@ -1228,20 +1241,73 @@ static nir_def *lower_tex_shadow(nir_builder *b,
    return nir_vec(b, result_comps, data->num_components);
 }
 
-/**
- * \brief Lowers a texture instruction.
- *
- * \param[in] b NIR builder.
- * \param[in] instr NIR texture instruction.
- * \param[in] cb_data User callback data.
- * \return True if progress was made.
- */
+unsigned pco_tex_possible_fixups(const nir_tex_instr *tex,
+                                 const struct pvr_device_info *dev_info)
+{
+   bool is_float = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+   if (tex->op == nir_texop_tg4 && tex->sampler_dim == GLSL_SAMPLER_DIM_2D) {
+      unsigned fixups = 0;
+      if (PVR_HAS_FEATURE(dev_info, sampler_mirrored_gather_fix))
+         fixups |= PCO_TEX_FIXUP_GATHER_MIRRORED;
+      if (is_float && !tex->is_shadow &&
+          PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta))
+         fixups |= PCO_TEX_FIXUP_GATHER_BORDER;
+      return fixups;
+   }
+
+   if (!is_float ||
+       (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+        tex->op != nir_texop_txd && tex->op != nir_texop_txl))
+      return 0;
+
+   unsigned fixups = 0;
+   if (tex->is_shadow &&
+       pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18))
+      fixups |= PCO_TEX_FIXUP_SHADOW_DREF;
+
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_shadow &&
+       (PVR_HAS_FEATURE(dev_info, sampler_snorm_raw_filter) ||
+        PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta)))
+      fixups |= PCO_TEX_FIXUP_FILTERED;
+
+   /* The pre-clone scan may see cube txd before nir_lower_tex turns it
+    * into txl. The lowering checks the actual opcode below. */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+       (!tex->is_array || tex->is_shadow) &&
+       PVR_HAS_FEATURE(dev_info, sampler_nonseamless_cube_emu))
+      fixups |= PCO_TEX_FIXUP_NONSEAMLESS_CUBE;
+
+   return fixups;
+}
+
+unsigned pco_tex_shadow_dref_proof(uint32_t image_pck_info)
+{
+   if (!(image_pck_info & PCO_IMAGE_PCK_DEPTH_VIEW) ||
+       (image_pck_info & (PCO_IMAGE_PCK_SNORM_FORMAT | PCO_IMAGE_PCK_ETC2_RGB8A1)))
+      return 0;
+
+   return image_pck_info & PVR_PCK_INFO_UNORM_BIT
+      ? PCO_TEX_FIXUP_SHADOW_UNORM : PCO_TEX_FIXUP_SHADOW_FLOAT;
+}
+
+static bool skip_tex_fixup(const struct state *state, unsigned fixups,
+                           unsigned tex_set, unsigned tex_binding,
+                           nir_def *tex_elem, unsigned smp_set,
+                           unsigned smp_binding, nir_def *smp_elem)
+{
+   return state->skip_fixup &&
+          state->skip_fixup(state->fixup_cb_data,
+                            tex_ref(tex_set, tex_binding, tex_elem),
+                            tex_ref(smp_set, smp_binding, smp_elem), fixups);
+}
+
 static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 {
    struct state *state = cb_data;
    pco_data *data = state->data;
    pco_ctx *ctx = state->ctx;
    const struct pvr_device_info *dev_info = ctx->dev_info;
+   const unsigned possible_fixups = pco_tex_possible_fixups(tex, dev_info);
 
    unsigned tex_desc_set;
    unsigned tex_binding;
@@ -1519,12 +1585,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * The format/filter/address/mip half of the condition is evaluated at
     * runtime from the precomputed image/sampler metadata bits. */
    bool ge8320_snorm_raw =
+      (possible_fixups & PCO_TEX_FIXUP_FILTERED) &&
       PVR_HAS_FEATURE(dev_info, sampler_snorm_raw_filter) &&
-      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
-       tex->op == nir_texop_txd || tex->op == nir_texop_txl) &&
       ge8320_2d_coords && ge8320_2d_coords->num_components == 2 &&
-      !tex->is_shadow &&
-      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
       !params.proj && !params.offset && !params.ms_index;
 
    nir_def *result;
@@ -1555,17 +1618,22 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *swap[2] = { NULL, NULL };
       nir_def *original_coords = params.coords;
       nir_def *original_offset = params.offset;
-      if (PVR_HAS_FEATURE(dev_info, sampler_mirrored_gather_fix) &&
-          (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d))
+      bool mirrored = (possible_fixups & PCO_TEX_FIXUP_GATHER_MIRRORED) &&
+         !skip_tex_fixup(state, PCO_TEX_FIXUP_GATHER_MIRRORED,
+                         tex_desc_set, tex_binding, tex_elem,
+                         smp_desc_set, smp_binding, smp_elem);
+      if (mirrored)
          adjust_ge8320_gather(b, &params, data, swap);
 
       params.sample_raw = true;
       params.sample_components = tex->component + 1;
       smp = pco_emit_nir_smp(b, &params);
       result = lower_tex_gather(b, tex, &smp->def, swap);
-      if (PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta) &&
-          ge8320_2d_border_dim && !tex->is_shadow && !use_int_coords &&
-          !params.proj && nir_alu_type_get_base_type(tex->dest_type) == nir_type_float) {
+      if ((possible_fixups & PCO_TEX_FIXUP_GATHER_BORDER) &&
+          !use_int_coords && !params.proj &&
+          !skip_tex_fixup(state, PCO_TEX_FIXUP_GATHER_BORDER,
+                          tex_desc_set, tex_binding, tex_elem,
+                          smp_desc_set, smp_binding, smp_elem)) {
          nir_def *flags = nir_load_smp_meta_pco(
             b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
             .component = PCO_SAMPLER_META_COMPARE_OP);
@@ -1602,14 +1670,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * implicit derivatives are unaffected and its result remains the seamless
     * fallback. */
    bool ge8320_nonseamless_cube =
-      PVR_HAS_FEATURE(dev_info, sampler_nonseamless_cube_emu) &&
-      tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
-      (!tex->is_array || tex->is_shadow) &&
-      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
-       tex->op == nir_texop_txl) &&
-      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+      (possible_fixups & PCO_TEX_FIXUP_NONSEAMLESS_CUBE) &&
+      tex->op != nir_texop_txd &&
       !params.proj && !params.offset && !params.ms_index &&
-      params.coords->num_components == 3;
+      params.coords->num_components == 3 &&
+      !skip_tex_fixup(state, PCO_TEX_FIXUP_NONSEAMLESS_CUBE,
+                      tex_desc_set, tex_binding, tex_elem,
+                      smp_desc_set, smp_binding, smp_elem);
 
    if (ge8320_nonseamless_cube) {
       nir_if *nif = nir_push_if(b, ge8320_smp_nonseamless_cube(b, smp_state));
@@ -1629,7 +1696,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * outside the branch (implicit derivatives are unchanged) and only the
     * matching RGB8A1 / CLAMP_TO_BORDER samplers run the correction.
     *
-    * image2DViewOf3D rewrites plain 2D lookups to 3D before this point, so
+    * sampler2DViewOf3D rewrites plain 2D lookups to 3D before this point, so
     * keep the original 2D coordinate vector for the footprint calculation. */
    nir_def *ge8320_border_coords = NULL;
    if (ge8320_2d_border_dim) {
@@ -1641,15 +1708,15 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    }
 
    bool ge8320_punchthrough_border =
+      (possible_fixups & PCO_TEX_FIXUP_FILTERED) &&
       PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta) &&
-      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
-       tex->op == nir_texop_txd || tex->op == nir_texop_txl) &&
-      ge8320_border_coords != NULL && !tex->is_shadow &&
-      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
-      !use_int_coords &&
+      ge8320_border_coords != NULL && !use_int_coords &&
       !params.proj && !params.offset && !params.ms_index;
 
-   if (ge8320_snorm_raw || ge8320_punchthrough_border) {
+   if ((ge8320_snorm_raw || ge8320_punchthrough_border) &&
+       !skip_tex_fixup(state, PCO_TEX_FIXUP_FILTERED,
+                       tex_desc_set, tex_binding, tex_elem,
+                       smp_desc_set, smp_binding, smp_elem)) {
       nir_def *img = nir_load_tex_meta_pco(
          b, 1, tex_elem,
          .desc_set = tex_desc_set,
@@ -1717,17 +1784,28 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        * -> Clamp the comparator to the range 0.0 - 1.0 for unorm formats.
        */
 
-      nir_def *tex_meta = nir_load_tex_meta_pco(b,
-                                                PCO_IMAGE_META_COUNT,
-                                                tex_elem,
-                                                .desc_set = tex_desc_set,
-                                                .binding = tex_binding);
-      nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
-      nir_def *is_unorm =
-         nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_UNORM_OFFSET, 1);
-      is_unorm = nir_ine_imm(b, is_unorm, 0);
+      bool static_unorm = (possible_fixups & PCO_TEX_FIXUP_SHADOW_DREF) &&
+         skip_tex_fixup(state, PCO_TEX_FIXUP_SHADOW_UNORM,
+                         tex_desc_set, tex_binding, tex_elem,
+                         smp_desc_set, smp_binding, smp_elem);
+      bool static_float = !static_unorm &&
+         (possible_fixups & PCO_TEX_FIXUP_SHADOW_DREF) &&
+         skip_tex_fixup(state, PCO_TEX_FIXUP_SHADOW_FLOAT,
+                         tex_desc_set, tex_binding, tex_elem,
+                         smp_desc_set, smp_binding, smp_elem);
 
-      comparator = nir_bcsel(b, is_unorm, nir_fsat(b, comparator), comparator);
+      if (static_unorm) {
+         comparator = nir_fsat(b, comparator);
+      } else if (!static_float) {
+         nir_def *tex_meta = nir_load_tex_meta_pco(
+            b, PCO_IMAGE_META_COUNT, tex_elem,
+            .desc_set = tex_desc_set, .binding = tex_binding);
+         nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+         nir_def *is_unorm = nir_ubitfield_extract_imm(
+            b, pck_info, PVR_PCK_INFO_UNORM_OFFSET, 1);
+         is_unorm = nir_ine_imm(b, is_unorm, 0);
+         comparator = nir_bcsel(b, is_unorm, nir_fsat(b, comparator), comparator);
+      }
 
       result = lower_tex_shadow(b, result, comparator, compare_op);
    }
@@ -1743,11 +1821,14 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
  * \param[in] ctx PCO compiler context.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx)
+bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx,
+                       pco_skip_tex_fixup_cb skip_fixup, void *cb_data)
 {
    struct state state = {
       .data = data,
       .ctx = ctx,
+      .skip_fixup = skip_fixup,
+      .fixup_cb_data = cb_data,
    };
 
    return nir_shader_tex_pass(shader,
