@@ -880,14 +880,14 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 
    case nir_intrinsic_load_ubo: {
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
-      nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
-      assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
+      nir_intrinsic_instr *load_desc = nir_scalar_as_intrinsic(scalar);
+      assert(load_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
 
-      nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(load_vk_desc->src[0]);
-      assert(vk_res_idx->intrinsic == nir_intrinsic_vulkan_resource_index);
+      nir_intrinsic_instr *res_idx = nir_src_as_intrinsic(load_desc->src[0]);
+      assert(res_idx->intrinsic == nir_intrinsic_vulkan_resource_index);
 
-      unsigned desc_set = nir_intrinsic_desc_set(vk_res_idx);
-      unsigned binding = nir_intrinsic_binding(vk_res_idx);
+      unsigned desc_set = nir_intrinsic_desc_set(res_idx);
+      unsigned binding = nir_intrinsic_binding(res_idx);
 
       return !is_inline_ubo(desc_set, binding, common);
    }
@@ -939,7 +939,12 @@ nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
  */
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
-   pco_lower_nir_with_tex_fixup_cb(ctx, nir, data, NULL, NULL);
+   pco_lower_nir_with_abi(ctx,
+                          nir,
+                          data,
+                          &(const struct pco_lower_nir_opts){
+                             .is_vulkan = true,
+                          });
 }
 
 void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
@@ -947,7 +952,21 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
                                     pco_skip_tex_fixup_cb skip_fixup,
                                     void *cb_data)
 {
+   pco_lower_nir_with_abi(ctx,
+                          nir,
+                          data,
+                          &(const struct pco_lower_nir_opts){
+                             .is_vulkan = true,
+                             .skip_fixup = skip_fixup,
+                             .fixup_data = cb_data,
+                          });
+}
+
+bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
+                            const struct pco_lower_nir_opts *opts)
+{
    bool internal = nir->info.internal;
+   bool resources_ok = true;
 
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
       pco_nir_link_clip_cull_vars(nir, NULL);
@@ -955,7 +974,7 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
    NIR_PASS(_,
             nir,
             nir_opt_access,
-            &(nir_opt_access_options){ .is_vulkan = true });
+            &(nir_opt_access_options){ .is_vulkan = opts->is_vulkan });
 
    NIR_PASS(_, nir, nir_opt_barrier_modes);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
@@ -1037,7 +1056,11 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
                pco_nir_lower_null_descriptor_all);
    }
 
-   NIR_PASS(_, nir, pco_nir_lower_vk, data);
+   if (opts->lower_resources)
+      resources_ok = opts->lower_resources(nir, data, opts->resource_data);
+   else if (opts->is_vulkan)
+      NIR_PASS(_, nir, pco_nir_lower_vk, data);
+
    NIR_PASS(_, nir, pco_nir_lower_io, data);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -1081,7 +1104,8 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
                .lower_txd_cube_map = true,
                .lower_tg4_offsets = true,
             });
-   NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx, skip_fixup, cb_data);
+   NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx, opts->skip_fixup,
+            opts->fixup_data);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       if (!internal)
@@ -1191,6 +1215,8 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
       puts("after pco_lower_nir:");
       nir_print_shader(nir, stdout);
    }
+
+   return resources_ok;
 }
 
 static bool

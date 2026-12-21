@@ -147,7 +147,7 @@ static void pvr_drm_render_ctx_static_state_init(
       pvr_finishme("Missing support for creating a DRM render context for %s architecture",
                    pvr_device_arch_to_str(arch));
    }
-   struct pvr_rogue_winsys_render_ctx_static_state *ws_static_state =
+   struct pvr_rogue_render_ctx_static_state *ws_static_state =
       &create_info->static_state.rogue;
 
    uint64_t *stream_ptr = (uint64_t *)stream_ptr_start;

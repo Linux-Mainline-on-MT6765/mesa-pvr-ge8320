@@ -10,6 +10,9 @@ libpowervr_common = static_library(
     'pvr_device_info.c',
     'pvr_dump.c',
     'pvr_dump_info.c',
+    'pvr_rogue_format.c',
+    'pvr_rogue_fw.c',
+    'pvr_rogue_render.c',
     'pvr_util.c',
     'pvr_ycbcr.c',
     sha1_h,
@@ -19,6 +22,7 @@ libpowervr_common = static_library(
     inc_src,
     inc_imagination,
   ],
+  dependencies : [dep_csbgen],
   c_args : [imagination_c_args, no_override_init_args],
   gnu_symbol_visibility : 'hidden',
 )
