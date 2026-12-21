@@ -225,7 +225,10 @@ powervr_dataset_create(struct powervr_screen *screen,
       rt->tpc_stride = tpc_stride;
    }
    {
-      uint64_t tpc_alloc = ALIGN_POT(rt->tpc_stride, 64);
+      /* tpc_stride is zero for a single layer; the tail pointer cache is
+       * sized by tpc_size, so allocate that many bytes.
+       */
+      uint64_t tpc_alloc = ALIGN_POT(rt->tpc_size, 64);
 
       rt->tpc_vma = powervr_bo_vma_alloc(screen, tpc_alloc, 64, &rt->tpc_bo);
       if (!rt->tpc_vma)
@@ -274,7 +277,7 @@ powervr_dataset_create(struct powervr_screen *screen,
 
       /* GE8320 has no ISP merge fields (no ERN42307). */
 
-      .tpc_stride = 0,
+      .tpc_stride = rt->tpc_stride,
       .tpc_size = rt->tpc_size,
 
       .vheap_table = rt->vheap_addr,
