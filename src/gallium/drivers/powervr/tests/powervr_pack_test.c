@@ -27,7 +27,11 @@
 #include "csbgen/rogue/ppp.h"
 #include "csbgen/rogue/vdm.h"
 
+#include "common/pvr_rogue_format.h"
+#include "util/format/u_format.h"
+
 #include "powervr_batch.h"
+#include "powervr_format.h"
 #include "powervr_layout.h"
 #include "powervr_ppp.h"
 #include "powervr_vdm.h"
@@ -612,6 +616,36 @@ test_layout(void)
    CHECK_EQ(layout.total_size, 4 * 2 * 8);
 }
 
+/* The X8 RGBX/BGRX/XRGB/XBGR scanout formats have no shared-table entry, so
+ * the Gallium lookup must alias the matching A8 format. wlroots picks
+ * DRM_FORMAT_XRGB8888 for its primary output buffer.
+ */
+static void
+test_x8_formats(void)
+{
+   static const enum pipe_format formats[] = {
+      PIPE_FORMAT_B8G8R8X8_UNORM,
+      PIPE_FORMAT_R8G8B8X8_UNORM,
+      PIPE_FORMAT_X8R8G8B8_UNORM,
+      PIPE_FORMAT_X8B8G8R8_UNORM,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+      const enum pipe_format format = formats[i];
+      const struct pvr_format *pvr_format = powervr_rogue_format(format);
+
+      CHECK(pvr_format != NULL);
+      if (!pvr_format)
+         continue;
+
+      CHECK(pvr_format->bind & PVR_BIND_RENDER_TARGET);
+      CHECK(pvr_format->bind & PVR_BIND_SAMPLER_VIEW);
+      CHECK(powervr_format_is_renderable(format));
+      /* The unused X byte is not alpha: sampling returns ONE. */
+      CHECK(util_format_description(format)->swizzle[3] == PIPE_SWIZZLE_1);
+   }
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -629,6 +663,7 @@ int main(void)
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
+   test_x8_formats();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);
