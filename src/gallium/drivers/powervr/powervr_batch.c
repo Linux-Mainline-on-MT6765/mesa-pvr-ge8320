@@ -1206,8 +1206,22 @@ powervr_batch_submit(struct powervr_batch *batch,
 
          powervr_get_pbe_surf_params(att, &fb->base, &surf, &render,
                                      PIPE_FORMAT_NONE, emit);
-         render.source_start =
-            PVR_ROGUE_PBE_STARTPOS_BIT0 + MIN2(output_reg, 7);
+         /* Each PBE emit sources its pixels from one of the USC output
+          * registers. A wide MRT can run past that window, and silently
+          * aliasing two targets onto the last register would write the
+          * wrong attachment: report it instead of clamping.
+          */
+         const unsigned max_src_regs =
+            PVR_HAS_FEATURE(dev_info, eight_output_registers) ? 8 : 4;
+
+         if (output_reg >= max_src_regs) {
+            mesa_loge("powervr: color target %u starts at register %u, past "
+                      "the %u-register PBE source window",
+                      i, output_reg, max_src_regs);
+            return false;
+         }
+
+         render.source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + output_reg;
          /* A depth/stencil-only clear draw must not enable an unprogrammed
           * color background: only geometry that writes color sets this.
           */

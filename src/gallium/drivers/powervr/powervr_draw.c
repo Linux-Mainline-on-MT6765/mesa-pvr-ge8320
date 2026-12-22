@@ -206,8 +206,13 @@ powervr_emit_texture_state(struct powervr_batch *batch,
 
          offset = set->bindings[i].range.start - set->range.start;
          powervr_fill_image_record(map + offset, view);
+         /* The VMA and BO belong to the resource, so keep the resource
+          * itself alive, not only its BO: a replaced binding can drop the
+          * last reference while this batch is still in flight.
+          */
          powervr_batch_add_bo(batch,
                               powervr_resource(view->base.texture)->bo, false);
+         powervr_batch_add_resource(batch, view->base.texture);
       }
 
       for (unsigned j = 0; j < POWERVR_MAX_TEXTURE_UNITS; j++) {
@@ -502,6 +507,7 @@ powervr_emit_desc_set1(struct powervr_batch *batch,
       powervr_batch_add_bo(batch,
                            res->bo,
                            st->shader_buffer_writable_mask & BITFIELD_BIT(i));
+      powervr_batch_add_resource(batch, sb->buffer);
    }
 
    return powervr_emit_desc_buffer(args, buffer, set->range.start,
@@ -555,6 +561,7 @@ powervr_emit_desc_set3(struct powervr_batch *batch,
       powervr_batch_add_bo(batch,
                            res->bo,
                            iv->access & PIPE_IMAGE_ACCESS_WRITE);
+      powervr_batch_add_resource(batch, iv->resource);
    }
 
    return powervr_emit_desc_buffer(args, buffer, set->range.start,
@@ -1341,6 +1348,14 @@ powervr_dsa_params(struct powervr_context *ctx,
                                                ctx->stencil_ref.ref_value[1])
                         : off;
 
+   /* With one-sided stencil the state tracker only guarantees the enabled
+    * bit of stencil[1]; GL applies the front state to both faces. Mirror it
+    * before cull selection so a culled front face cannot leave the back
+    * state looking two-sided.
+    */
+   if (!stencil_back)
+      params->face[1] = params->face[0];
+
    if (!powervr_face_equal(&params->face[0], &params->face[1])) {
       const unsigned cull_face = rast ? rast->cull_face : PIPE_FACE_NONE;
       const bool front_ccw = !rast || rast->front_ccw;
@@ -1685,6 +1700,10 @@ powervr_emit_draw(struct powervr_batch *batch,
                                                 &vb_uploads[i]);
       if (!vb_addrs[i].addr && ctx->vbufs[i].buffer.resource)
          goto out;
+
+      /* A rebind can drop the context's reference before the batch runs. */
+      if (ctx->vbufs[i].buffer.resource)
+         powervr_batch_add_resource(batch, ctx->vbufs[i].buffer.resource);
    }
 
    if (!powervr_emit_vs_attrib(batch,
@@ -1919,6 +1938,8 @@ powervr_draw_vbo(struct pipe_context *pctx,
 
             ib_addr = PVR_DEV_ADDR_OFFSET(powervr_resource(ib)->dev_addr,
                                           draw->start * info->index_size);
+            /* The draw call only borrows the index buffer. */
+            powervr_batch_add_resource(ctx->recording, ib);
          } else {
             goto next;
          }

@@ -259,6 +259,7 @@ uint32_t powervr_ppp_pack_clear(uint32_t *dst,
       header.pres_wclamp = true;
       header.pres_region_clip = true;
       header.pres_pds_state_ptr2 = false;
+      header.pres_pds_state_ptr3 = params->has_fs;
       header.pres_pds_state_ptr1 = params->has_fs;
       header.pres_pds_state_ptr0 = params->has_fs;
       header.pres_ispctl_fb = true;

@@ -296,10 +296,20 @@ powervr_format_alpha_msb(enum pipe_format format)
 {
    const struct util_format_description *desc = util_format_description(format);
 
-   if (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+   /* sRGB formats have the same storage order as their linear RGB
+    * counterpart: the colorspace only selects the transfer function, so
+    * accept both when deciding whether alpha sits in the most significant
+    * channel (the TPU gamma fixup depends on it).
+    */
+   if (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB &&
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB)
       return false;
 
+#if UTIL_ARCH_BIG_ENDIAN
+   return desc->swizzle[3] == PIPE_SWIZZLE_X;
+#else
    return desc->swizzle[3] == PIPE_SWIZZLE_W;
+#endif
 }
 
 static uint32_t
