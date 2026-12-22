@@ -184,6 +184,25 @@ test_pbe(const struct pvr_device_info *info)
       ROGUE_PBESTATE_REG_WORD0_unpack(&regs[0], &reg);
       CHECK_EQ(reg.swiz_chan3, ROGUE_PBESTATE_SWIZ_ONE);
    }
+
+   /* X8R8G8B8: the constant alpha must land in the unused X lane 0, not
+    * overwrite green (lane 1) or blue (lane 3).
+    */
+   surf.swizzle[0] = 1;
+   surf.swizzle[1] = 2;
+   surf.swizzle[2] = 3;
+   surf.swizzle[3] = PIPE_SWIZZLE_1;
+   pvr_rogue_setup_pbe_state(info, &surf, &render, state, regs);
+
+   {
+      struct ROGUE_PBESTATE_REG_WORD0 reg;
+
+      ROGUE_PBESTATE_REG_WORD0_unpack(&regs[0], &reg);
+      CHECK_EQ(reg.swiz_chan0, ROGUE_PBESTATE_SWIZ_ONE);
+      CHECK_EQ(reg.swiz_chan1, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0);
+      CHECK_EQ(reg.swiz_chan2, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1);
+      CHECK_EQ(reg.swiz_chan3, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2);
+   }
 }
 
 static void

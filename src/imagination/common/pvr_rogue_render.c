@@ -665,105 +665,87 @@ void pvr_rogue_setup_pbe_state(
                        ROGUE_PBESTATE_REG_WORD0_LINESTRIDE_UNIT_SIZE;
       reg.minclip_x = render_params->min_x_clip;
 
-      /* r, y or depth */
-      switch (surface_params->swizzle[0]) {
-      case PIPE_SWIZZLE_X:
-         reg.swiz_chan0 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0;
-         break;
-      case PIPE_SWIZZLE_Y:
-         reg.swiz_chan1 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0;
-         break;
-      case PIPE_SWIZZLE_Z:
-         reg.swiz_chan2 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0;
-         break;
-      case PIPE_SWIZZLE_W:
-         reg.swiz_chan3 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0;
-         break;
-      case PIPE_SWIZZLE_0:
-      case PIPE_SWIZZLE_NONE:
-         reg.swiz_chan0 = ROGUE_PBESTATE_SWIZ_ZERO;
-         break;
-      case PIPE_SWIZZLE_1:
-         reg.swiz_chan0 = ROGUE_PBESTATE_SWIZ_ONE;
-         break;
-      default:
-         UNREACHABLE("Unknown enum pipe_swizzle");
-         break;
-      }
-      /* g, u or stencil */
-      switch (surface_params->swizzle[1]) {
-      case PIPE_SWIZZLE_X:
-         reg.swiz_chan0 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1;
-         break;
-      case PIPE_SWIZZLE_Y:
-         reg.swiz_chan1 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1;
-         break;
-      case PIPE_SWIZZLE_Z:
-         reg.swiz_chan2 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1;
-         break;
-      case PIPE_SWIZZLE_W:
-         reg.swiz_chan3 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1;
-         break;
-      case PIPE_SWIZZLE_0:
-      case PIPE_SWIZZLE_NONE:
-         reg.swiz_chan1 = ROGUE_PBESTATE_SWIZ_ZERO;
-         break;
-      case PIPE_SWIZZLE_1:
-         reg.swiz_chan1 = ROGUE_PBESTATE_SWIZ_ONE;
-         break;
-      default:
-         UNREACHABLE("Unknown enum pipe_swizzle");
-         break;
-      }
-      /* b or v */
-      switch (surface_params->swizzle[2]) {
-      case PIPE_SWIZZLE_X:
-         reg.swiz_chan0 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2;
-         break;
-      case PIPE_SWIZZLE_Y:
-         reg.swiz_chan1 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2;
-         break;
-      case PIPE_SWIZZLE_Z:
-         reg.swiz_chan2 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2;
-         break;
-      case PIPE_SWIZZLE_W:
-         reg.swiz_chan3 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2;
-         break;
-      case PIPE_SWIZZLE_0:
-      case PIPE_SWIZZLE_NONE:
-         reg.swiz_chan2 = ROGUE_PBESTATE_SWIZ_ZERO;
-         break;
-      case PIPE_SWIZZLE_1:
-         reg.swiz_chan2 = ROGUE_PBESTATE_SWIZ_ONE;
-         break;
-      default:
-         UNREACHABLE("Unknown enum pipe_swizzle");
-         break;
-      }
-      /* a */
-      switch (surface_params->swizzle[3]) {
-      case PIPE_SWIZZLE_X:
-         reg.swiz_chan0 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN3;
-         break;
-      case PIPE_SWIZZLE_Y:
-         reg.swiz_chan1 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN3;
-         break;
-      case PIPE_SWIZZLE_Z:
-         reg.swiz_chan2 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN3;
-         break;
-      case PIPE_SWIZZLE_W:
-         reg.swiz_chan3 = ROGUE_PBESTATE_SWIZ_SOURCE_CHAN3;
-         break;
-      case PIPE_SWIZZLE_0:
-      case PIPE_SWIZZLE_NONE:
-         reg.swiz_chan3 = ROGUE_PBESTATE_SWIZ_ZERO;
-         break;
-      case PIPE_SWIZZLE_1:
-         reg.swiz_chan3 = ROGUE_PBESTATE_SWIZ_ONE;
-         break;
-      default:
-         UNREACHABLE("Unknown enum pipe_swizzle");
-         break;
+      /* Map each shader source channel to its memory lane.  A constant
+       * source has no lane of its own: it belongs in a lane no source
+       * channel uses, otherwise it would overwrite real data.  X8R8G8B8 is
+       * the concrete case: alpha is constant, lane 1 holds green, and
+       * writing ONE to lane 3 would destroy blue.
+       */
+      {
+         bool lane_used[4] = { false };
+
+         for (unsigned i = 0; i < 4; i++) {
+            unsigned lane;
+
+            switch (surface_params->swizzle[i]) {
+            case PIPE_SWIZZLE_X:
+               lane = 0;
+               break;
+            case PIPE_SWIZZLE_Y:
+               lane = 1;
+               break;
+            case PIPE_SWIZZLE_Z:
+               lane = 2;
+               break;
+            case PIPE_SWIZZLE_W:
+               lane = 3;
+               break;
+            default:
+               continue;
+            }
+
+            switch (lane) {
+            case 0:
+               reg.swiz_chan0 = (enum ROGUE_PBESTATE_SWIZ)i;
+               break;
+            case 1:
+               reg.swiz_chan1 = (enum ROGUE_PBESTATE_SWIZ)i;
+               break;
+            case 2:
+               reg.swiz_chan2 = (enum ROGUE_PBESTATE_SWIZ)i;
+               break;
+            default:
+               reg.swiz_chan3 = (enum ROGUE_PBESTATE_SWIZ)i;
+               break;
+            }
+            lane_used[lane] = true;
+         }
+
+         for (unsigned i = 0; i < 4; i++) {
+            enum ROGUE_PBESTATE_SWIZ value;
+            unsigned lane;
+
+            switch (surface_params->swizzle[i]) {
+            case PIPE_SWIZZLE_0:
+            case PIPE_SWIZZLE_NONE:
+               value = ROGUE_PBESTATE_SWIZ_ZERO;
+               break;
+            case PIPE_SWIZZLE_1:
+               value = ROGUE_PBESTATE_SWIZ_ONE;
+               break;
+            default:
+               continue;
+            }
+
+            for (lane = 0; lane < 3 && lane_used[lane]; lane++)
+               ;
+            lane_used[lane] = true;
+
+            switch (lane) {
+            case 0:
+               reg.swiz_chan0 = value;
+               break;
+            case 1:
+               reg.swiz_chan1 = value;
+               break;
+            case 2:
+               reg.swiz_chan2 = value;
+               break;
+            default:
+               reg.swiz_chan3 = value;
+               break;
+            }
+         }
       }
 
       if (surface_params->mem_layout == PVR_ROGUE_MEMLAYOUT_3DTWIDDLED)
