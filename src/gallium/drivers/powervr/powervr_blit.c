@@ -577,7 +577,11 @@ powervr_blit_render(struct pipe_context *pctx,
       return false;
    if (src_box->depth > 1 || dst_box->depth > 1)
       return false;
-   if (src_box->width <= 0 || src_box->height <= 0 ||
+   /* The state tracker flips the source box for Y-inverted readbacks by
+    * negating its height: keep it, the texture coordinates below then run
+    * backwards over the quad. A zero extent has nothing to copy.
+    */
+   if (src_box->width == 0 || src_box->height == 0 ||
        dst_box->width <= 0 || dst_box->height <= 0)
       return false;
 

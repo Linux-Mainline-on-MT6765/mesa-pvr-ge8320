@@ -1237,7 +1237,10 @@ powervr_dsa_params(struct powervr_context *ctx,
       }
    }
 
-   if (!powervr_face_equal(&params->face[0], &off))
+   /* The ISP state words come in pairs: FB accompanies FA and BB accompanies
+    * BA, so a present BB also requires FB.
+    */
+   if (!powervr_face_equal(&params->face[0], &off) || pres_bb)
       pres_fb = true;
 
    params->pres_ispctl_fb = pres_fb;

@@ -541,7 +541,10 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    struct pipe_resource *dst = info->dst.resource;
    struct powervr_resource *src_res = powervr_resource(src);
    struct powervr_resource *dst_res = powervr_resource(dst);
-   const unsigned samples = src->nr_samples;
+   /* Single-sample resources report zero samples, but the copy below is
+    * written in terms of sample groups and must always average one sample.
+    */
+   const unsigned samples = MAX2(src->nr_samples, 1);
    const unsigned bs = util_format_get_blocksize(src->format);
    const unsigned sw = info->src.box.width;
    /* A negative source height means the image is flipped: the region starts
