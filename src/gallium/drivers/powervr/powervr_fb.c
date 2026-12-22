@@ -153,118 +153,7 @@ err_bo:
    return NULL;
 }
 
-void powervr_rt_cache_init(struct powervr_screen *screen)
-{
-   simple_mtx_init(&screen->rt_cache_lock, mtx_plain);
-   screen->rt_cache_enabled = debug_get_bool_option("POWERVR_RT_CACHE", true);
-}
-
 static void powervr_dataset_destroy(struct powervr_dataset *rt);
-
-/* A dataset is device-wide metadata: the attachments are programmed through
- * the PBE, not baked into the mlist or the region headers. So only the shape
- * needs to match, and only idle datasets may be reused.
- */
-static bool
-powervr_dataset_cache_eligible(struct powervr_screen *screen,
-                               uint32_t width,
-                               uint32_t height,
-                               uint32_t samples,
-                               uint32_t layers)
-{
-   return screen->rt_cache_enabled && width && height && samples <= 1 &&
-          layers <= 1;
-}
-
-static struct powervr_dataset *
-powervr_dataset_cache_take(struct powervr_screen *screen,
-                           uint32_t width,
-                           uint32_t height,
-                           uint32_t samples,
-                           uint32_t layers)
-{
-   struct powervr_dataset *rt = NULL;
-
-   if (!powervr_dataset_cache_eligible(screen, width, height, samples, layers))
-      return NULL;
-
-   simple_mtx_lock(&screen->rt_cache_lock);
-   for (unsigned i = 0; i < screen->rt_cache_count; i++) {
-      struct powervr_dataset *entry = screen->rt_cache[i];
-
-      if (entry->width != width || entry->height != height ||
-          entry->samples != samples || entry->layers != layers)
-         continue;
-
-      screen->rt_cache_count--;
-      memmove(&screen->rt_cache[i],
-              &screen->rt_cache[i + 1],
-              (screen->rt_cache_count - i) * sizeof(screen->rt_cache[0]));
-      screen->rt_cache[screen->rt_cache_count] = NULL;
-      /* The LRU keeps idle datasets at refcount zero; the caller gets the
-       * first real reference.
-       */
-      entry->refcount = 1;
-      rt = entry;
-      break;
-   }
-   simple_mtx_unlock(&screen->rt_cache_lock);
-
-   return rt;
-}
-
-/* Move an exclusively-owned dataset to the idle LRU. Returns false if the
- * caller must free it instead.
- */
-static bool
-powervr_dataset_cache_put(struct powervr_screen *screen,
-                          struct powervr_dataset *rt)
-{
-   struct powervr_dataset *evicted = NULL;
-
-   /* An unfinished dataset may still have geometry-only work queued on the
-    * GPU; never recycle it.
-    */
-   if (rt->need_frag ||
-       !powervr_dataset_cache_eligible(screen, rt->width, rt->height,
-                                       rt->samples, rt->layers))
-      return false;
-
-   simple_mtx_lock(&screen->rt_cache_lock);
-   if (screen->rt_cache_count == ARRAY_SIZE(screen->rt_cache)) {
-      evicted = screen->rt_cache[0];
-      screen->rt_cache_count--;
-      memmove(&screen->rt_cache[0],
-              &screen->rt_cache[1],
-              screen->rt_cache_count * sizeof(screen->rt_cache[0]));
-      screen->rt_cache[screen->rt_cache_count] = NULL;
-   }
-   screen->rt_cache[screen->rt_cache_count++] = rt;
-   simple_mtx_unlock(&screen->rt_cache_lock);
-
-   if (evicted)
-      powervr_dataset_destroy(evicted);
-
-   return true;
-}
-
-void powervr_rt_cache_fini(struct powervr_screen *screen)
-{
-   struct powervr_dataset *entries[POWERVR_RT_CACHE_SLOTS];
-   unsigned count;
-
-   simple_mtx_lock(&screen->rt_cache_lock);
-   count = screen->rt_cache_count;
-   memcpy(entries, screen->rt_cache, count * sizeof(entries[0]));
-   memset(screen->rt_cache, 0, sizeof(screen->rt_cache));
-   screen->rt_cache_count = 0;
-   simple_mtx_unlock(&screen->rt_cache_lock);
-
-   for (unsigned i = 0; i < count; i++)
-      powervr_dataset_destroy(entries[i]);
-
-   simple_mtx_destroy(&screen->rt_cache_lock);
-}
 
 struct powervr_dataset *
 powervr_dataset_create(struct powervr_screen *screen,
@@ -285,11 +174,6 @@ powervr_dataset_create(struct powervr_screen *screen,
    uint64_t local_bytes, rgn_size;
    uint32_t local_pages;
    int ret;
-
-   rt = powervr_dataset_cache_take(screen, width, height, MAX2(samples, 1),
-                                   MAX2(layers, 1));
-   if (rt)
-      return rt;
 
    rt = CALLOC_STRUCT(powervr_dataset);
    if (!rt)
@@ -463,9 +347,6 @@ void powervr_dataset_ref(struct powervr_dataset *rt)
 void powervr_dataset_unref(struct powervr_dataset *rt)
 {
    if (!rt || --rt->refcount)
-      return;
-
-   if (powervr_dataset_cache_put(rt->screen, rt))
       return;
 
    powervr_dataset_destroy(rt);

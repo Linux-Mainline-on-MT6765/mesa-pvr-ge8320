@@ -1256,7 +1256,6 @@ powervr_batch_submit(struct powervr_batch *batch,
     * slot now, not at completion.
     */
    batch->rt->rt_data_index = (batch->rt_data_index + 1) % 2;
-   batch->rt->need_frag = false;
 
    if (chained)
       ctx->timeline_tail = signal.value;

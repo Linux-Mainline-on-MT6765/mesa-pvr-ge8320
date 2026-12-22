@@ -61,7 +61,6 @@ struct powervr_dataset {
     * fragment job.
     */
    uint32_t rt_data_index;
-   bool need_frag;
 };
 
 struct powervr_attachment {
@@ -118,8 +117,6 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
 
-void powervr_rt_cache_init(struct powervr_screen *screen);
-void powervr_rt_cache_fini(struct powervr_screen *screen);
 
 static inline struct powervr_framebuffer_state *
 powervr_framebuffer(struct pipe_framebuffer_state *fb)

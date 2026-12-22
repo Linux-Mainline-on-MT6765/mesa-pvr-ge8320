@@ -26,7 +26,6 @@ struct renderonly;
  * metadata (mlist/region headers/vheap), independent of the attachments they
  * will be pointed at, so a dataset of identical dimensions is interchangeable.
  */
-#define POWERVR_RT_CACHE_SLOTS 16
 
 /* Canonical EOT (end-of-tile) USC uploads. The program is a pure function of
  * the two immediate PBE state words, so identical programs are shared across
@@ -82,13 +81,6 @@ struct powervr_screen {
    simple_mtx_t program_lock;
    struct hash_table *programs;
 
-   /* Idle render target datasets, oldest first. Guarded by rt_cache_lock;
-    * every entry owns one reference.
-    */
-   simple_mtx_t rt_cache_lock;
-   bool rt_cache_enabled;
-   unsigned rt_cache_count;
-   struct powervr_dataset *rt_cache[POWERVR_RT_CACHE_SLOTS];
 
    /* Shared EOT USC programs, pinned while a batch can still execute them. */
    struct powervr_eot_cache eot_cache;
