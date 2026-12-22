@@ -89,6 +89,20 @@ powervr_context_destroy(struct pipe_context *pctx)
    FREE(ctx);
 }
 
+static void
+powervr_context_drain_pending_waits(struct powervr_context *ctx)
+{
+   struct pipe_screen *pscreen = ctx->base.screen;
+
+   for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
+      powervr_fence_wait(ctx->screen, ctx->pending_waits[i],
+                         OS_TIMEOUT_INFINITE);
+      pscreen->fence_reference(pscreen, &ctx->pending_waits[i], NULL);
+   }
+
+   ctx->num_pending_waits = 0;
+}
+
 bool powervr_context_flush(struct powervr_context *ctx,
                            struct pipe_fence_handle **fence,
                            unsigned flags)
@@ -133,8 +147,28 @@ bool powervr_context_flush(struct powervr_context *ctx,
       }
    }
 
+   /* A queued cross-context wait that no submission consumed still has to
+    * be ordered before anything else observes the result.
+    */
+   if (ctx->num_pending_waits)
+      powervr_context_drain_pending_waits(ctx);
+
    if (fence) {
       struct pipe_screen *pscreen = ctx->base.screen;
+
+      /* An empty flush on a fresh context has nothing to signal, but callers
+       * (EGL sync creation, for one) treat a NULL fence as an error and
+       * abort. Hand out an already-signaled fence instead.
+       */
+      if (!ctx->last_submit && ok) {
+         struct pipe_fence_handle *signaled =
+            powervr_fence_create(ctx->screen, (struct pvr_drm_point){ 0 });
+
+         if (signaled) {
+            pscreen->fence_reference(pscreen, &ctx->last_submit, signaled);
+            pscreen->fence_reference(pscreen, &signaled, NULL);
+         }
+      }
 
       pscreen->fence_reference(pscreen, fence, ctx->last_submit);
    }
@@ -148,6 +182,41 @@ powervr_context_flush_cb(struct pipe_context *pctx,
                          unsigned flags)
 {
    powervr_context_flush(powervr_context(pctx), fence, flags);
+}
+
+/* Order this context's next submission after work from another context.
+ * The point is queued on the GPU timeline instead of blocking the CPU, so
+ * a dEQP-style producer/consumer pair does not serialize threads.
+ */
+static void
+powervr_fence_server_sync(struct pipe_context *pctx,
+                          struct pipe_fence_handle *fence,
+                          UNUSED uint64_t value)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_fence *f = (struct powervr_fence *)fence;
+
+   /* No point means already signalled. */
+   if (!f || !f->point.handle)
+      return;
+
+   /* A fence from another screen cannot be queued on this submission
+    * timeline; order it on the CPU instead.
+    */
+   if (f->screen != ctx->screen) {
+      powervr_fence_wait(f->screen, fence, OS_TIMEOUT_INFINITE);
+      return;
+   }
+
+   if (ctx->num_pending_waits == ARRAY_SIZE(ctx->pending_waits)) {
+      powervr_fence_wait(ctx->screen, fence, OS_TIMEOUT_INFINITE);
+      return;
+   }
+
+   pctx->screen->fence_reference(pctx->screen,
+                                &ctx->pending_waits[ctx->num_pending_waits],
+                                fence);
+   ctx->num_pending_waits++;
 }
 
 void powervr_context_wait_on_bo(struct powervr_context *ctx,
@@ -254,6 +323,7 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.priv = priv;
    ctx->base.destroy = powervr_context_destroy;
    ctx->base.flush = powervr_context_flush_cb;
+   ctx->base.fence_server_sync = powervr_fence_server_sync;
 
    ctx->screen = screen;
    list_inithead(&ctx->submitted);

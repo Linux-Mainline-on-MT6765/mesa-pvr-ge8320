@@ -155,13 +155,16 @@ powervr_transfer_create(struct pipe_context *pctx,
       }
 
       if (usage & PIPE_MAP_READ) {
+         /* box->z is a slice for 3D textures and an array layer otherwise. */
+         const bool is_3d = pres->target == PIPE_TEXTURE_3D;
+
          powervr_layout_copy_out(layout,
                                  (uint8_t *)trans->map + res->cpu_offset,
                                  level,
-                                 box->z,
+                                 is_3d ? 0 : box->z,
                                  bx,
                                  by,
-                                 0,
+                                 is_3d ? box->z : 0,
                                  bw,
                                  bh,
                                  bd,
@@ -239,14 +242,16 @@ powervr_transfer_unmap(struct pipe_context *pctx,
          const struct pipe_box *box = &trans->base.box;
          const unsigned block_w = layout->block_w;
          const unsigned block_h = layout->block_h;
+         /* box->z is a slice for 3D textures and an array layer otherwise. */
+         const bool is_3d = ptrans->resource->target == PIPE_TEXTURE_3D;
 
          powervr_layout_copy_in(layout,
                                 (uint8_t *)trans->map + trans->res->cpu_offset,
                                 ptrans->level,
-                                box->z,
+                                is_3d ? 0 : box->z,
                                 box->x / block_w,
                                 box->y / block_h,
-                                0,
+                                is_3d ? box->z : 0,
                                 DIV_ROUND_UP(box->width + box->x % block_w,
                                              block_w),
                                 DIV_ROUND_UP(box->height + box->y % block_h,
@@ -269,6 +274,25 @@ powervr_transfer_unmap(struct pipe_context *pctx,
 
    pipe_resource_reference(&ptrans->resource, NULL);
    FREE(trans);
+}
+
+/* A twiddled transfer is staged and copied back as a whole on unmap, so a
+ * partial flush needs no work of its own. A direct mapping shares memory
+ * with the GPU: push the CPU's lines out and re-acquire so the flushed range
+ * is visible before unmap.
+ */
+static void
+powervr_transfer_flush_region(struct pipe_context *pctx,
+                              struct pipe_transfer *ptrans,
+                              UNUSED const struct pipe_box *box)
+{
+   struct powervr_transfer *trans = powervr_transfer(ptrans);
+
+   if (trans->staging || !(ptrans->usage & PIPE_MAP_WRITE))
+      return;
+
+   powervr_transfer_dma_sync(trans, false);
+   powervr_transfer_dma_sync(trans, true);
 }
 
 static void
@@ -722,6 +746,7 @@ void powervr_transfer_init(struct pipe_context *pctx)
    pctx->texture_map = powervr_texture_map;
    pctx->buffer_unmap = powervr_transfer_unmap;
    pctx->texture_unmap = powervr_transfer_unmap;
+   pctx->transfer_flush_region = powervr_transfer_flush_region;
    pctx->buffer_subdata = powervr_buffer_subdata;
    pctx->texture_subdata = powervr_texture_subdata;
    pctx->resource_copy_region = powervr_resource_copy_region;

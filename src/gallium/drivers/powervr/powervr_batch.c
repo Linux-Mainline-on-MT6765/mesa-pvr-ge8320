@@ -1164,6 +1164,8 @@ powervr_batch_submit(struct powervr_batch *batch,
    uint8_t *frag_stream;
    uint32_t frag_stream_len;
    struct pvr_drm_point signal = { 0 }, wait = { 0 };
+   struct pvr_drm_point waits[1 + POWERVR_MAX_PENDING_WAITS];
+   unsigned wait_count = 0;
    uint32_t syncobj = 0;
    uint32_t ppp_terminate_words[3];
    const bool chained = screen->async_chain_enabled;
@@ -1525,15 +1527,37 @@ powervr_batch_submit(struct powervr_batch *batch,
          /* The previous point is signalled by its final fragment job; waiting
           * before this geometry starts serializes whole submissions.
           */
-         submit.geom_syncs.waits = &wait;
-         submit.geom_syncs.wait_count = 1;
+         waits[wait_count++] = wait;
       }
+
+      /* Cross-context points queued by fence_server_sync: the geometry job
+       * waits for them before touching the buffers they protect.
+       */
+      for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
+         const struct powervr_fence *f =
+            (const struct powervr_fence *)ctx->pending_waits[i];
+
+         if (f->point.handle)
+            waits[wait_count++] = f->point;
+      }
+
+      submit.geom_syncs.waits = waits;
+      submit.geom_syncs.wait_count = wait_count;
 
       submit.frag_syncs.signals = &signal;
       submit.frag_syncs.signal_count = 1;
 
       ret = pvr_drm_render_submit(ctx->job.ctx, &submit);
    }
+
+   /* The submission carries the queued waits now, whether it was accepted or
+    * not: a rejected batch is dropped, so its waits must not linger.
+    */
+   for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
+      screen->base.fence_reference(&screen->base,
+                                   &ctx->pending_waits[i], NULL);
+   }
+   ctx->num_pending_waits = 0;
 
    if (ret) {
       mesa_loge("powervr: render submit failed (%d)", ret);

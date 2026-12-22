@@ -22,6 +22,11 @@
 #include "powervr_query.h"
 #include "powervr_xfb.h"
 
+/* Cross-context sync points a submission can wait on. Overflow falls back
+ * to a CPU wait, so this is a latency bound, not a correctness limit.
+ */
+#define POWERVR_MAX_PENDING_WAITS 8
+
 struct powervr_batch;
 struct powervr_blend_state;
 struct powervr_blit;
@@ -59,6 +64,13 @@ struct powervr_context {
 
    /* Completion fence of the most recent submission. */
    struct pipe_fence_handle *last_submit;
+
+   /* Fences queued by fence_server_sync. The next submission waits on
+    * their points on the GPU; the references keep the sync objects alive
+    * until it does.
+    */
+   struct pipe_fence_handle *pending_waits[POWERVR_MAX_PENDING_WAITS];
+   unsigned num_pending_waits;
 
    /* Last point this context signalled on the screen submission timeline. */
    uint64_t timeline_tail;
