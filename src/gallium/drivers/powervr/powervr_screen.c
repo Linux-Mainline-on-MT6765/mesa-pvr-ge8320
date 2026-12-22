@@ -463,6 +463,11 @@ powervr_init_caps(struct powervr_screen *screen)
    /* Visibility counters on the VIS_TEST heap back occlusion queries. */
    caps->occlusion_query = true;
 
+   /* Indirect draws are decoded on the CPU and replayed through the direct
+    * path. Multi-draw stays off until the GPU argument stream is used.
+    */
+   caps->draw_indirect = true;
+
    /* Transform feedback: four capture buffers, one stream. The PDS
     * stream-out programs carry up to 64 interleaved components.
     */

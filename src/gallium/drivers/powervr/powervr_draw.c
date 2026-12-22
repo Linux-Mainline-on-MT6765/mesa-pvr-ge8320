@@ -1892,22 +1892,15 @@ powervr_vertex_buffer_addr(struct powervr_context *ctx,
 }
 
 static void
-powervr_draw_vbo(struct pipe_context *pctx,
-                 const struct pipe_draw_info *info,
-                 unsigned drawid_offset,
-                 const struct pipe_draw_indirect_info *indirect,
-                 const struct pipe_draw_start_count_bias *draws,
-                 unsigned num_draws)
+powervr_draw_direct(struct pipe_context *pctx,
+                    const struct pipe_draw_info *info,
+                    unsigned drawid_offset,
+                    const struct pipe_draw_start_count_bias *draws,
+                    unsigned num_draws)
 {
    struct powervr_context *ctx = powervr_context(pctx);
    const bool clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
    const uint32_t topology = powervr_vdm_primitive_topology(info->mode);
-
-   if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
-      return;
-
-   if (!powervr_query_render_condition(ctx))
-      return;
 
    if (topology == UINT32_MAX) {
       mesa_logw("powervr: unsupported primitive mode %u", info->mode);
@@ -2019,6 +2012,101 @@ powervr_draw_vbo(struct pipe_context *pctx,
 next:
       powervr_variant_unref(ctx, variant);
    }
+}
+
+/* Decode an indirect draw on the CPU and replay each record through the
+ * direct path. The argument buffer is mapped read-only, which orders the
+ * read after any producer, and is unmapped before GPU work is emitted.
+ * Padded strides and multi-draw share the same walk; a zero count or zero
+ * instance count skips that record.
+ */
+static void
+powervr_draw_indirect(struct pipe_context *pctx,
+                      const struct pipe_draw_info *info,
+                      unsigned drawid_offset,
+                      const struct pipe_draw_indirect_info *indirect)
+{
+   const unsigned cmd_dwords = info->index_size ? 5 : 4;
+   const unsigned cmd_bytes = cmd_dwords * sizeof(uint32_t);
+   const unsigned stride = indirect->stride ? indirect->stride : cmd_bytes;
+   const unsigned draw_count = indirect->draw_count;
+   struct pipe_transfer *transfer = NULL;
+   uint8_t *map;
+   uint64_t size;
+
+   /* Transform-feedback and GPU-side draw counts need the GPU argument path;
+    * no ES 3.1 entry point uses them. */
+   if (!indirect->buffer || !draw_count || indirect->count_from_stream_output ||
+       indirect->indirect_draw_count)
+      return;
+
+   if (stride < cmd_bytes)
+      return;
+
+   /* Map the whole last command even when a short stride overlaps records. */
+   size = (uint64_t)(draw_count - 1) * stride + cmd_bytes;
+   if (size > indirect->buffer->width0 ||
+       indirect->offset > indirect->buffer->width0 - size)
+      return;
+
+   map = pipe_buffer_map_range(pctx,
+                               indirect->buffer,
+                               indirect->offset,
+                               size,
+                               PIPE_MAP_READ,
+                               &transfer);
+   if (!map)
+      return;
+
+   for (unsigned i = 0; i < draw_count; i++) {
+      uint32_t params[5];
+      struct pipe_draw_start_count_bias draw;
+      struct pipe_draw_info local = *info;
+
+      memcpy(params, map + (uint64_t)i * stride, cmd_bytes);
+
+      draw = (struct pipe_draw_start_count_bias){
+         .count = params[0],
+         .start = params[2],
+         .index_bias = info->index_size ? (int32_t)params[3] : 0,
+      };
+      local.instance_count = params[1];
+      local.start_instance = info->index_size ? params[4] : params[3];
+
+      if (!draw.count || !local.instance_count)
+         continue;
+
+      powervr_draw_direct(pctx, &local, drawid_offset + i, &draw, 1);
+   }
+
+   pipe_buffer_unmap(pctx, transfer);
+}
+
+static void
+powervr_draw_vbo(struct pipe_context *pctx,
+                 const struct pipe_draw_info *info,
+                 unsigned drawid_offset,
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws,
+                 unsigned num_draws)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
+      return;
+
+   /* Evaluate the predicate once per GL draw command: replaying several
+    * indirect records is still one command.
+    */
+   if (!powervr_query_render_condition(ctx))
+      return;
+
+   if (indirect) {
+      powervr_draw_indirect(pctx, info, drawid_offset, indirect);
+      return;
+   }
+
+   powervr_draw_direct(pctx, info, drawid_offset, draws, num_draws);
 }
 
 struct powervr_clear_fs_pds {
