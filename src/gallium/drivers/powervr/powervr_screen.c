@@ -339,6 +339,18 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->primitive_restart = true;
    caps->primitive_restart_fixed_index = true;
 
+   /* Visibility counters on the VIS_TEST heap back occlusion queries. */
+   caps->occlusion_query = true;
+
+   /* Transform feedback: four capture buffers, one stream. The PDS
+    * stream-out programs carry up to 64 interleaved components.
+    */
+   caps->max_stream_output_buffers = 4;
+   caps->max_stream_output_separate_components = 4;
+   caps->max_stream_output_interleaved_components = 64;
+   caps->stream_output_pause_resume = true;
+   caps->max_vertex_streams = 1;
+
    screen->max_render_size = 4096;
 }
 

@@ -14,6 +14,19 @@
 /* TA state buffer words are appended here in the exact hardware wire order.
  * The returned count excludes the VDMCTRL_PPP_STATE0/1 wrapper.
  */
+struct powervr_ppp_stream_out {
+   bool program;
+   bool mem_output;
+   bool ta_output;
+   bool sync;
+   /* Bytes. */
+   uint32_t pds_data_size;
+   /* Dwords. */
+   uint32_t pds_temp_size;
+   /* Heap-relative PDS data address. */
+   uint32_t pds_data_addr;
+};
+
 struct powervr_ppp_params {
    uint32_t tx;
    uint32_t ty;
@@ -51,6 +64,18 @@ struct powervr_ppp_params {
    uint32_t sop3;
    uint32_t swmask;
    uint32_t scmpmask;
+
+   /* Occlusion query visibility test for this draw. visreg is the
+    * TA_STATE_ISPCTL counter index into the visibility bank.
+    */
+   bool vistest;
+   uint32_t visreg;
+
+   /* Transform feedback stream-out state. When program is set, the record
+    * carries TA_STATE_STREAM_OUT1/2 for the stream-out PDS program; the
+    * one-shot init/end records set sync and disable both outputs.
+    */
+   struct powervr_ppp_stream_out so;
 
    bool fs_uses_z;
    bool fs_uses_w;

@@ -310,7 +310,7 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_ISP_DBIAS_BASE_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_OCLQRY_BASE, value) {
-      value.addr = PVR_DEV_ADDR_INVALID;
+      value.addr = params->oclqry_addr;
    }
    stream_ptr += ROGUE_CR_ISP_OCLQRY_BASE_length;
 

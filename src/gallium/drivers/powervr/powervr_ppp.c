@@ -38,7 +38,8 @@ powervr_ppp_pack_ispctl(uint32_t *dst,
       ispctl.two_sided = false;
       ispctl.bpres = true;
       ispctl.dbenable = params->dbenable;
-      ispctl.vistest = false;
+      ispctl.vistest = params->vistest;
+      ispctl.visreg = params->visreg;
       ispctl.scenable = true;
    }
    return ROGUE_TA_STATE_ISPCTL_length;
@@ -115,7 +116,7 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
       header.pres_varying_word2 = true;
       header.pres_ppp_ctrl = true;
       header.pres_stream_out_size = true;
-      header.pres_stream_out_program = false;
+      header.pres_stream_out_program = params->so.program;
    }
    dst += ROGUE_TA_STATE_HEADER_length;
 
@@ -210,8 +211,29 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
    }
    dst += ROGUE_TA_STATE_PPP_CTRL_length;
 
-   POWERVR_PACK (dst, TA_STATE_STREAM_OUT0, so0) {}
+   POWERVR_PACK (dst, TA_STATE_STREAM_OUT0, so0) {
+      so0.stream0_mem_output = params->so.mem_output;
+      so0.stream0_ta_output = params->so.ta_output;
+   }
    dst += ROGUE_TA_STATE_STREAM_OUT0_length;
+
+   if (params->so.program) {
+      POWERVR_PACK (dst, TA_STATE_STREAM_OUT1, so1) {
+         so1.sync = params->so.sync;
+         so1.pds_data_size =
+            DIV_ROUND_UP(params->so.pds_data_size,
+                         ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE);
+         so1.pds_temp_size =
+            DIV_ROUND_UP(params->so.pds_temp_size,
+                         ROGUE_TA_STATE_STREAM_OUT1_PDS_TEMP_SIZE_UNIT_SIZE);
+      }
+      dst += ROGUE_TA_STATE_STREAM_OUT1_length;
+
+      POWERVR_PACK (dst, TA_STATE_STREAM_OUT2, so2) {
+         so2.pds_data_addr = PVR_DEV_ADDR(params->so.pds_data_addr);
+      }
+      dst += ROGUE_TA_STATE_STREAM_OUT2_length;
+   }
 
    return dst - start;
 }

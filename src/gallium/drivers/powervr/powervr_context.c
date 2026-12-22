@@ -38,6 +38,9 @@ powervr_context_destroy(struct pipe_context *pctx)
 
    powervr_blit_destroy(pctx);
 
+   powervr_query_fini(pctx);
+   powervr_xfb_fini(pctx);
+
    powervr_framebuffer_state_unref(ctx->fb);
 
    if (ctx->last_submit) {
@@ -128,28 +131,6 @@ bool powervr_context_flush(struct powervr_context *ctx,
    }
 
    return ok;
-}
-
-static void
-powervr_set_active_query_state(struct pipe_context *pctx, bool enable)
-{
-}
-
-static void
-powervr_render_condition(struct pipe_context *pctx,
-                         struct pipe_query *query,
-                         bool condition,
-                         enum pipe_render_cond_flag mode)
-{
-}
-
-static void
-powervr_set_stream_output_targets(struct pipe_context *pctx,
-                                  unsigned num_targets,
-                                  struct pipe_stream_output_target **targets,
-                                  const unsigned *offsets,
-                                  enum mesa_prim mode)
-{
 }
 
 static void
@@ -293,10 +274,9 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       goto err_destroy_const_uploader;
 
    ctx->base.set_framebuffer_state = powervr_framebuffer_state_set;
-   ctx->base.set_active_query_state = powervr_set_active_query_state;
-   ctx->base.render_condition = powervr_render_condition;
-   ctx->base.set_stream_output_targets = powervr_set_stream_output_targets;
 
+   powervr_query_init(&ctx->base);
+   powervr_xfb_init(&ctx->base);
    powervr_state_init(&ctx->base);
    powervr_sampler_init(&ctx->base);
    powervr_shader_context_init(&ctx->base);

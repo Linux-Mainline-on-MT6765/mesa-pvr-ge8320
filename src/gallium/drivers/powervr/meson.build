@@ -15,6 +15,7 @@ libpowervr_files = files(
   'powervr_pool.c',
   'powervr_ppp.c',
   'powervr_program.c',
+  'powervr_query.c',
   'powervr_resource.c',
   'powervr_sampler.c',
   'powervr_screen.c',
@@ -22,6 +23,7 @@ libpowervr_files = files(
   'powervr_state.c',
   'powervr_transfer.c',
   'powervr_vdm.c',
+  'powervr_xfb.c',
 )
 
 libpowervr = static_library(

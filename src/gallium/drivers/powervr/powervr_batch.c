@@ -57,6 +57,7 @@
 #include "powervr_format.h"
 #include "powervr_fence.h"
 #include "powervr_ppp.h"
+#include "powervr_query.h"
 #include "powervr_resource.h"
 #include "powervr_sampler.h"
 #include "powervr_screen.h"
@@ -306,6 +307,7 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
       return NULL;
 
    batch->ctx = ctx;
+   batch->vis_slot = UINT32_MAX;
    batch->fb = ctx->fb;
    powervr_framebuffer_state_ref(batch->fb);
    batch->rt = ctx->fb->rt;
@@ -325,6 +327,9 @@ void powervr_batch_destroy(struct powervr_batch *batch)
 {
    if (!batch)
       return;
+
+   if (batch->vis_slot != UINT32_MAX)
+      powervr_query_batch_aborted(batch->ctx, batch);
 
    util_dynarray_foreach (&batch->uploads, struct powervr_pool_alloc, alloc)
       powervr_pool_alloc_unref(alloc);
@@ -488,9 +493,9 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
 
    *render = (struct pvr_rogue_pbe_render_params){
       .min_x_clip = 0,
-      .max_x_clip = base->width - 1,
+      .max_x_clip = MAX2(base->width, 1) - 1,
       .min_y_clip = 0,
-      .max_y_clip = base->height - 1,
+      .max_y_clip = MAX2(base->height, 1) - 1,
       .source_start = PVR_ROGUE_PBE_STARTPOS_BIT0,
       .slice = 0,
       .mrt_index = mrt_index,
@@ -1257,6 +1262,9 @@ powervr_batch_submit(struct powervr_batch *batch,
       powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
    frag.scissor_addr = scissor_alloc.dev_addr;
    frag.border_table_addr = PVR_DEV_ADDR(ctx->job.border_addr);
+   frag.oclqry_addr = powervr_query_batch_has_visibility(batch)
+                         ? powervr_query_vis_addr(ctx)
+                         : PVR_DEV_ADDR_INVALID;
    frag.samples = MAX2(fb->base.samples, 1);
 
    memcpy(frag.pbe_reg_words[0], pbe_reg_words,
@@ -1420,7 +1428,9 @@ powervr_batch_submit(struct powervr_batch *batch,
    submit.frag = (struct pvr_drm_stream){
       .bytes = frag_stream,
       .size_B = frag_stream_len,
-      .flags = 0,
+      .flags = powervr_query_batch_has_visibility(batch)
+                 ? DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS
+                 : 0,
    };
 
    {
@@ -1471,6 +1481,10 @@ powervr_batch_submit(struct powervr_batch *batch,
       }
       return false;
    }
+
+   powervr_query_batch_submitted(ctx, batch);
+   batch->vis_slot = UINT32_MAX;
+   batch->vis_query = NULL;
 
    if (fence_out) {
       screen->base.fence_reference(&screen->base, fence_out, batch->fence);

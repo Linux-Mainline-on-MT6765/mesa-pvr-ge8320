@@ -18,6 +18,8 @@
 
 #include "powervr_fb.h"
 #include "powervr_job.h"
+#include "powervr_query.h"
+#include "powervr_xfb.h"
 
 struct powervr_batch;
 struct powervr_blend_state;
@@ -82,6 +84,12 @@ struct powervr_context {
    void *dummy_sampler_state;
 
    struct hash_table *variants;
+
+   /* Visibility/occlusion query and conditional render state. */
+   struct powervr_query_state query;
+
+   /* Transform feedback targets and stream-out counters. */
+   struct powervr_xfb_state *xfb;
 
    /* Whether the draw variant compiled without half-z normalization. */
    bool variant_clip_halfz;

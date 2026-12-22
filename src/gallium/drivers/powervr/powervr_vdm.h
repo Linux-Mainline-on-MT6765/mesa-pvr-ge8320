@@ -114,6 +114,10 @@ struct powervr_zls {
 struct powervr_frag_params {
    pvr_dev_addr_t scissor_addr;
    pvr_dev_addr_t border_table_addr;
+   /* Visibility counter bank for occlusion queries, or
+    * PVR_DEV_ADDR_INVALID when the batch has no visibility work.
+    */
+   pvr_dev_addr_t oclqry_addr;
 
    uint64_t pbe_reg_words[8][3];
 

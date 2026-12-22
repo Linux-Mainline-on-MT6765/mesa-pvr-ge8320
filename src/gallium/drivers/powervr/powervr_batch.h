@@ -21,6 +21,7 @@
 
 struct powervr_context;
 struct powervr_dataset;
+struct powervr_query;
 struct powervr_framebuffer_state;
 struct powervr_variant;
 
@@ -82,6 +83,13 @@ struct powervr_batch {
     * until the batch completes.
     */
    uint32_t eot_cache_slots;
+
+   /* Visibility counter slot used by this batch, UINT32_MAX when no
+    * occlusion query is active. The slot is owned by vis_query until the
+    * batch fence is attached to its segment.
+    */
+   uint32_t vis_slot;
+   struct powervr_query *vis_query;
 };
 
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);

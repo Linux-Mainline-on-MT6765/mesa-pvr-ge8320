@@ -47,6 +47,8 @@
 #include "powervr_fb.h"
 #include "powervr_format.h"
 #include "powervr_ppp.h"
+#include "powervr_query.h"
+#include "powervr_xfb.h"
 #include "powervr_resource.h"
 #include "powervr_sampler.h"
 #include "powervr_screen.h"
@@ -742,8 +744,14 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
       ROGUE_VDMCTRL_PDS_STATE0_pack(state0_out, &state0);
 
       state1.pds_data_addr = PVR_DEV_ADDR(descriptor.data_offset);
-      state1.sd_type = ROGUE_VDMCTRL_SD_TYPE_NONE;
-      state1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_NONE;
+      if (powervr_xfb_active(ctx)) {
+         /* The stream-out PDS program follows the descriptor program. */
+         state1.sd_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
+         state1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
+      } else {
+         state1.sd_type = ROGUE_VDMCTRL_SD_TYPE_NONE;
+         state1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_NONE;
+      }
       ROGUE_VDMCTRL_PDS_STATE1_pack(state1_out, &state1);
 
       state2.pds_code_addr = PVR_DEV_ADDR(descriptor.code_offset);
@@ -1214,6 +1222,17 @@ powervr_emit_ppp(struct powervr_batch *batch,
 
    powervr_dsa_params(ctx, &params);
 
+   params.visreg = powervr_query_prepare_batch(ctx, batch);
+   params.vistest = params.visreg != UINT32_MAX;
+   /* The 14-bit ISPCTL.visreg field is packed even when the visibility test
+    * is disabled; never feed it the no-query sentinel.
+    */
+   if (!params.vistest)
+      params.visreg = 0;
+
+   if (!powervr_xfb_prepare_draw(batch, variant, &params))
+      return false;
+
    word_count = powervr_ppp_pack_draw(ppp, &params);
 
    powervr_vdm_emit_ppp(&batch->vdm, ppp_alloc.dev_addr, word_count);
@@ -1380,6 +1399,9 @@ powervr_emit_draw(struct powervr_batch *batch,
 
    powervr_vdm_emit_index(&batch->vdm, &params->index);
 
+   if (!powervr_xfb_finish_draw(batch))
+      goto out;
+
    for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
       if (!batch->fb->att[i].present)
          continue;
@@ -1458,6 +1480,9 @@ powervr_draw_vbo(struct pipe_context *pctx,
    const uint32_t topology = powervr_vdm_primitive_topology(info->mode);
 
    if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
+      return;
+
+   if (!powervr_query_render_condition(ctx))
       return;
 
    if (topology == UINT32_MAX) {
@@ -1556,6 +1581,9 @@ powervr_draw_vbo(struct pipe_context *pctx,
       }
 
       powervr_emit_draw(ctx->recording, variant, &params);
+
+      powervr_xfb_account_draw(ctx, info->mode, draw->count,
+                               info->instance_count);
 
 next:
       powervr_variant_unref(ctx, variant);
