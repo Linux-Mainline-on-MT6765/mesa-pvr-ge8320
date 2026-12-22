@@ -16,6 +16,7 @@
 #include "util/hash_table.h"
 #include "util/list.h"
 
+#include "powervr_compute.h"
 #include "powervr_fb.h"
 #include "powervr_job.h"
 #include "powervr_query.h"
@@ -66,6 +67,9 @@ struct powervr_context {
    struct powervr_shader_state *fs;
    struct powervr_shader_state *cs;
    struct powervr_stage_state stage[MESA_SHADER_STAGES];
+
+   /* Compute Data Master context, separate from the render job context. */
+   struct powervr_compute_ctx compute;
 
    struct powervr_blend_state *blend;
    struct powervr_dsa_state *dsa;

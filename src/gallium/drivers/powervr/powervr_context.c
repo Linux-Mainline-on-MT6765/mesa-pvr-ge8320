@@ -78,6 +78,8 @@ powervr_context_destroy(struct pipe_context *pctx)
 
    powervr_job_ctx_fini(&ctx->job);
 
+   powervr_compute_ctx_fini(&ctx->compute);
+
    if (pctx->stream_uploader)
       u_upload_destroy(pctx->stream_uploader);
 
@@ -266,9 +268,12 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    if (!powervr_job_ctx_init(screen, &ctx->job))
       goto err_free;
 
+   if (!powervr_compute_ctx_init(screen, &ctx->compute))
+      goto err_job;
+
    ctx->base.stream_uploader = u_upload_create_default(&ctx->base);
    if (!ctx->base.stream_uploader)
-      goto err_job;
+      goto err_compute;
 
    ctx->base.const_uploader =
       u_upload_clone(&ctx->base, ctx->base.stream_uploader);
@@ -289,6 +294,7 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    powervr_sampler_init(&ctx->base);
    powervr_shader_context_init(&ctx->base);
    powervr_draw_init(&ctx->base);
+   powervr_compute_init(&ctx->base);
    powervr_transfer_init(&ctx->base);
    powervr_blit_init(&ctx->base);
 
@@ -303,6 +309,8 @@ err_destroy_stream_uploader:
    u_upload_destroy(ctx->base.stream_uploader);
 
 err_compute:
+   powervr_compute_ctx_fini(&ctx->compute);
+
 err_job:
    powervr_job_ctx_fini(&ctx->job);
 
