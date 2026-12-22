@@ -4,7 +4,7 @@ pkgname=mesa-pvr-ge8320
 pkgver=27.0.0_git135
 _commit=ed22b38aeaa402cbcb74134b73e5ba93bc84712b
 pkgrel=0
-pkgdesc="Mesa 3D graphics library with PowerVR GE8320 (Imagination Vulkan + Zink, Wayland)"
+pkgdesc="Mesa 3D graphics library with PowerVR GE8320 (PowerVR Gallium + Imagination Vulkan + Zink, Wayland/X11)"
 url="https://github.com/Linux-Mainline-on-MT6765/mesa-pvr-ge8320"
 arch="aarch64"
 license="MIT AND SGI-B-2.0 AND BSL-1.0"
@@ -105,7 +105,7 @@ build() {
 		--mandir=/usr/share/man \
 		--localstatedir=/var \
 		-Dvulkan-drivers=imagination \
-		-Dgallium-drivers=zink \
+		-Dgallium-drivers=powervr,zink \
 		-Dplatforms=wayland,x11 \
 		-Degl=enabled \
 		-Dgbm=enabled \
@@ -117,7 +117,8 @@ build() {
 		-Dvalgrind=disabled \
 		-Dlibunwind=disabled \
 		-Dbuild-tests=false \
-		-Dbuildtype=debugoptimized
+		-Dbuildtype=debugoptimized \
+		-Db_ndebug=false
 
 	ninja -C "$srcdir/build"
 }
