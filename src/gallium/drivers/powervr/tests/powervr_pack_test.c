@@ -291,6 +291,23 @@ test_index_list(void)
 {
    struct util_dynarray vdm;
 
+   /* Every basic GL topology has a hardware index-list encoding. */
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_POINTS),
+            ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_POINT_LIST);
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_LINES),
+            ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_LINE_LIST);
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_LINE_LOOP),
+            ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_LINE_LOOP);
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_LINE_STRIP),
+            ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_LINE_STRIP);
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_TRIANGLES),
+            ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_LIST);
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_TRIANGLE_STRIP),
+            ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_STRIP);
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_TRIANGLE_FAN),
+            ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_FAN);
+   CHECK_EQ(powervr_vdm_primitive_topology(MESA_PRIM_QUADS), UINT32_MAX);
+
    util_dynarray_init(&vdm, NULL);
 
    /* Non-indexed, start = 4, count = 3. */
@@ -300,6 +317,8 @@ test_index_list(void)
                              .index_count = 3,
                              .instance_count = 1,
                              .start = 4,
+                             .topology =
+                                ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_LIST,
                           });
 
    {
@@ -322,6 +341,8 @@ test_index_list(void)
                              .index_bias = -1,
                              .first_index = 2,
                              .index_addr = PVR_DEV_ADDR(0x1004),
+                             .topology =
+                                ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_LIST,
                           });
 
    {
@@ -346,6 +367,8 @@ test_index_list(void)
                              .index_bias = -1,
                              .first_index = 2,
                              .index_addr = PVR_DEV_ADDR(0x1008),
+                             .topology =
+                                ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_LIST,
                           });
 
    {

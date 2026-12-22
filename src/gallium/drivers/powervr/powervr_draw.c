@@ -73,6 +73,7 @@ struct powervr_draw_params {
    struct powervr_variant *variant;
 
    struct powervr_vdm_index index;
+   enum mesa_prim prim;
 
    uint32_t base_instance;
    uint32_t base_vertex;
@@ -536,6 +537,8 @@ static bool
 powervr_emit_fs_pds(struct powervr_batch *batch,
                     struct powervr_variant *variant,
                     uint32_t fs_meta,
+                    uint32_t ff_op,
+                    uint32_t flat_shademodel,
                     struct powervr_fs_pds *out)
 {
    struct powervr_context *ctx = batch->ctx;
@@ -611,7 +614,7 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
             .f16_offset = vtxout * sizeof(uint16_t),
             .shademodel =
                interp == INTERP_MODE_FLAT
-                  ? PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2
+                  ? (enum pdsc_douti_shademodel)flat_shademodel
                   : PDSC_DOUTI_SHADEMODEL_GOURAUD,
             .size = PDSC_DOUTI_SIZE_1D + count - 1,
             .dest = fs_range.start / ROGUE_USC_COEFFICIENT_SET_SIZE,
@@ -717,6 +720,29 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          buffer++;
       }
 
+      /* Front-facing shared op: PCO lowers gl_FrontFacing to a select on
+       * this value, so it must be uploaded whenever the sysval is read.
+       */
+      if (fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count) {
+         struct powervr_pool_alloc ff_alloc;
+         void *map = powervr_batch_upload(batch,
+                                           &screen->general_pool,
+                                           sizeof(ff_op),
+                                           4,
+                                           &ff_alloc);
+         if (!map)
+            return false;
+
+         memcpy(map, &ff_op, sizeof(ff_op));
+
+         args.buffer[buffer].start =
+            fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start;
+         args.buffer[buffer].count =
+            fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count;
+         args.buffer[buffer].addr = ff_alloc.dev_addr.addr;
+         buffer++;
+      }
+
       args.sec_shader_addr = 0;
       pdsc_patch_descriptor(p, &args, descriptor.map);
    }
@@ -765,7 +791,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
 static bool
 powervr_emit_ppp(struct powervr_batch *batch,
                  struct powervr_variant *variant,
-                 const struct powervr_fs_pds *fs)
+                 const struct powervr_fs_pds *fs,
+                 uint32_t objtype,
+                 uint32_t cullmode,
+                 uint32_t flatshade_vtx)
 {
    struct powervr_context *ctx = batch->ctx;
    struct powervr_framebuffer_state *fb = batch->fb;
@@ -797,6 +826,9 @@ powervr_emit_ppp(struct powervr_batch *batch,
    params = (struct powervr_ppp_params){
       .tx = tx,
       .ty = ty,
+      .objtype = objtype,
+      .cullmode = cullmode,
+      .flatshade_vtx = flatshade_vtx,
       .viewport = {
          fui(ctx->viewport.translate[0]),
          fui(ctx->viewport.scale[0]),
@@ -826,22 +858,7 @@ powervr_emit_ppp(struct powervr_batch *batch,
       .fs_uses_z = variant->fs_data.fs.uses.z,
       .fs_uses_w = variant->fs_data.fs.uses.w,
       .has_psiz = variant->vs_data.vs.varyings[VARYING_SLOT_PSIZ].count > 0,
-      .flatshade_last_vertex =
-         !ctx->rasterizer || !ctx->rasterizer->base.flatshade_first,
    };
-
-   {
-      struct ROGUE_TA_STATE_PPP_CTRL ctrl = { ROGUE_TA_STATE_PPP_CTRL_header };
-
-      ctrl.drawclippededges = true;
-      ctrl.wclampen = true;
-      ctrl.clip_mode = ROGUE_TA_CLIP_MODE_FRONT_REAR;
-      ctrl.cullmode = ROGUE_TA_CULLMODE_NO_CULLING;
-      ctrl.flatshade_vtx = params.flatshade_last_vertex
-                              ? ROGUE_TA_FLATSHADE_VTX_VERTEX_2
-                              : ROGUE_TA_FLATSHADE_VTX_VERTEX_0;
-      ROGUE_TA_STATE_PPP_CTRL_pack(&params.ppp_ctrl, &ctrl);
-   }
 
    word_count = powervr_ppp_pack_draw(ppp, &params);
 
@@ -851,6 +868,80 @@ powervr_emit_ppp(struct powervr_batch *batch,
                                  variant->fs_data.common.shareds);
 
    return true;
+}
+
+static uint32_t
+powervr_cullmode(struct powervr_context *ctx)
+{
+   const struct pipe_rasterizer_state *rast =
+      ctx->rasterizer ? &ctx->rasterizer->base : NULL;
+
+   if (!rast)
+      return ROGUE_TA_CULLMODE_NO_CULLING;
+
+   switch (rast->cull_face) {
+   case PIPE_FACE_FRONT:
+      return rast->front_ccw ? ROGUE_TA_CULLMODE_CULL_CCW
+                            : ROGUE_TA_CULLMODE_CULL_CW;
+   case PIPE_FACE_BACK:
+      return rast->front_ccw ? ROGUE_TA_CULLMODE_CULL_CW
+                            : ROGUE_TA_CULLMODE_CULL_CCW;
+   case PIPE_FACE_NONE:
+   case PIPE_FACE_FRONT_AND_BACK:
+   default:
+      return ROGUE_TA_CULLMODE_NO_CULLING;
+   }
+}
+
+static bool
+powervr_prim_has_facing(enum mesa_prim prim)
+{
+   return prim != MESA_PRIM_POINTS && prim != MESA_PRIM_LINES &&
+          prim != MESA_PRIM_LINE_LOOP && prim != MESA_PRIM_LINE_STRIP;
+}
+
+static uint32_t
+powervr_ff_op(struct powervr_context *ctx, enum mesa_prim prim)
+{
+   if (!powervr_prim_has_facing(prim))
+      return PCO_FRONT_FACE_OP_TRUE;
+
+   return ctx->rasterizer && ctx->rasterizer->base.front_ccw
+             ? PCO_FRONT_FACE_OP_SWAP
+             : PCO_FRONT_FACE_OP_NOP;
+}
+
+static uint32_t
+powervr_flat_shademodel(struct powervr_context *ctx, enum mesa_prim prim)
+{
+   if (!ctx->rasterizer || !ctx->rasterizer->base.flatshade_first)
+      return PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2;
+
+   return prim == MESA_PRIM_TRIANGLE_FAN
+             ? PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX1
+             : PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX0;
+}
+
+static uint32_t
+powervr_flatshade_vtx(struct powervr_context *ctx, enum mesa_prim prim)
+{
+   if (!ctx->rasterizer || !ctx->rasterizer->base.flatshade_first)
+      return ROGUE_TA_FLATSHADE_VTX_VERTEX_2;
+
+   return prim == MESA_PRIM_TRIANGLE_FAN
+             ? ROGUE_TA_FLATSHADE_VTX_VERTEX_1
+             : ROGUE_TA_FLATSHADE_VTX_VERTEX_0;
+}
+
+static uint32_t
+powervr_flatshade_control(struct powervr_context *ctx, enum mesa_prim prim)
+{
+   if (!ctx->rasterizer || !ctx->rasterizer->base.flatshade_first)
+      return ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_2;
+
+   return prim == MESA_PRIM_TRIANGLE_FAN
+             ? ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_1
+             : ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_0;
 }
 
 static bool
@@ -887,7 +978,10 @@ powervr_emit_draw(struct powervr_batch *batch,
    fs_meta = (1u << PVR_FS_META_SAMPLE_MASK_OFFSET) |
              (1u << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET);
 
-   if (!powervr_emit_fs_pds(batch, variant, fs_meta, &fs))
+   if (!powervr_emit_fs_pds(batch, variant, fs_meta,
+                            powervr_ff_op(ctx, params->prim),
+                            powervr_flat_shademodel(ctx, params->prim),
+                            &fs))
       goto out;
 
    /* VS descriptor PDS state (UBO0). */
@@ -902,7 +996,10 @@ powervr_emit_draw(struct powervr_batch *batch,
    }
 
    /* PPP state. */
-   if (!powervr_emit_ppp(batch, variant, &fs))
+   if (!powervr_emit_ppp(batch, variant, &fs,
+                         powervr_ppp_primitive_objtype(params->prim),
+                         powervr_cullmode(ctx),
+                         powervr_flatshade_vtx(ctx, params->prim)))
       goto out;
 
    /* VDM vertex state + index list. */
@@ -914,8 +1011,7 @@ powervr_emit_draw(struct powervr_batch *batch,
          .pds_data_dwords = vs.data_dwords,
          .vs_data_addr = vs.data_offset,
          .vs_code_addr = vs.code_offset,
-         .flatshade_last_vertex = !ctx->rasterizer ||
-                                   !ctx->rasterizer->base.flatshade_first,
+         .flatshade_control = powervr_flatshade_control(ctx, params->prim),
       };
 
       pvr_rogue_calc_vertex_cam_size(pvr_drm_info(ctx->screen->drm),
@@ -1013,12 +1109,13 @@ powervr_draw_vbo(struct pipe_context *pctx,
 {
    struct powervr_context *ctx = powervr_context(pctx);
    const bool clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
+   const uint32_t topology = powervr_vdm_primitive_topology(info->mode);
    enum pipe_format fs_format;
 
    if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
       return;
 
-   if (info->mode != MESA_PRIM_TRIANGLES) {
+   if (topology == UINT32_MAX) {
       mesa_logw("powervr: unsupported primitive mode %u", info->mode);
       return;
    }
@@ -1040,6 +1137,7 @@ powervr_draw_vbo(struct pipe_context *pctx,
          continue;
 
       params.variant = variant;
+      params.prim = info->mode;
       params.base_instance = info->start_instance;
       params.base_vertex = info->index_size ? draw->index_bias : 0;
       params.index = (struct powervr_vdm_index){
@@ -1050,6 +1148,7 @@ powervr_draw_vbo(struct pipe_context *pctx,
          .index_bias = draw->index_bias,
          .first_index = draw->start,
          .start = draw->start,
+         .topology = topology,
       };
 
       if (info->index_size) {

@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "compiler/shader_enums.h"
 #include "util/u_dynarray.h"
 
 #include "pvr_types.h"
@@ -24,7 +25,15 @@ struct powervr_vdm_index {
    uint32_t first_index;
    uint32_t start;
    pvr_dev_addr_t index_addr;
+
+   /* ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_* for this draw. */
+   uint32_t topology;
 };
+
+/* Map a Gallium primitive to the hardware index-list topology. Returns
+ * UINT32_MAX when the primitive is not one of the basic GL topologies.
+ */
+uint32_t powervr_vdm_primitive_topology(enum mesa_prim prim);
 
 struct powervr_vdm_vs {
    uint32_t cam_size;
@@ -35,7 +44,8 @@ struct powervr_vdm_vs {
    uint32_t pds_data_dwords;
    uint32_t vs_data_addr;
    uint32_t vs_code_addr;
-   bool flatshade_last_vertex;
+   /* ROGUE_VDMCTRL_FLATSHADE_CONTROL_* */
+   uint32_t flatshade_control;
 };
 
 /* VDM control stream emitters. All addresses are GPU virtual addresses unless

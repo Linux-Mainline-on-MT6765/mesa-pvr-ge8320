@@ -43,12 +43,26 @@ powervr_ppp_pack_ispctl(uint32_t *dst)
    return ROGUE_TA_STATE_ISPCTL_length;
 }
 
+uint32_t powervr_ppp_primitive_objtype(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_POINTS:
+      return ROGUE_TA_OBJTYPE_SPRITE_01UV;
+   case MESA_PRIM_LINES:
+   case MESA_PRIM_LINE_LOOP:
+   case MESA_PRIM_LINE_STRIP:
+      return ROGUE_TA_OBJTYPE_LINE;
+   default:
+      return ROGUE_TA_OBJTYPE_TRIANGLE;
+   }
+}
+
 static uint32_t
 powervr_ppp_pack_ispa(uint32_t *dst,
                       const struct powervr_ppp_params *params)
 {
    POWERVR_PACK (dst, TA_STATE_ISPA, ispa) {
-      ispa.objtype = ROGUE_TA_OBJTYPE_TRIANGLE;
+      ispa.objtype = (enum ROGUE_TA_OBJTYPE)params->objtype;
       ispa.passtype = params->fs_passtype;
       ispa.dcmpmode = ROGUE_TA_CMPMODE_ALWAYS;
       ispa.dwritedisable = true;
@@ -185,10 +199,8 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
       ctrl.drawclippededges = true;
       ctrl.wclampen = true;
       ctrl.clip_mode = ROGUE_TA_CLIP_MODE_FRONT_REAR;
-      ctrl.cullmode = ROGUE_TA_CULLMODE_NO_CULLING;
-      ctrl.flatshade_vtx = params->flatshade_last_vertex
-                             ? ROGUE_TA_FLATSHADE_VTX_VERTEX_2
-                             : ROGUE_TA_FLATSHADE_VTX_VERTEX_0;
+      ctrl.cullmode = (enum ROGUE_TA_CULLMODE)params->cullmode;
+      ctrl.flatshade_vtx = (enum ROGUE_TA_FLATSHADE)params->flatshade_vtx;
    }
    dst += ROGUE_TA_STATE_PPP_CTRL_length;
 

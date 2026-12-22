@@ -81,9 +81,8 @@ void powervr_vdm_emit_vs(struct util_dynarray *vdm,
    state0.vs_data_addr_present = true;
    state0.vs_other_present = true;
    state0.uvs_scratch_size_select = ROGUE_VDMCTRL_UVS_SCRATCH_SIZE_SELECT_FIVE;
-   state0.flatshade_control = vs->flatshade_last_vertex
-                                ? ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_2
-                                : ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_0;
+   state0.flatshade_control =
+      (enum ROGUE_VDMCTRL_FLATSHADE_CONTROL)vs->flatshade_control;
 
    ROGUE_VDMCTRL_VDM_STATE0_pack(&packed, &state0);
    util_dynarray_append(vdm, packed);
@@ -135,6 +134,28 @@ void powervr_vdm_emit_vs(struct util_dynarray *vdm,
    }
 }
 
+uint32_t powervr_vdm_primitive_topology(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_POINTS:
+      return ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   case MESA_PRIM_LINES:
+      return ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   case MESA_PRIM_LINE_LOOP:
+      return ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_LINE_LOOP;
+   case MESA_PRIM_LINE_STRIP:
+      return ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+   case MESA_PRIM_TRIANGLES:
+      return ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_LIST;
+   case MESA_PRIM_TRIANGLE_STRIP:
+      return ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_STRIP;
+   case MESA_PRIM_TRIANGLE_FAN:
+      return ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_FAN;
+   default:
+      return UINT32_MAX;
+   }
+}
+
 void powervr_vdm_emit_index(struct util_dynarray *vdm,
                             const struct powervr_vdm_index *index)
 {
@@ -143,7 +164,7 @@ void powervr_vdm_emit_index(struct util_dynarray *vdm,
    };
    uint32_t packed;
 
-   list0.primitive_topology = ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_LIST;
+   list0.primitive_topology = index->topology;
    list0.index_count_present = true;
 
    if (index->instance_count > 1)

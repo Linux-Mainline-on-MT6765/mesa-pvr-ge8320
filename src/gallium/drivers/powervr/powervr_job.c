@@ -431,6 +431,14 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
    if (ret)
       goto err_programs;
 
+   /* The context state and the shared-storing PDS programs reference these
+    * allocations for their whole lifetime; hand them to the job so fini can
+    * release them.
+    */
+   job->sr_code = sr_code.alloc;
+   job->sr_store_usc = sr_store_usc;
+   job->sr_load_usc = sr_load_usc;
+
    (void)dev_info;
 
    return true;
@@ -496,6 +504,13 @@ void powervr_job_ctx_fini(struct powervr_job_ctx *job)
       powervr_bo_vma_destroy(programs->sr_state_bo,
                              programs->sr_state_vma, true);
    }
+
+   if (job->sr_load_usc.block)
+      powervr_pool_alloc_unref(&job->sr_load_usc);
+   if (job->sr_store_usc.block)
+      powervr_pool_alloc_unref(&job->sr_store_usc);
+   if (job->sr_code.block)
+      powervr_pool_alloc_unref(&job->sr_code);
 
    powervr_bo_vma_destroy(job->border_bo, job->border_vma, true);
    powervr_bo_vma_destroy(job->geom_state_bo, job->geom_state_vma, true);

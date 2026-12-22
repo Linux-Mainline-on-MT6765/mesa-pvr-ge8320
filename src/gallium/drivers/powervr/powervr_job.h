@@ -59,6 +59,13 @@ struct powervr_job_ctx {
    struct pvr_drm_bo *border_bo;
    uint64_t border_addr;
 
+   /* Shared-storing code and the store/resume USC binaries stay resident for
+    * the lifetime of the render context; release them in fini.
+    */
+   struct powervr_pool_alloc sr_code;
+   struct powervr_pool_alloc sr_store_usc;
+   struct powervr_pool_alloc sr_load_usc;
+
    struct powervr_job_programs programs[2];
 };
 
