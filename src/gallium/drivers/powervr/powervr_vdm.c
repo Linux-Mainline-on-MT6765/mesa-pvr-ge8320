@@ -79,6 +79,8 @@ void powervr_vdm_emit_vs(struct util_dynarray *vdm,
    uint32_t packed;
 
    state0.cam_size = vs->cam_size;
+   state0.cut_index_present = vs->cut_index_enable;
+   state0.cut_index_enable = vs->cut_index_enable;
    state0.vs_data_addr_present = true;
    state0.vs_other_present = true;
    state0.uvs_scratch_size_select = ROGUE_VDMCTRL_UVS_SCRATCH_SIZE_SELECT_FIVE;
@@ -87,6 +89,17 @@ void powervr_vdm_emit_vs(struct util_dynarray *vdm,
 
    ROGUE_VDMCTRL_VDM_STATE0_pack(&packed, &state0);
    util_dynarray_append(vdm, packed);
+
+   /* The cut index must precede the VS address/state words. */
+   if (vs->cut_index_enable) {
+      struct ROGUE_VDMCTRL_VDM_STATE1 state1 = {
+         ROGUE_VDMCTRL_VDM_STATE1_header
+      };
+
+      state1.cut_index = vs->cut_index;
+      ROGUE_VDMCTRL_VDM_STATE1_pack(&packed, &state1);
+      util_dynarray_append(vdm, packed);
+   }
 
    {
       struct ROGUE_VDMCTRL_VDM_STATE2 state2 = {
@@ -175,7 +188,9 @@ void powervr_vdm_emit_index(struct util_dynarray *vdm,
       list0.index_addr_present = true;
       list0.index_size = index->index_u32
                             ? ROGUE_VDMCTRL_INDEX_SIZE_B32
-                            : ROGUE_VDMCTRL_INDEX_SIZE_B16;
+                            : index->index_u8
+                                 ? ROGUE_VDMCTRL_INDEX_SIZE_B8
+                                 : ROGUE_VDMCTRL_INDEX_SIZE_B16;
       list0.index_base_addrmsb = index->index_addr;
 
       if (index->index_bias)

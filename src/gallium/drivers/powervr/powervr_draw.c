@@ -1294,6 +1294,8 @@ powervr_emit_draw(struct powervr_batch *batch,
          .vs_data_addr = vs.data_offset,
          .vs_code_addr = vs.code_offset,
          .flatshade_control = powervr_flatshade_control(ctx, params->prim),
+         .cut_index_enable = params->index.restart,
+         .cut_index = params->index.cut_index,
       };
 
       pvr_rogue_calc_vertex_cam_size(pvr_drm_info(ctx->screen->drm),
@@ -1451,11 +1453,14 @@ powervr_draw_vbo(struct pipe_context *pctx,
       params.index = (struct powervr_vdm_index){
          .indexed = info->index_size != 0,
          .index_u32 = info->index_size == 4,
+         .index_u8 = info->index_size == 1,
          .index_count = draw->count,
-         .instance_count = MAX2(info->instance_count, 1),
+         .instance_count = info->instance_count,
          .index_bias = draw->index_bias,
          .first_index = draw->start,
          .start = draw->start,
+         .restart = info->index_size != 0 && info->primitive_restart,
+         .cut_index = info->restart_index,
          .topology = topology,
       };
 

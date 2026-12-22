@@ -20,12 +20,19 @@ struct pvr_device_info;
 struct powervr_vdm_index {
    bool indexed;
    bool index_u32;
+   bool index_u8;
    uint32_t index_count;
    uint32_t instance_count;
    int32_t index_bias;
    uint32_t first_index;
    uint32_t start;
    pvr_dev_addr_t index_addr;
+
+   /* Primitive restart (indexed draws only). The hardware compares the cut
+    * index before the signed base-vertex bias is applied.
+    */
+   bool restart;
+   uint32_t cut_index;
 
    /* ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_* for this draw. */
    uint32_t topology;
@@ -47,6 +54,12 @@ struct powervr_vdm_vs {
    uint32_t vs_code_addr;
    /* ROGUE_VDMCTRL_FLATSHADE_CONTROL_* */
    uint32_t flatshade_control;
+
+   /* Optional primitive restart cut index, emitted directly after VDM_STATE0
+    * so the value precedes the VS address/state words.
+    */
+   bool cut_index_enable;
+   uint32_t cut_index;
 };
 
 /* VDM control stream emitters. All addresses are GPU virtual addresses unless

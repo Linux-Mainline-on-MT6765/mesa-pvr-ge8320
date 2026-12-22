@@ -320,6 +320,19 @@ powervr_init_caps(struct powervr_screen *screen)
     */
    caps->blend_equation_separate = true;
 
+   /* Instancing feeds PDS instance-rate DMA with per-element divisors and the
+    * VS reads InstanceID/BaseInstance from dedicated PDS registers.
+    */
+   caps->vs_instanceid = true;
+   caps->vertex_element_instance_divisor = true;
+
+   /* Primitive restart is a VDM cut-index compare; the fixed GLES indices are
+    * resolved by Mesa into info->restart_index and compared before the signed
+    * base-vertex bias, which is what the hardware does.
+    */
+   caps->primitive_restart = true;
+   caps->primitive_restart_fixed_index = true;
+
    screen->max_render_size = 4096;
 }
 
