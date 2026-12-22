@@ -14,6 +14,7 @@
 
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -152,6 +153,119 @@ err_bo:
    return NULL;
 }
 
+void powervr_rt_cache_init(struct powervr_screen *screen)
+{
+   simple_mtx_init(&screen->rt_cache_lock, mtx_plain);
+   screen->rt_cache_enabled = debug_get_bool_option("POWERVR_RT_CACHE", true);
+}
+
+static void powervr_dataset_destroy(struct powervr_dataset *rt);
+
+/* A dataset is device-wide metadata: the attachments are programmed through
+ * the PBE, not baked into the mlist or the region headers. So only the shape
+ * needs to match, and only idle datasets may be reused.
+ */
+static bool
+powervr_dataset_cache_eligible(struct powervr_screen *screen,
+                               uint32_t width,
+                               uint32_t height,
+                               uint32_t samples,
+                               uint32_t layers)
+{
+   return screen->rt_cache_enabled && width && height && samples <= 1 &&
+          layers <= 1;
+}
+
+static struct powervr_dataset *
+powervr_dataset_cache_take(struct powervr_screen *screen,
+                           uint32_t width,
+                           uint32_t height,
+                           uint32_t samples,
+                           uint32_t layers)
+{
+   struct powervr_dataset *rt = NULL;
+
+   if (!powervr_dataset_cache_eligible(screen, width, height, samples, layers))
+      return NULL;
+
+   simple_mtx_lock(&screen->rt_cache_lock);
+   for (unsigned i = 0; i < screen->rt_cache_count; i++) {
+      struct powervr_dataset *entry = screen->rt_cache[i];
+
+      if (entry->width != width || entry->height != height ||
+          entry->samples != samples || entry->layers != layers)
+         continue;
+
+      screen->rt_cache_count--;
+      memmove(&screen->rt_cache[i],
+              &screen->rt_cache[i + 1],
+              (screen->rt_cache_count - i) * sizeof(screen->rt_cache[0]));
+      screen->rt_cache[screen->rt_cache_count] = NULL;
+      /* The LRU keeps idle datasets at refcount zero; the caller gets the
+       * first real reference.
+       */
+      entry->refcount = 1;
+      rt = entry;
+      break;
+   }
+   simple_mtx_unlock(&screen->rt_cache_lock);
+
+   return rt;
+}
+
+/* Move an exclusively-owned dataset to the idle LRU. Returns false if the
+ * caller must free it instead.
+ */
+static bool
+powervr_dataset_cache_put(struct powervr_screen *screen,
+                          struct powervr_dataset *rt)
+{
+   struct powervr_dataset *evicted = NULL;
+
+   /* An unfinished dataset may still have geometry-only work queued on the
+    * GPU; never recycle it.
+    */
+   if (rt->need_frag ||
+       !powervr_dataset_cache_eligible(screen, rt->width, rt->height,
+                                       rt->samples, rt->layers))
+      return false;
+
+   simple_mtx_lock(&screen->rt_cache_lock);
+   if (screen->rt_cache_count == ARRAY_SIZE(screen->rt_cache)) {
+      evicted = screen->rt_cache[0];
+      screen->rt_cache_count--;
+      memmove(&screen->rt_cache[0],
+              &screen->rt_cache[1],
+              screen->rt_cache_count * sizeof(screen->rt_cache[0]));
+      screen->rt_cache[screen->rt_cache_count] = NULL;
+   }
+   screen->rt_cache[screen->rt_cache_count++] = rt;
+   simple_mtx_unlock(&screen->rt_cache_lock);
+
+   if (evicted)
+      powervr_dataset_destroy(evicted);
+
+   return true;
+}
+
+void powervr_rt_cache_fini(struct powervr_screen *screen)
+{
+   struct powervr_dataset *entries[POWERVR_RT_CACHE_SLOTS];
+   unsigned count;
+
+   simple_mtx_lock(&screen->rt_cache_lock);
+   count = screen->rt_cache_count;
+   memcpy(entries, screen->rt_cache, count * sizeof(entries[0]));
+   memset(screen->rt_cache, 0, sizeof(screen->rt_cache));
+   screen->rt_cache_count = 0;
+   simple_mtx_unlock(&screen->rt_cache_lock);
+
+   for (unsigned i = 0; i < count; i++)
+      powervr_dataset_destroy(entries[i]);
+
+   simple_mtx_destroy(&screen->rt_cache_lock);
+}
+
 struct powervr_dataset *
 powervr_dataset_create(struct powervr_screen *screen,
                        uint32_t width,
@@ -171,6 +285,11 @@ powervr_dataset_create(struct powervr_screen *screen,
    uint64_t local_bytes, rgn_size;
    uint32_t local_pages;
    int ret;
+
+   rt = powervr_dataset_cache_take(screen, width, height, MAX2(samples, 1),
+                                   MAX2(layers, 1));
+   if (rt)
+      return rt;
 
    rt = CALLOC_STRUCT(powervr_dataset);
    if (!rt)
@@ -346,6 +465,15 @@ void powervr_dataset_unref(struct powervr_dataset *rt)
    if (!rt || --rt->refcount)
       return;
 
+   if (powervr_dataset_cache_put(rt->screen, rt))
+      return;
+
+   powervr_dataset_destroy(rt);
+}
+
+static void
+powervr_dataset_destroy(struct powervr_dataset *rt)
+{
    pvr_drm_hwrt_destroy(rt->hwrt);
 
    pvr_drm_vma_unmap(rt->rgn_vma);
@@ -409,6 +537,37 @@ powervr_framebuffer_unref(struct pipe_framebuffer_state *fb)
    pipe_resource_reference(&fb->resolve, NULL);
 
    memset(fb, 0, sizeof(*fb));
+}
+
+/* True if two framebuffer states describe the same render target binding. The
+ * HWRT dataset and the attachment descriptors only depend on these fields, so
+ * an equal state can keep its dataset and its recorded batch.
+ */
+static bool
+powervr_framebuffer_matches(const struct pipe_framebuffer_state *a,
+                            const struct pipe_framebuffer_state *b)
+{
+   if (a->width != b->width || a->height != b->height ||
+       a->samples != b->samples || a->layers != b->layers ||
+       a->nr_cbufs != b->nr_cbufs)
+      return false;
+
+   for (unsigned i = 0; i < a->nr_cbufs; i++) {
+      const struct pipe_surface *sa = &a->cbufs[i];
+      const struct pipe_surface *sb = &b->cbufs[i];
+
+      if (sa->texture != sb->texture || sa->format != sb->format ||
+          sa->level != sb->level || sa->first_layer != sb->first_layer ||
+          sa->last_layer != sb->last_layer)
+         return false;
+   }
+
+   const struct pipe_surface *za = &a->zsbuf;
+   const struct pipe_surface *zb = &b->zsbuf;
+
+   return za->texture == zb->texture && za->format == zb->format &&
+          za->level == zb->level && za->first_layer == zb->first_layer &&
+          za->last_layer == zb->last_layer;
 }
 
 static void
@@ -514,6 +673,13 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
 {
    struct powervr_context *ctx = powervr_context(pctx);
    struct powervr_framebuffer_state *state = NULL;
+
+   /* Re-binding the same render target is the common per-frame case. Keep the
+    * dataset (and the batch already recording into it) so no HWRT/free list/BO
+    * is recreated and nothing is submitted just to rebind.
+    */
+   if (ctx->fb && powervr_framebuffer_matches(&ctx->fb->base, fb))
+      return;
 
    /* A batch is bound to one render target for its whole lifetime. */
    powervr_context_flush(ctx, NULL, 0);

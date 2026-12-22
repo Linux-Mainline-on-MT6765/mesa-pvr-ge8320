@@ -16,10 +16,17 @@
 #include "powervr_pool.h"
 
 struct hash_table;
+struct powervr_dataset;
 struct pvr_drm;
 struct pvr_drm_fl;
 struct pvr_drm_vma;
 struct renderonly;
+
+/* Retired render target datasets kept for reuse. Datasets are pure GPU
+ * metadata (mlist/region headers/vheap), independent of the attachments they
+ * will be pointed at, so a dataset of identical dimensions is interchangeable.
+ */
+#define POWERVR_RT_CACHE_SLOTS 16
 
 struct powervr_screen {
    struct pipe_screen base;
@@ -52,6 +59,14 @@ struct powervr_screen {
    /* Compiled shader variant cache. */
    simple_mtx_t program_lock;
    struct hash_table *programs;
+
+   /* Idle render target datasets, oldest first. Guarded by rt_cache_lock;
+    * every entry owns one reference.
+    */
+   simple_mtx_t rt_cache_lock;
+   bool rt_cache_enabled;
+   unsigned rt_cache_count;
+   struct powervr_dataset *rt_cache[POWERVR_RT_CACHE_SLOTS];
 
    uint32_t max_render_size;
 };

@@ -372,6 +372,7 @@ powervr_screen_destroy(struct pipe_screen *pscreen)
    struct powervr_screen *screen = powervr_screen(pscreen);
 
    powervr_screen_programs_fini(screen);
+   powervr_rt_cache_fini(screen);
 
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
@@ -453,6 +454,8 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
    powervr_pool_init(&screen->usc_pool, screen, DRM_PVR_HEAP_USC_CODE,
                      POWERVR_USC_POOL_SIZE, 64);
 
+   powervr_rt_cache_init(screen);
+
    simple_mtx_init(&screen->program_lock, mtx_plain);
    screen->programs = _mesa_hash_table_create(NULL,
                                              powervr_variant_key_hash,
@@ -500,6 +503,7 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
 
 err_pools:
    powervr_screen_programs_fini(screen);
+   powervr_rt_cache_fini(screen);
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
    powervr_pool_fini(&screen->usc_pool);
