@@ -781,6 +781,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
       if (!powervr_pack_image_view(&view, texture, &templ, dev_info))
          return false;
 
+
       /* Select the attached layer by adjusting the base address. */
       if (att->first_layer) {
          const uint64_t layer_offset =
@@ -847,13 +848,14 @@ powervr_batch_setup_load(struct powervr_batch *batch,
     */
    const unsigned load_dwords =
       MAX2(powervr_pbe_accum_dwords(att->format), 1);
-   const uint64_t bg_key = ((uint64_t)att->format << 32) | load_dwords;
+   const enum pipe_format load_format = powervr_fs_output_format(att->format);
+   const uint64_t bg_key = ((uint64_t)load_format << 32) | load_dwords;
 
    if (!powervr_bg_cache_get(batch, bg_key, &bg)) {
       struct pvr_rogue_usc_binary load_usc;
       bool ok;
 
-      if (!pvr_rogue_uscgen_background_load(screen->pco, att->format,
+      if (!pvr_rogue_uscgen_background_load(screen->pco, load_format,
                                             load_dwords, &load_usc))
          return false;
 
