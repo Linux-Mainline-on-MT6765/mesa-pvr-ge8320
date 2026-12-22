@@ -245,6 +245,7 @@ EOF
 			if [ -n "${ABUILD_KEY_PATH:-}" ] && [ -f "${ABUILD_KEY_PATH:-}" ]; then
 				mkdir -p /home/builder/.config/abuild /home/builder/.abuild
 				cp "${ABUILD_KEY_PATH}" "/home/builder/.config/abuild/${ABUILD_KEY_NAME}"
+				openssl pkey -in "/home/builder/.config/abuild/${ABUILD_KEY_NAME}" -pubout -out "/home/builder/.config/abuild/${ABUILD_KEY_NAME}.pub"
 				chown -R builder:abuild /home/builder/.config /home/builder/.abuild
 				chmod 600 "/home/builder/.config/abuild/${ABUILD_KEY_NAME}"
 				echo "PACKAGER_PRIVKEY=\"/home/builder/.config/abuild/${ABUILD_KEY_NAME}\"" > /home/builder/.config/abuild/abuild.conf
