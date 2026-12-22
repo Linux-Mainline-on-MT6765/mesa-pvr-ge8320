@@ -125,9 +125,32 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (sample_count > 1 && target != PIPE_TEXTURE_2D)
       return false;
 
+   /* No shader image support yet (set_shader_images is not implemented).
+    * Claiming it makes the state tracker download readpixels through the PBO
+    * path, whose image stores would be silently dropped.
+    */
+   if (bind & PIPE_BIND_SHADER_IMAGE)
+      return false;
+
    if (target == PIPE_BUFFER) {
       if (bind & PIPE_BIND_DEPTH_STENCIL)
          return false;
+
+      /* The vertex DMA fetches raw 32-bit words, so a GL_FIXED array would
+       * reach the shader unscaled. Reject it here and let u_vbuf convert it
+       * to the matching float format.
+       */
+      if (bind & PIPE_BIND_VERTEX_BUFFER) {
+         switch (format) {
+         case PIPE_FORMAT_R32_FIXED:
+         case PIPE_FORMAT_R32G32_FIXED:
+         case PIPE_FORMAT_R32G32B32_FIXED:
+         case PIPE_FORMAT_R32G32B32A32_FIXED:
+            return false;
+         default:
+            break;
+         }
+      }
 
       return true;
    }
@@ -170,7 +193,7 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
       }
    }
 
-   if (bind & (PIPE_BIND_SHADER_IMAGE | PIPE_BIND_STREAM_OUTPUT))
+   if (bind & PIPE_BIND_STREAM_OUTPUT)
       return false;
 
    return true;

@@ -27,6 +27,19 @@ struct powervr_ppp_stream_out {
    uint32_t pds_data_addr;
 };
 
+/* One stencil face as programmed through ISPA (reference) and ISPB
+ * (compare mask, write mask and operations).
+ */
+struct powervr_ppp_face {
+   uint32_t sref;
+   uint32_t scmpmode;
+   uint32_t sop1;
+   uint32_t sop2;
+   uint32_t sop3;
+   uint32_t swmask;
+   uint32_t scmpmask;
+};
+
 struct powervr_ppp_params {
    uint32_t tx;
    uint32_t ty;
@@ -64,6 +77,26 @@ struct powervr_ppp_params {
    uint32_t sop3;
    uint32_t swmask;
    uint32_t scmpmask;
+
+   /* Two-sided stencil state of the draw record: face[0] is FA/FB, face[1]
+    * is BA/BB. pres_ispctl_* select which of the four words are present and
+    * two_sided/bpres mirror the ISPCTL bits.
+    */
+   struct powervr_ppp_face face[2];
+   bool pres_ispctl_fb;
+   bool pres_ispctl_ba;
+   bool pres_ispctl_bb;
+   bool two_sided;
+   bool bpres;
+
+   /* Region clip bounds, inclusive 16x16 tiles derived from the draw's
+    * scissor rectangle, and the row index into the ISP scissor table.
+    */
+   uint32_t region_left;
+   uint32_t region_right;
+   uint32_t region_top;
+   uint32_t region_bottom;
+   uint32_t scindex;
 
    /* Occlusion query visibility test for this draw. visreg is the
     * TA_STATE_ISPCTL counter index into the visibility bank.

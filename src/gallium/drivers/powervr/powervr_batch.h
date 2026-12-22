@@ -77,6 +77,11 @@ struct powervr_batch {
    struct pipe_scissor_state clear_scissor;
    bool has_clear_scissor;
 
+   /* ISP scissor table rows (two dwords each), indexed by the scindex of
+    * the PPP record that references them.
+    */
+   struct util_dynarray scissor_rows;
+
    uint32_t max_shared_regs;
 
    /* EOT cache slots referenced by this batch's pixel-event PDS, pinned
@@ -134,6 +139,10 @@ void *powervr_batch_upload(struct powervr_batch *batch,
                           uint64_t size,
                           uint64_t alignment,
                           struct powervr_pool_alloc *alloc_out);
+
+/* Append an ISP scissor box and return its table row index. */
+uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
+                                   const struct pipe_scissor_state *box);
 bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               pdsc_program *program,
                               uint32_t code_offset,

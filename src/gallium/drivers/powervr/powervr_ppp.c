@@ -34,9 +34,9 @@ powervr_ppp_pack_ispctl(uint32_t *dst,
 {
    POWERVR_PACK (dst, TA_STATE_ISPCTL, ispctl) {
       ispctl.upass = 0;
-      ispctl.tagwritedisable = false;
-      ispctl.two_sided = false;
-      ispctl.bpres = true;
+      ispctl.tagwritedisable = params->tagwrite_disable;
+      ispctl.two_sided = params->two_sided;
+      ispctl.bpres = params->bpres;
       ispctl.dbenable = params->dbenable;
       ispctl.vistest = params->vistest;
       ispctl.visreg = params->visreg;
@@ -61,7 +61,8 @@ uint32_t powervr_ppp_primitive_objtype(enum mesa_prim prim)
 
 static uint32_t
 powervr_ppp_pack_ispa(uint32_t *dst,
-                      const struct powervr_ppp_params *params)
+                      const struct powervr_ppp_params *params,
+                      const struct powervr_ppp_face *face)
 {
    POWERVR_PACK (dst, TA_STATE_ISPA, ispa) {
       ispa.objtype = (enum ROGUE_TA_OBJTYPE)params->objtype;
@@ -69,7 +70,7 @@ powervr_ppp_pack_ispa(uint32_t *dst,
       ispa.dcmpmode = (enum ROGUE_TA_CMPMODE)params->dcmpmode;
       ispa.dwritedisable = params->dwritedisable;
       ispa.dfbztestenable = params->dfbztestenable;
-      ispa.sref = params->sref;
+      ispa.sref = face->sref;
       ispa.pointlinewidth = 15;
    }
    return ROGUE_TA_STATE_ISPA_length;
@@ -77,15 +78,15 @@ powervr_ppp_pack_ispa(uint32_t *dst,
 
 static uint32_t
 powervr_ppp_pack_ispb(uint32_t *dst,
-                      const struct powervr_ppp_params *params)
+                      const struct powervr_ppp_face *face)
 {
    POWERVR_PACK (dst, TA_STATE_ISPB, ispb) {
-      ispb.scmpmode = (enum ROGUE_TA_CMPMODE)params->scmpmode;
-      ispb.sop1 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop1;
-      ispb.sop2 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop2;
-      ispb.sop3 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop3;
-      ispb.swmask = params->swmask;
-      ispb.scmpmask = params->scmpmask;
+      ispb.scmpmode = (enum ROGUE_TA_CMPMODE)face->scmpmode;
+      ispb.sop1 = (enum ROGUE_TA_ISPB_STENCILOP)face->sop1;
+      ispb.sop2 = (enum ROGUE_TA_ISPB_STENCILOP)face->sop2;
+      ispb.sop3 = (enum ROGUE_TA_ISPB_STENCILOP)face->sop3;
+      ispb.swmask = face->swmask;
+      ispb.scmpmask = face->scmpmask;
    }
    return ROGUE_TA_STATE_ISPB_length;
 }
@@ -99,9 +100,9 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
       header.view_port_count = 0;
       header.pres_ispctl = true;
       header.pres_ispctl_fa = true;
-      header.pres_ispctl_fb = true;
-      header.pres_ispctl_ba = false;
-      header.pres_ispctl_bb = false;
+      header.pres_ispctl_fb = params->pres_ispctl_fb;
+      header.pres_ispctl_ba = params->pres_ispctl_ba;
+      header.pres_ispctl_bb = params->pres_ispctl_bb;
       header.pres_ispctl_dbsc = true;
       header.pres_pds_state_ptr0 = true;
       header.pres_pds_state_ptr1 = true;
@@ -121,12 +122,17 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
    dst += ROGUE_TA_STATE_HEADER_length;
 
    dst += powervr_ppp_pack_ispctl(dst, params);
-   dst += powervr_ppp_pack_ispa(dst, params);
-   dst += powervr_ppp_pack_ispb(dst, params);
+   dst += powervr_ppp_pack_ispa(dst, params, &params->face[0]);
+   if (params->pres_ispctl_fb)
+      dst += powervr_ppp_pack_ispb(dst, &params->face[0]);
+   if (params->pres_ispctl_ba)
+      dst += powervr_ppp_pack_ispa(dst, params, &params->face[1]);
+   if (params->pres_ispctl_bb)
+      dst += powervr_ppp_pack_ispb(dst, &params->face[1]);
 
    POWERVR_PACK (dst, TA_STATE_ISPDBSC, ispdbsc) {
       ispdbsc.dbindex = 0;
-      ispdbsc.scindex = 0;
+      ispdbsc.scindex = params->scindex;
    }
    dst += ROGUE_TA_STATE_ISPDBSC_length;
 
@@ -156,14 +162,14 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
 
    POWERVR_PACK (dst, TA_REGION_CLIP0, clip0) {
       clip0.mode = ROGUE_TA_REGION_CLIP_MODE_OUTSIDE;
-      clip0.left = 0;
-      clip0.right = params->tx - 1;
+      clip0.left = params->region_left;
+      clip0.right = params->region_right;
    }
    dst += ROGUE_TA_REGION_CLIP0_length;
 
    POWERVR_PACK (dst, TA_REGION_CLIP1, clip1) {
-      clip1.top = 0;
-      clip1.bottom = params->ty - 1;
+      clip1.top = params->region_top;
+      clip1.bottom = params->region_bottom;
    }
    dst += ROGUE_TA_REGION_CLIP1_length;
 

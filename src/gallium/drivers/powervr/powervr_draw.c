@@ -6,6 +6,7 @@
 #include "powervr_draw.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -643,10 +644,22 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
                *attribute =
                   (const struct pvr_const_map_entry_vertex_attribute_stride *)
                      entry_ptr;
+            uint32_t stride = 0;
+
+            /* binding_index is the vertex buffer binding, and elements are
+             * indexed by attribute: many attributes can share one binding.
+             * Take the stride from the DMA that was actually built for that
+             * binding instead.
+             */
+            for (unsigned d = 0; d < dma_count; d++) {
+               if (dmas[d].binding_index == attribute->binding_index) {
+                  stride = dmas[d].stride;
+                  break;
+               }
+            }
 
             powervr_write_dword(data_map,
-                                ctx->velems->elements[attribute->binding_index]
-                                   .src_stride,
+                                stride,
                                 attribute->const_offset,
                                 raw.data_size);
             entry_ptr += sizeof(*attribute);
@@ -1128,40 +1141,126 @@ powervr_stencil_op(enum pipe_stencil_op op)
    }
 }
 
+static struct powervr_ppp_face
+powervr_stencil_off_face(void)
+{
+   return (struct powervr_ppp_face){
+      .scmpmode = ROGUE_TA_CMPMODE_ALWAYS,
+      .sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+      .sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+      .sop3 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+   };
+}
+
+static struct powervr_ppp_face
+powervr_stencil_face(const struct pipe_stencil_state *st, uint32_t sref)
+{
+   return (struct powervr_ppp_face){
+      .sref = sref,
+      .scmpmode = powervr_cmpmode(st->func),
+      .sop1 = powervr_stencil_op(st->fail_op),
+      .sop2 = powervr_stencil_op(st->zfail_op),
+      .sop3 = powervr_stencil_op(st->zpass_op),
+      .swmask = st->writemask,
+      .scmpmask = st->valuemask,
+   };
+}
+
+static bool
+powervr_face_equal(const struct powervr_ppp_face *a,
+                   const struct powervr_ppp_face *b)
+{
+   return a->sref == b->sref && a->scmpmode == b->scmpmode &&
+          a->sop1 == b->sop1 && a->sop2 == b->sop2 && a->sop3 == b->sop3 &&
+          a->swmask == b->swmask && a->scmpmask == b->scmpmask;
+}
+
 static void
 powervr_dsa_params(struct powervr_context *ctx,
                    struct powervr_ppp_params *params)
 {
    const struct pipe_depth_stencil_alpha_state *dsa =
       ctx->dsa ? &ctx->dsa->base : NULL;
+   const struct pipe_rasterizer_state *rast =
+      ctx->rasterizer ? &ctx->rasterizer->base : NULL;
    const bool depth_test = dsa && dsa->depth_enabled;
    const bool depth_write = depth_test && dsa->depth_writemask;
-   const bool stencil_test = dsa && dsa->stencil[0].enabled;
+   const bool stencil_front = dsa && dsa->stencil[0].enabled;
+   const bool stencil_back = dsa && dsa->stencil[1].enabled;
+   const struct powervr_ppp_face off = powervr_stencil_off_face();
+   bool pres_fb = false, pres_ba = false, pres_bb = false;
+   bool two_sided = false;
 
    params->dbenable = false;
    params->dcmpmode = depth_test ? powervr_cmpmode(dsa->depth_func)
                                  : ROGUE_TA_CMPMODE_ALWAYS;
    params->dwritedisable = !depth_write;
-   params->dfbztestenable = depth_test || stencil_test;
-   params->sref = ctx->stencil_ref.ref_value[0];
+   params->dfbztestenable = depth_test || stencil_front || stencil_back;
 
-   if (stencil_test) {
-      const struct pipe_stencil_state *st = &dsa->stencil[0];
+   params->face[0] = stencil_front
+                        ? powervr_stencil_face(&dsa->stencil[0],
+                                               ctx->stencil_ref.ref_value[0])
+                        : off;
+   params->face[1] = stencil_back
+                        ? powervr_stencil_face(&dsa->stencil[1],
+                                               ctx->stencil_ref.ref_value[1])
+                        : off;
 
-      params->scmpmode = powervr_cmpmode(st->func);
-      params->sop1 = powervr_stencil_op(st->fail_op);
-      params->sop2 = powervr_stencil_op(st->zfail_op);
-      params->sop3 = powervr_stencil_op(st->zpass_op);
-      params->swmask = st->writemask;
-      params->scmpmask = st->valuemask;
-   } else {
-      params->scmpmode = ROGUE_TA_CMPMODE_ALWAYS;
-      params->sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP;
-      params->sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP;
-      params->sop3 = ROGUE_TA_ISPB_STENCILOP_KEEP;
-      params->swmask = 0xff;
-      params->scmpmask = 0xff;
+   if (!powervr_face_equal(&params->face[0], &params->face[1])) {
+      const unsigned cull_face = rast ? rast->cull_face : PIPE_FACE_NONE;
+      const bool front_ccw = !rast || rast->front_ccw;
+
+      if (cull_face == PIPE_FACE_BACK) {
+         /* Only front-facing primitives survive: keep the front state. */
+         params->face[1] = params->face[0];
+      } else if (cull_face == PIPE_FACE_FRONT) {
+         /* Only back-facing primitives survive. */
+         params->face[0] = params->face[1];
+      } else {
+         two_sided = true;
+         pres_ba = true;
+
+         /* FA/FB apply to clockwise primitives, so swap when CCW is the
+          * GL front face.
+          */
+         if (front_ccw) {
+            const struct powervr_ppp_face tmp = params->face[0];
+
+            params->face[0] = params->face[1];
+            params->face[1] = tmp;
+         }
+
+         if (!powervr_face_equal(&params->face[1], &off)) {
+            pres_fb = true;
+            pres_bb = true;
+         }
+      }
    }
+
+   if (!powervr_face_equal(&params->face[0], &off))
+      pres_fb = true;
+
+   params->pres_ispctl_fb = pres_fb;
+   params->pres_ispctl_ba = pres_ba;
+   params->pres_ispctl_bb = pres_bb;
+   params->two_sided = two_sided;
+   params->bpres = pres_fb || pres_bb;
+}
+
+static bool
+powervr_fs_writes_color(struct powervr_variant *variant,
+                        struct powervr_framebuffer_state *fb)
+{
+   for (unsigned i = 0; i < fb->nr_atts; i++) {
+      if (!fb->att[i].present)
+         continue;
+      if (!(variant->fs_rt_mask & BITFIELD_BIT(i)))
+         continue;
+      if (variant->fs_data.fs.blend_opts.rt[i].colormask)
+         return true;
+   }
+
+   return false;
 }
 
 static bool
@@ -1170,7 +1269,8 @@ powervr_emit_ppp(struct powervr_batch *batch,
                  const struct powervr_fs_pds *fs,
                  uint32_t objtype,
                  uint32_t cullmode,
-                 uint32_t flatshade_vtx)
+                 uint32_t flatshade_vtx,
+                 const struct pipe_scissor_state *rect)
 {
    struct powervr_context *ctx = batch->ctx;
    struct powervr_framebuffer_state *fb = batch->fb;
@@ -1182,10 +1282,11 @@ powervr_emit_ppp(struct powervr_batch *batch,
    uint32_t word_count;
    uint32_t m2 = fui(ctx->viewport.scale[2]);
    uint32_t a2 = fui(ctx->viewport.translate[2]);
+   const unsigned scindex = powervr_batch_add_scissor(batch, rect);
 
    ppp = powervr_batch_upload(batch,
                               &ctx->screen->general_pool,
-                              31 * sizeof(uint32_t),
+                              40 * sizeof(uint32_t),
                               4,
                               &ppp_alloc);
    if (!ppp)
@@ -1205,6 +1306,11 @@ powervr_emit_ppp(struct powervr_batch *batch,
       .objtype = objtype,
       .cullmode = cullmode,
       .flatshade_vtx = flatshade_vtx,
+      .region_left = rect->minx / 16,
+      .region_right = DIV_ROUND_UP(rect->maxx, 16) - 1,
+      .region_top = rect->miny / 16,
+      .region_bottom = DIV_ROUND_UP(rect->maxy, 16) - 1,
+      .scindex = scindex,
       .viewport = {
          fui(ctx->viewport.translate[0]),
          fui(ctx->viewport.scale[0]),
@@ -1237,6 +1343,25 @@ powervr_emit_ppp(struct powervr_batch *batch,
    };
 
    powervr_dsa_params(ctx, &params);
+
+   /* Skipping the FS is only safe when it cannot produce an observable
+    * effect beyond color writes: discard, depth feedback, framebuffer
+    * fetches, side effects, sample-mask writes (lowered to discards) and
+    * alpha-to-coverage all keep it running. Depth/stencil updates are
+    * independent of the tag write and stay active.
+    */
+   {
+      const bool a2c = ctx->blend && ctx->blend->base.alpha_to_coverage;
+      const bool skip_fs =
+         !a2c &&
+         !variant->fs_data.fs.uses.discard &&
+         !variant->fs_data.fs.uses.depth_feedback &&
+         !variant->fs_data.fs.uses.fbfetch &&
+         !variant->fs_data.common.uses.side_effects;
+
+      params.tagwrite_disable =
+         skip_fs && !powervr_fs_writes_color(variant, fb);
+   }
 
    params.visreg = powervr_query_prepare_batch(ctx, batch);
    params.vistest = params.visreg != UINT32_MAX;
@@ -1333,6 +1458,41 @@ powervr_flatshade_control(struct powervr_context *ctx, enum mesa_prim prim)
              : ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_0;
 }
 
+/* Pixel rectangle a draw can touch: the framebuffer bounds intersected with
+ * the enabled GL scissor and, for filled primitives, the viewport.
+ */
+static void
+powervr_draw_scissor_rect(struct powervr_context *ctx,
+                          enum mesa_prim prim,
+                          struct pipe_scissor_state *rect)
+{
+   const struct powervr_framebuffer_state *fb = ctx->fb;
+   int minx = 0, miny = 0;
+   int maxx = fb->base.width, maxy = fb->base.height;
+
+   if (ctx->scissor_enabled) {
+      minx = MAX2(minx, (int)ctx->scissor.minx);
+      miny = MAX2(miny, (int)ctx->scissor.miny);
+      maxx = MIN2(maxx, (int)ctx->scissor.maxx);
+      maxy = MIN2(maxy, (int)ctx->scissor.maxy);
+   }
+
+   if (powervr_prim_has_facing(prim)) {
+      const float *translate = ctx->viewport.translate;
+      const float *scale = ctx->viewport.scale;
+
+      minx = MAX2(minx, (int)floorf(translate[0] - fabsf(scale[0])));
+      maxx = MIN2(maxx, (int)ceilf(translate[0] + fabsf(scale[0])));
+      miny = MAX2(miny, (int)floorf(translate[1] - fabsf(scale[1])));
+      maxy = MIN2(maxy, (int)ceilf(translate[1] + fabsf(scale[1])));
+   }
+
+   rect->minx = (unsigned)CLAMP(minx, 0, (int)fb->base.width);
+   rect->miny = (unsigned)CLAMP(miny, 0, (int)fb->base.height);
+   rect->maxx = (unsigned)CLAMP(maxx, 0, (int)fb->base.width);
+   rect->maxy = (unsigned)CLAMP(maxy, 0, (int)fb->base.height);
+}
+
 static bool
 powervr_emit_draw(struct powervr_batch *batch,
                   struct powervr_variant *variant,
@@ -1343,9 +1503,22 @@ powervr_emit_draw(struct powervr_batch *batch,
    struct pipe_resource *vb_uploads[PIPE_MAX_ATTRIBS] = { 0 };
    struct powervr_vs_pds vs = { 0 };
    struct powervr_fs_pds fs = { 0 };
+   struct pipe_scissor_state rect;
    uint32_t vs_desc_state0, vs_desc_state1, vs_desc_state2;
    uint32_t fs_meta;
    bool ok = false;
+
+   powervr_draw_scissor_rect(ctx, params->prim, &rect);
+   if (rect.minx >= rect.maxx || rect.miny >= rect.maxy)
+      return true;
+
+   /* Culling both faces rejects every primitive that has a facing; points
+    * and lines are not culled.
+    */
+   if (ctx->rasterizer &&
+       ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK &&
+       powervr_prim_has_facing(params->prim))
+      return true;
 
    for (unsigned i = 0; i < ctx->num_vbufs; i++) {
       vb_addrs[i] = powervr_vertex_buffer_addr(ctx,
@@ -1388,7 +1561,8 @@ powervr_emit_draw(struct powervr_batch *batch,
    if (!powervr_emit_ppp(batch, variant, &fs,
                          powervr_ppp_primitive_objtype(params->prim),
                          powervr_cullmode(ctx),
-                         powervr_flatshade_vtx(ctx, params->prim)))
+                         powervr_flatshade_vtx(ctx, params->prim),
+                         &rect))
       goto out;
 
    /* VDM vertex state + index list. */
@@ -1533,12 +1707,16 @@ powervr_draw_vbo(struct pipe_context *pctx,
       ctx->recording->rt_store_mask |= variant->fs_rt_mask;
 
       /* The tile buffer starts undefined; preserving previously stored
-       * contents requires a background load before the first draw. */
-      if (ctx->fb->nr_atts) {
+       * contents requires a background load before the first draw. The
+       * load program covers the first present attachment, which is not
+       * necessarily Gallium slot 0 when RT0 is a hole.
+       */
+      if (ctx->fb->nr_present) {
+         const unsigned load_rt = powervr_framebuffer_first_rt(ctx->fb);
+
          if (!ctx->recording->color_initialized) {
             ctx->recording->needs_color_load = true;
-            /* Only RT0 has a background load program for now. */
-            ctx->recording->rt_load_mask |= 1u;
+            ctx->recording->rt_load_mask |= BITFIELD_BIT(load_rt);
          }
          ctx->recording->color_initialized = true;
       }
@@ -1864,6 +2042,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
                                           24 * sizeof(uint32_t),
                                           4,
                                           &ppp_alloc);
+
       if (!ppp)
          return false;
 
@@ -1978,6 +2157,12 @@ powervr_clear(struct pipe_context *pctx,
    }
 
    if (color_draw || ds_draw) {
+      /* Clear records carry no scissor index: a preceding draw would leave
+       * its per-draw scissor selected for the clear.
+       */
+      if (ctx->recording && ctx->recording->has_draws)
+         powervr_context_flush(ctx, NULL, 0);
+
       if (!powervr_batch_ensure(ctx))
          return;
 

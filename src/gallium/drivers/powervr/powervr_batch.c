@@ -319,6 +319,7 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    util_dynarray_init(&batch->resources, NULL);
    util_dynarray_init(&batch->variants, NULL);
    util_dynarray_init(&batch->bos, NULL);
+   util_dynarray_init(&batch->scissor_rows, NULL);
 
    return batch;
 }
@@ -361,6 +362,7 @@ void powervr_batch_destroy(struct powervr_batch *batch)
    util_dynarray_fini(&batch->bos);
 
    util_dynarray_fini(&batch->vdm);
+   util_dynarray_fini(&batch->scissor_rows);
 
    powervr_dataset_unref(batch->rt);
    powervr_framebuffer_state_unref(batch->fb);
@@ -382,6 +384,35 @@ bool powervr_batch_ensure(struct powervr_context *ctx)
    ctx->recording = powervr_batch_create(ctx);
 
    return ctx->recording != NULL;
+}
+
+uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
+                                   const struct pipe_scissor_state *box)
+{
+   uint32_t words[2];
+   uint32_t index;
+
+   if (!batch->scissor_rows.size) {
+      /* Row 0 is the batch default, used by records without an explicit
+       * scissor index (the clear record).
+       */
+      if (batch->has_clear_scissor)
+         powervr_vdm_pack_scissor_box(words, &batch->clear_scissor);
+      else
+         powervr_vdm_pack_scissor(words, batch->fb->base.width,
+                                 batch->fb->base.height);
+      util_dynarray_append(&batch->scissor_rows, words[0]);
+      util_dynarray_append(&batch->scissor_rows, words[1]);
+   }
+
+   /* util_dynarray sizes are bytes; a scissor row is two dwords. */
+   index = batch->scissor_rows.size / (2 * sizeof(uint32_t));
+   assert(index <= UINT16_MAX);
+   powervr_vdm_pack_scissor_box(words, box);
+   util_dynarray_append(&batch->scissor_rows, words[0]);
+   util_dynarray_append(&batch->scissor_rows, words[1]);
+
+   return index;
 }
 
 static uint32_t
@@ -656,17 +687,29 @@ powervr_batch_setup_load(struct powervr_batch *batch,
    struct powervr_pool_alloc code_alloc, const_alloc;
    struct pvr_rogue_usc_binary load_usc;
    struct powervr_pds_upload kick, tex;
-   const struct powervr_attachment *att = &fb->att[0];
+   const struct powervr_attachment *att = NULL;
+   struct pipe_resource *texture = NULL;
    uint32_t *constants;
    void *map;
 
-   if (!fb->nr_atts || !fb->base.cbufs[0].texture)
+   /* The load program writes the first pixel-output register set, which the
+    * PBE maps to the first present attachment: RT0 may be a hole.
+    */
+   for (unsigned i = 0; i < fb->nr_atts; i++) {
+      if (fb->att[i].present && fb->base.cbufs[i].texture) {
+         att = &fb->att[i];
+         texture = fb->base.cbufs[i].texture;
+         break;
+      }
+   }
+
+   if (!att)
       return false;
 
    {
       const struct pipe_sampler_view templ = {
          .format = att->format,
-         .target = fb->base.cbufs[0].texture->target,
+         .target = texture->target,
          .swizzle_r = PIPE_SWIZZLE_X,
          .swizzle_g = PIPE_SWIZZLE_Y,
          .swizzle_b = PIPE_SWIZZLE_Z,
@@ -677,8 +720,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
          },
       };
 
-      powervr_pack_image_view(&view, fb->base.cbufs[0].texture, &templ,
-                              dev_info);
+      powervr_pack_image_view(&view, texture, &templ, dev_info);
 
       /* Select the attached layer by adjusting the base address. */
       if (att->first_layer) {
@@ -741,7 +783,9 @@ powervr_batch_setup_load(struct powervr_batch *batch,
    memcpy(&constants[24], &sampler.min_words[0], sizeof(uint64_t));
    memcpy(&constants[26], &sampler.min_words[1], sizeof(uint64_t));
 
-   if (!pvr_rogue_uscgen_background_load(screen->pco, att->format, &load_usc))
+   if (!pvr_rogue_uscgen_background_load(
+          screen->pco, att->format,
+          MAX2(powervr_pbe_accum_dwords(att->format), 1), &load_usc))
       return false;
 
    map = powervr_batch_upload(batch,
@@ -1248,19 +1292,33 @@ powervr_batch_submit(struct powervr_batch *batch,
       };
    }
 
-   scissor = powervr_batch_upload(batch,
-                                   &screen->general_pool,
-                                   8,
-                                   64,
-                                   &scissor_alloc);
-   if (!scissor)
-      return false;
+   {
+      /* util_dynarray sizes are bytes; a scissor row is two dwords. */
+      const unsigned rows =
+         batch->scissor_rows.size / (2 * sizeof(uint32_t));
+      const unsigned upload_rows = MAX2(rows, 1);
 
-   if (batch->has_clear_scissor)
-      powervr_vdm_pack_scissor_box(scissor, &batch->clear_scissor);
-   else
-      powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
-   frag.scissor_addr = scissor_alloc.dev_addr;
+      scissor = powervr_batch_upload(batch,
+                                     &screen->general_pool,
+                                     upload_rows * 2 * sizeof(uint32_t),
+                                     64,
+                                     &scissor_alloc);
+      if (!scissor)
+         return false;
+
+      if (rows) {
+         memcpy(scissor, batch->scissor_rows.data,
+                rows * 2 * sizeof(uint32_t));
+      } else if (batch->has_clear_scissor) {
+         /* Background-object clear without a PPP record: the fast-path
+          * clear still needs its own scissor.
+          */
+         powervr_vdm_pack_scissor_box(scissor, &batch->clear_scissor);
+      } else {
+         powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
+      }
+      frag.scissor_addr = scissor_alloc.dev_addr;
+   }
    frag.border_table_addr = PVR_DEV_ADDR(ctx->job.border_addr);
    frag.oclqry_addr = powervr_query_batch_has_visibility(batch)
                          ? powervr_query_vis_addr(ctx)
@@ -1420,17 +1478,26 @@ powervr_batch_submit(struct powervr_batch *batch,
       .flags = DRM_PVR_SUBMIT_JOB_GEOM_CMD_FIRST |
                DRM_PVR_SUBMIT_JOB_GEOM_CMD_LAST,
    };
+   /* Pixel merging is only safe when every PBE emit targets one output.
+    * The multi-emit EOT program of MRT3/4 writes several targets from one
+    * pixel, so disable merging on both fragment streams, as the Vulkan
+    * driver does.
+    */
+   const uint32_t frag_flags =
+      DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE |
+      (powervr_query_batch_has_visibility(batch)
+          ? DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS
+          : 0);
+
    submit.pr = (struct pvr_drm_stream){
       .bytes = frag_stream,
       .size_B = frag_stream_len,
-      .flags = 0,
+      .flags = frag_flags,
    };
    submit.frag = (struct pvr_drm_stream){
       .bytes = frag_stream,
       .size_B = frag_stream_len,
-      .flags = powervr_query_batch_has_visibility(batch)
-                 ? DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS
-                 : 0,
+      .flags = frag_flags,
    };
 
    {

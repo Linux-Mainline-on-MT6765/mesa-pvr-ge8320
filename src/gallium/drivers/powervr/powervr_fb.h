@@ -130,4 +130,19 @@ powervr_framebuffer(struct pipe_framebuffer_state *fb)
    return (struct powervr_framebuffer_state *)fb;
 }
 
+/* Dense index of the first present color attachment. The PBE pixel outputs
+ * and the background load program are laid out over present attachments
+ * only, so this may differ from the Gallium slot 0 when RT0 is a hole.
+ */
+static inline unsigned
+powervr_framebuffer_first_rt(const struct powervr_framebuffer_state *fb)
+{
+   for (unsigned i = 0; i < fb->nr_atts; i++) {
+      if (fb->att[i].present)
+         return i;
+   }
+
+   return PIPE_MAX_COLOR_BUFS;
+}
+
 #endif /* POWERVR_FB_H */
