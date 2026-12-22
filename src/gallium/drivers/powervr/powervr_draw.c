@@ -1658,6 +1658,26 @@ powervr_emit_draw(struct powervr_batch *batch,
        powervr_prim_has_facing(params->prim))
       return true;
 
+   /* One fragment stream carries every draw of the batch, so a single
+    * blended draw disables pixel merging for all of them. */
+   if (ctx->blend) {
+      const struct pipe_blend_state *blend = &ctx->blend->base;
+
+      if (blend->logicop_enable) {
+         batch->has_blend = true;
+      } else {
+         for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
+            const struct pipe_rt_blend_state *rt =
+               &blend->rt[blend->independent_blend_enable ? i : 0];
+
+            if (rt->blend_enable) {
+               batch->has_blend = true;
+               break;
+            }
+         }
+      }
+   }
+
    for (unsigned i = 0; i < ctx->num_vbufs; i++) {
       vb_addrs[i] = powervr_vertex_buffer_addr(ctx,
                                                 &ctx->vbufs[i],

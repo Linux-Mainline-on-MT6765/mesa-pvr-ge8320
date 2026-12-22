@@ -61,6 +61,11 @@ struct powervr_batch {
     * draw. Controls the PBE z-only render bit independently of draws.
     */
    bool has_color_writes;
+   /* A recorded draw blends (or applies a logic op): the shaded result
+    * depends on the destination, so pixels from different primitives must
+    * not be merged before the PBE write.
+    */
+   bool has_blend;
    /* RT0 tile contents must be loaded from memory before shading. */
    bool needs_color_load;
    /* RT0 tile contents are known to be fully defined (a full clear). */

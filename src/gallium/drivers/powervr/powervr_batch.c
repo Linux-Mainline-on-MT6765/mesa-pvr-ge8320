@@ -1478,16 +1478,22 @@ powervr_batch_submit(struct powervr_batch *batch,
       .flags = DRM_PVR_SUBMIT_JOB_GEOM_CMD_FIRST |
                DRM_PVR_SUBMIT_JOB_GEOM_CMD_LAST,
    };
-   /* Pixel merging is only safe when every PBE emit targets one output.
-    * The multi-emit EOT program of MRT3/4 writes several targets from one
-    * pixel, so disable merging on both fragment streams, as the Vulkan
-    * driver does.
+   /* Pixel merging is only safe when every PBE emit targets one output and
+    * fragments are opaque: the multi-emit EOT program of MRT3/4 writes
+    * several targets from one pixel, blending reads the destination, and
+    * multisample pixels carry per-sample coverage that a merge would
+    * collapse. Keep merging for the plain single-RT opaque case; it is worth
+    * a large part of the fill-rate score.
     */
-   const uint32_t frag_flags =
-      DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE |
-      (powervr_query_batch_has_visibility(batch)
-          ? DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS
-          : 0);
+   uint32_t frag_flags = 0;
+
+   if (batch->has_blend ||
+       batch->fb->nr_present > 1 ||
+       MAX2(batch->fb->base.samples, 1) > 1)
+      frag_flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_DISABLE_PIXELMERGE;
+
+   if (powervr_query_batch_has_visibility(batch))
+      frag_flags |= DRM_PVR_SUBMIT_JOB_FRAG_CMD_GET_VIS_RESULTS;
 
    submit.pr = (struct pvr_drm_stream){
       .bytes = frag_stream,
