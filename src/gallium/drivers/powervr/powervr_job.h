@@ -21,6 +21,12 @@ struct powervr_screen;
 #define POWERVR_SR_RESERVE_SIZE 48
 #define POWERVR_PT_STATE_SIZE 128
 
+/* TPU border colour palette: 64 entries of 4096 bytes. */
+#define POWERVR_BORDER_TABLE_ENTRIES 64
+#define POWERVR_BORDER_TABLE_ENTRY_SIZE 4096
+#define POWERVR_BORDER_TABLE_SIZE \
+   (POWERVR_BORDER_TABLE_ENTRIES * POWERVR_BORDER_TABLE_ENTRY_SIZE)
+
 enum powervr_job_engine {
    POWERVR_JOB_RENDER,
 };
@@ -58,6 +64,10 @@ struct powervr_job_ctx {
    struct pvr_drm_vma *border_vma;
    struct pvr_drm_bo *border_bo;
    uint64_t border_addr;
+
+   /* CPU mapping and allocation bitmap of the border palette. */
+   void *border_map;
+   uint64_t border_used;
 
    /* Shared-storing code and the store/resume USC binaries stay resident for
     * the lifetime of the render context; release them in fini.

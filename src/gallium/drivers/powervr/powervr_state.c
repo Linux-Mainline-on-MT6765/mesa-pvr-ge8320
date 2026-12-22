@@ -229,95 +229,6 @@ powervr_set_sample_mask(struct pipe_context *pctx, unsigned mask)
    powervr_context(pctx)->sample_mask = mask;
 }
 
-struct powervr_sampler_state {
-   struct pipe_sampler_state base;
-};
-
-struct powervr_sampler_view {
-   struct pipe_sampler_view base;
-};
-
-static void *
-powervr_create_sampler_state(struct pipe_context *pctx,
-                             const struct pipe_sampler_state *state)
-{
-   struct powervr_sampler_state *sampler = CALLOC_STRUCT(powervr_sampler_state);
-
-   if (!sampler)
-      return NULL;
-
-   sampler->base = *state;
-   return sampler;
-}
-
-static void
-powervr_bind_sampler_states(struct pipe_context *pctx,
-                           mesa_shader_stage shader,
-                           unsigned start_slot,
-                           unsigned num_samplers,
-                           void **samplers)
-{
-   struct powervr_context *ctx = powervr_context(pctx);
-
-   for (unsigned i = 0; i < num_samplers; i++)
-      ctx->sampler_states[shader][start_slot + i] = samplers[i];
-}
-
-static void
-powervr_delete_sampler_state(struct pipe_context *pctx, void *state)
-{
-   FREE(state);
-}
-
-static struct pipe_sampler_view *
-powervr_create_sampler_view(struct pipe_context *pctx,
-                           struct pipe_resource *texture,
-                           const struct pipe_sampler_view *templ)
-{
-   struct powervr_sampler_view *view = CALLOC_STRUCT(powervr_sampler_view);
-
-   if (!view)
-      return NULL;
-
-   view->base = *templ;
-   view->base.reference.count = 1;
-   view->base.texture = NULL;
-   pipe_resource_reference(&view->base.texture, texture);
-   view->base.context = pctx;
-
-   return &view->base;
-}
-
-static void
-powervr_sampler_view_destroy(struct pipe_context *pctx,
-                             struct pipe_sampler_view *view)
-{
-   pipe_resource_reference(&view->texture, NULL);
-   FREE(view);
-}
-
-static void
-powervr_set_sampler_views(struct pipe_context *pctx,
-                          mesa_shader_stage shader,
-                          unsigned start_slot,
-                          unsigned num_views,
-                          unsigned unbind_num_trailing_slots,
-                          struct pipe_sampler_view **views)
-{
-   struct powervr_context *ctx = powervr_context(pctx);
-
-   for (unsigned i = 0; i < num_views; i++) {
-      pipe_sampler_view_reference(&ctx->sampler_views[shader][start_slot + i],
-                                  views ? views[i] : NULL);
-   }
-
-   for (unsigned i = 0; i < unbind_num_trailing_slots; i++) {
-      pipe_sampler_view_reference(&ctx->sampler_views[shader]
-                                                   [start_slot + num_views + i],
-                                  NULL);
-   }
-}
-
 void powervr_state_init(struct pipe_context *pctx)
 {
    pctx->create_blend_state = powervr_create_blend_state;
@@ -335,13 +246,6 @@ void powervr_state_init(struct pipe_context *pctx)
    pctx->create_vertex_elements_state = powervr_create_vertex_elements_state;
    pctx->bind_vertex_elements_state = powervr_bind_vertex_elements_state;
    pctx->delete_vertex_elements_state = powervr_delete_vertex_elements_state;
-
-   pctx->create_sampler_state = powervr_create_sampler_state;
-   pctx->bind_sampler_states = powervr_bind_sampler_states;
-   pctx->delete_sampler_state = powervr_delete_sampler_state;
-   pctx->create_sampler_view = powervr_create_sampler_view;
-   pctx->sampler_view_destroy = powervr_sampler_view_destroy;
-   pctx->set_sampler_views = powervr_set_sampler_views;
 
    pctx->resource_release = u_default_resource_release;
    pctx->sampler_view_release = u_default_sampler_view_release;

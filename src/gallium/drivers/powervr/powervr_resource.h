@@ -12,6 +12,8 @@
 
 #include "pvr_types.h"
 
+#include "powervr_layout.h"
+
 struct pvr_drm_bo;
 struct pvr_drm_vma;
 struct renderonly_scanout;
@@ -32,6 +34,11 @@ struct powervr_resource {
    uint64_t modifier;
    uint64_t size;
 
+   /* Byte offset of the resource inside the BO for CPU mappings. The GPU
+    * address already points at the mapped range.
+    */
+   uint64_t cpu_offset;
+
    bool is_imported;
 
    /* GPU virtual address of the mapped resource (including any intra-page
@@ -39,6 +46,7 @@ struct powervr_resource {
     */
    pvr_dev_addr_t dev_addr;
 
+   struct powervr_layout layout;
    struct powervr_slice level[PIPE_MAX_TEXTURE_LEVELS];
 };
 

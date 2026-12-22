@@ -34,12 +34,12 @@
 #include "pds/pvr_pds.h"
 #include "winsys/pvr_drm.h"
 
+#include "powervr_sampler.h"
 #include "powervr_screen.h"
 
 #define POWERVR_VDM_CALLSTACK_SIZE 8
 #define POWERVR_VDM_STATE_SIZE 92
 #define POWERVR_GEOM_STATE_SIZE 484
-#define POWERVR_BORDER_TABLE_SIZE 4096
 #define POWERVR_CONTEXT_ALIGNMENT 64
 
 static bool
@@ -315,9 +315,8 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
                                  &addr))
          goto err_geom;
 
-      /* No textures in M1, but the table must be real initialized memory. */
-      memset(border_map, 0, POWERVR_BORDER_TABLE_SIZE);
-      job->border_addr = addr.addr;
+      job->border_map = border_map;
+      powervr_border_table_init(job, pvr_drm_info(screen->drm), addr);
    }
 
    /* Shared storing PDS code, referenced by the static context state. */

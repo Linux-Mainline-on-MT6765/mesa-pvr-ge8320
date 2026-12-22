@@ -20,6 +20,7 @@
 #include "powervr_batch.h"
 #include "powervr_draw.h"
 #include "powervr_fence.h"
+#include "powervr_sampler.h"
 #include "powervr_screen.h"
 #include "powervr_shader.h"
 #include "powervr_state.h"
@@ -53,6 +54,11 @@ powervr_context_destroy(struct pipe_context *pctx)
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->sampler_views[s]); i++)
          pipe_sampler_view_reference(&ctx->sampler_views[s][i], NULL);
    }
+
+   if (ctx->dummy_view)
+      pctx->sampler_view_release(pctx, ctx->dummy_view);
+   if (ctx->dummy_sampler_state)
+      pctx->delete_sampler_state(pctx, ctx->dummy_sampler_state);
 
    if (ctx->variants)
       _mesa_hash_table_destroy(ctx->variants, NULL);
@@ -182,6 +188,49 @@ void powervr_context_wait_idle(struct powervr_context *ctx)
    }
 }
 
+static void
+powervr_context_init_dummy_texture(struct powervr_context *ctx)
+{
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 1,
+      .height0 = 1,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_sampler_view view_templ = {
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .swizzle_r = PIPE_SWIZZLE_0,
+      .swizzle_g = PIPE_SWIZZLE_0,
+      .swizzle_b = PIPE_SWIZZLE_0,
+      .swizzle_a = PIPE_SWIZZLE_1,
+      .u.tex = { .first_level = 0, .last_level = 0 },
+   };
+   struct pipe_sampler_state sampler_templ = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+      .max_lod = 1000.0f,
+   };
+   struct pipe_resource *tex = ctx->base.screen->resource_create(ctx->base.screen,
+                                                                &templ);
+
+   if (!tex)
+      return;
+
+   ctx->dummy_view = ctx->base.create_sampler_view(&ctx->base, tex,
+                                                   &view_templ);
+   pipe_resource_reference(&tex, NULL);
+
+   ctx->dummy_sampler_state =
+      ctx->base.create_sampler_state(&ctx->base, &sampler_templ);
+}
+
 struct pipe_context *
 powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 {
@@ -230,9 +279,12 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.set_stream_output_targets = powervr_set_stream_output_targets;
 
    powervr_state_init(&ctx->base);
+   powervr_sampler_init(&ctx->base);
    powervr_shader_context_init(&ctx->base);
    powervr_draw_init(&ctx->base);
    powervr_transfer_init(&ctx->base);
+
+   powervr_context_init_dummy_texture(ctx);
 
    return &ctx->base;
 

@@ -17,6 +17,8 @@
 #include "powervr_shader.h"
 
 #define POWERVR_DESC_SET_UBO 0
+#define POWERVR_DESC_SET_TEX 2
+#define POWERVR_MAX_TEXTURE_UNITS 16
 
 /* Same packing as PCO's pco_pack_desc(): descriptor set in the low 16 bits and
  * binding in the high 16 bits.
@@ -85,6 +87,113 @@ powervr_lower_load_ubo(nir_builder *b,
    return true;
 }
 
+static bool
+powervr_tex_uses_sampler(const nir_tex_instr *tex)
+{
+   switch (tex->op) {
+   case nir_texop_txf:
+   case nir_texop_txf_ms:
+   case nir_texop_txs:
+   case nir_texop_query_levels:
+   case nir_texop_texture_samples:
+   case nir_texop_samples_identical:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool
+powervr_lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+{
+   struct powervr_lower_data *lower = cb_data;
+   const unsigned unit = tex->texture_index;
+   const unsigned smp_unit = tex->sampler_index;
+   const bool uses_sampler = powervr_tex_uses_sampler(tex);
+   const bool is_txf = tex->op == nir_texop_txf ||
+                       tex->op == nir_texop_txf_ms;
+   nir_def *image_elem = NULL;
+   nir_def *sampler_elem = NULL;
+
+   if (unit >= POWERVR_MAX_TEXTURE_UNITS)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   /* GL flattens texture and sampler arrays to a unit index plus an offset.
+    * The offset becomes the descriptor array element.
+    */
+   int src = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+   if (src >= 0) {
+      image_elem = tex->src[src].src.ssa;
+      nir_tex_instr_remove_src(tex, src);
+   }
+
+   src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
+   if (src >= 0) {
+      sampler_elem = tex->src[src].src.ssa;
+      nir_tex_instr_remove_src(tex, src);
+   }
+
+   tex->texture_index = powervr_pack_desc(POWERVR_DESC_SET_TEX, unit);
+
+   if (is_txf) {
+      /* No combined image/sampler exists in GL: use the internal point
+       * sampler for texel fetches.
+       */
+      tex->sampler_index = powervr_pack_desc(0xffff, 0xffff);
+      sampler_elem = nir_imm_int(b, 0);
+      lower->tex_image_mask |= 1u << unit;
+   } else if (uses_sampler) {
+      if (smp_unit >= POWERVR_MAX_TEXTURE_UNITS)
+         return false;
+
+      tex->sampler_index =
+         powervr_pack_desc(POWERVR_DESC_SET_TEX,
+                           POWERVR_MAX_TEXTURE_UNITS + smp_unit);
+
+      lower->tex_image_mask |= 1u << unit;
+      lower->tex_sampler_mask |= 1u << smp_unit;
+   } else {
+      lower->tex_image_mask |= 1u << unit;
+   }
+
+   /* A dynamic element can reach any slot of the bank; reserve all of it. */
+   if (image_elem)
+      lower->tex_image_mask = (1u << POWERVR_MAX_TEXTURE_UNITS) - 1;
+   if (sampler_elem && !is_txf)
+      lower->tex_sampler_mask = (1u << POWERVR_MAX_TEXTURE_UNITS) - 1;
+
+   if (image_elem)
+      nir_tex_instr_add_src(tex, nir_tex_src_backend1, image_elem);
+   if (sampler_elem)
+      nir_tex_instr_add_src(tex, nir_tex_src_backend2, sampler_elem);
+
+   return true;
+}
+
+static bool
+powervr_lower_texes(nir_shader *nir, struct powervr_lower_data *lower)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block_safe (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+
+            progress |= powervr_lower_tex(&b, nir_instr_as_tex(instr),
+                                          lower);
+         }
+      }
+   }
+
+   return progress;
+}
+
 bool powervr_lower_nir_resources(nir_shader *nir,
                                  pco_data *data,
                                  void *cb_data)
@@ -97,6 +206,9 @@ bool powervr_lower_nir_resources(nir_shader *nir,
                                         nir_metadata_control_flow,
                                         lower);
 
+   progress |= powervr_lower_texes(nir, lower);
+   (void)progress;
+
    if (lower->used_mask) {
       pco_descriptor_set_data *set = &data->common.desc_sets[POWERVR_DESC_SET_UBO];
 
@@ -104,6 +216,19 @@ bool powervr_lower_nir_resources(nir_shader *nir,
       for (unsigned i = 0; i < lower->binding_count; i++) {
          if (lower->used_mask & (1u << i))
             set->bindings[i].used = true;
+      }
+   }
+
+   if (lower->tex_image_mask || lower->tex_sampler_mask) {
+      pco_descriptor_set_data *set =
+         &data->common.desc_sets[POWERVR_DESC_SET_TEX];
+
+      set->used = true;
+      for (unsigned i = 0; i < POWERVR_MAX_TEXTURE_UNITS; i++) {
+         if (lower->tex_image_mask & (1u << i))
+            set->bindings[i].used = true;
+         if (lower->tex_sampler_mask & (1u << i))
+            set->bindings[POWERVR_MAX_TEXTURE_UNITS + i].used = true;
       }
    }
 

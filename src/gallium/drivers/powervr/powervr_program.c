@@ -21,9 +21,11 @@
 
 #include "common/pvr_iface.h"
 #include "common/pvr_limits.h"
+#include "hwdef/rogue_hw_defs.h"
 
 #include "powervr_context.h"
 #include "powervr_nir.h"
+#include "powervr_sampler.h"
 #include "powervr_screen.h"
 #include "powervr_shader.h"
 
@@ -274,26 +276,84 @@ powervr_setup_descriptors(pco_data *data,
    bool inline_ubo = is_vertex ? key->vs_ubo_inline : key->fs_ubo_inline;
    unsigned size = is_vertex ? key->vs_ubo_size : key->fs_ubo_size;
 
-   if (!has_ubo || !data->common.desc_sets[0].used)
-      return;
+   if (has_ubo && data->common.desc_sets[0].used) {
+      data->common.shareds = ALIGN_POT(data->common.shareds, 4);
 
-   data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+      unsigned inline_dwords = DIV_ROUND_UP(size, 4);
+      unsigned count = inline_ubo ? inline_dwords : 4;
 
-   unsigned inline_dwords = DIV_ROUND_UP(size, 4);
-   unsigned count = inline_ubo ? inline_dwords : 4;
+      data->common.desc_sets[0].range = (pco_range){
+         .start = data->common.shareds,
+         .count = count,
+      };
 
-   data->common.desc_sets[0].range = (pco_range){
-      .start = data->common.shareds,
-      .count = count,
-   };
+      data->common.desc_sets[0].bindings[0].range = (pco_range){
+         .start = data->common.shareds,
+         .count = count,
+         .stride = inline_ubo ? 0 : 4,
+      };
 
-   data->common.desc_sets[0].bindings[0].range = (pco_range){
-      .start = data->common.shareds,
-      .count = count,
-      .stride = inline_ubo ? 0 : 4,
-   };
+      data->common.shareds += count;
+   }
 
-   data->common.shareds += count;
+   /* Descriptor set 2: [0, N) are image records and [N, 2N) sampler records.
+    * Only the contiguous prefix that is reachable through the highest used
+    * slot of each bank is allocated.
+    */
+   {
+      pco_descriptor_set_data *set = &data->common.desc_sets[2];
+
+      if (set->used) {
+         unsigned icnt = 0, scnt = 0;
+
+         for (unsigned i = 0; i < POWERVR_MAX_TEXTURE_UNITS; i++) {
+            if (set->bindings[i].used)
+               icnt = i + 1;
+            if (set->bindings[POWERVR_MAX_TEXTURE_UNITS + i].used)
+               scnt = i + 1;
+         }
+
+         data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+
+         const unsigned base = data->common.shareds;
+
+         for (unsigned i = 0; i < icnt; i++) {
+            if (!set->bindings[i].used)
+               continue;
+            set->bindings[i].range = (pco_range){
+               .start = base + 12 * i,
+               .count = 12,
+               .stride = 12,
+            };
+         }
+
+         for (unsigned j = 0; j < scnt; j++) {
+            if (!set->bindings[POWERVR_MAX_TEXTURE_UNITS + j].used)
+               continue;
+            set->bindings[POWERVR_MAX_TEXTURE_UNITS + j].range = (pco_range){
+               .start = base + 12 * icnt + 16 * j,
+               .count = 16,
+               .stride = 16,
+            };
+         }
+
+         set->range = (pco_range){
+            .start = base,
+            .count = 12 * icnt + 16 * scnt,
+         };
+
+         data->common.shareds += set->range.count;
+      }
+   }
+
+   if (data->common.uses.point_sampler) {
+      data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+      data->common.point_sampler = (pco_range){
+         .start = data->common.shareds,
+         .count = ROGUE_NUM_TEXSTATE_DWORDS,
+      };
+      data->common.shareds += ROGUE_NUM_TEXSTATE_DWORDS;
+   }
 }
 
 static void
@@ -346,6 +406,19 @@ powervr_desc_set_init(pco_data *data, bool inline_ubo)
    set->bindings = rzalloc_array(NULL, pco_binding_data, 1);
    set->bindings[0].is_inline_ubo = inline_ubo;
    set->bindings[0].is_img_smp = false;
+}
+
+/* Set 2 reserves separate image and sampler banks for every stage. The
+ * bindings must exist before the resource lowering pass marks them used.
+ */
+static void
+powervr_desc_set_tex_init(pco_data *data)
+{
+   pco_descriptor_set_data *set = &data->common.desc_sets[2];
+
+   set->binding_count = 2 * POWERVR_MAX_TEXTURE_UNITS;
+   set->bindings =
+      rzalloc_array(NULL, pco_binding_data, set->binding_count);
 }
 
 static bool
@@ -404,6 +477,7 @@ powervr_program_compile(struct powervr_context *ctx,
 
       if (key->vs_has_ubo)
          powervr_desc_set_init(&vs_data, key->vs_ubo_inline);
+      powervr_desc_set_tex_init(&vs_data);
 
       vs_lower = (struct powervr_lower_data){
          .ubo_inline = key->vs_ubo_inline,
@@ -432,6 +506,7 @@ powervr_program_compile(struct powervr_context *ctx,
 
       if (key->fs_has_ubo)
          powervr_desc_set_init(&fs_data, key->fs_ubo_inline);
+      powervr_desc_set_tex_init(&fs_data);
 
       fs_lower = (struct powervr_lower_data){
          .ubo_inline = key->fs_ubo_inline,
@@ -575,11 +650,22 @@ err_vs_nir:
    return NULL;
 }
 
+static void
+powervr_release_desc_sets(pco_data *data)
+{
+   for (unsigned set = 0; set < ARRAY_SIZE(data->common.desc_sets); set++) {
+      if (data->common.desc_sets[set].bindings)
+         ralloc_free(data->common.desc_sets[set].bindings);
+   }
+}
+
 void powervr_program_destroy(struct powervr_variant *variant)
 {
    if (variant->fs_usc.block)
       powervr_pool_alloc_unref(&variant->fs_usc);
    if (variant->vs_usc.block)
       powervr_pool_alloc_unref(&variant->vs_usc);
+   powervr_release_desc_sets(&variant->vs_data);
+   powervr_release_desc_sets(&variant->fs_data);
    ralloc_free(variant);
 }

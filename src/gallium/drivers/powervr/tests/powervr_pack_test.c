@@ -28,6 +28,7 @@
 #include "csbgen/rogue/vdm.h"
 
 #include "powervr_batch.h"
+#include "powervr_layout.h"
 #include "powervr_ppp.h"
 #include "powervr_vdm.h"
 
@@ -561,6 +562,56 @@ test_tiles_in_flight(const struct pvr_device_info *info)
    CHECK(isp.pipe_enable != 0);
 }
 
+
+static void
+test_layout(void)
+{
+   struct powervr_layout layout;
+
+   /* RGBA8 7x5 with a full mip chain: the twiddled base is 8x8 and each level
+    * follows the previous one: 256 + 64 + 16 + 4 = 340 bytes.
+    */
+   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 3,
+                       true, 4096);
+   CHECK_EQ(layout.levels, 4);
+   CHECK_EQ(layout.level[0].offset, 0);
+   CHECK_EQ(layout.level[1].offset, 256);
+   CHECK_EQ(layout.level[2].offset, 320);
+   CHECK_EQ(layout.level[3].offset, 336);
+   CHECK_EQ(layout.total_size, 340);
+
+   /* 2D Morton order, Y is the low bit of each pair. */
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 0, 0), 0);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 0, 1), 4);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 1, 0), 8);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 1, 1), 12);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 2, 0), 32);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 0, 2), 16);
+
+   /* A cube face holds a full chain and faces are page aligned. */
+   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6, 3,
+                       true, 4096);
+   CHECK_EQ(layout.total_size, 6 * 4096);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 1, 0, 0, 0), 4096);
+
+   /* Linear 2D keeps the logical extent with a 64-byte aligned pitch. */
+   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 0,
+                       false, 4096);
+   CHECK_EQ(layout.levels, 1);
+   CHECK_EQ(layout.level[0].pitch, 64);
+   CHECK_EQ(layout.total_size, 64 * 5);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 3, 2), 2 * 64 + 12);
+
+   /* ETC2 RGB8 is 8 bytes per 4x4 block. */
+   powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 16, 8, 1, 1, 0,
+                       true, 4096);
+   CHECK_EQ(layout.block_w, 4);
+   CHECK_EQ(layout.block_h, 4);
+   CHECK_EQ(layout.block_bytes, 8);
+   /* 4x2 blocks round up to 4x2 (POT) x 8 bytes. */
+   CHECK_EQ(layout.total_size, 4 * 2 * 8);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -577,6 +628,7 @@ int main(void)
    test_frag_stream(&info);
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
+   test_layout();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

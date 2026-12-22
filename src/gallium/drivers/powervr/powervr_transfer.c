@@ -34,6 +34,10 @@ struct powervr_transfer {
    struct powervr_resource *res;
    void *map;
 
+   /* Linear staging buffer for twiddled layouts. */
+   void *staging;
+   uint64_t staging_size;
+
    bool dma_sync;
    int dma_fd;
 };
@@ -73,8 +77,6 @@ powervr_transfer_create(struct pipe_context *pctx,
    struct powervr_context *ctx = powervr_context(pctx);
    struct powervr_resource *res = powervr_resource(pres);
    struct powervr_transfer *trans;
-   uint64_t offset;
-   uint64_t size;
    int ret;
 
    trans = CALLOC_STRUCT(powervr_transfer);
@@ -87,23 +89,6 @@ powervr_transfer_create(struct pipe_context *pctx,
    trans->base.box = *box;
    trans->res = res;
 
-   if (is_buffer) {
-      trans->base.stride = 0;
-      trans->base.layer_stride = 0;
-      offset = box->x;
-      size = box->width;
-   } else {
-      unsigned cpp = util_format_get_blocksize(pres->format);
-
-      trans->base.stride = res->level[level].pitch;
-      trans->base.layer_stride = res->level[level].layer_stride;
-      offset = res->level[level].offset +
-               (uint64_t)box->y * res->level[level].pitch +
-               (uint64_t)box->z * res->level[level].layer_stride +
-               (uint64_t)box->x * cpp;
-      size = (uint64_t)box->height * res->level[level].pitch;
-   }
-
    /* Any pending GPU writes must be visible before the CPU maps. */
    powervr_context_flush(ctx, NULL, 0);
    powervr_context_wait_on_bo(ctx, res->bo);
@@ -115,13 +100,76 @@ powervr_transfer_create(struct pipe_context *pctx,
       return NULL;
    }
 
-   trans->base.offset = offset;
-
    trans->dma_fd = -1;
    if (res->is_imported && pvr_drm_bo_export(res->bo, &trans->dma_fd) == 0)
       trans->dma_sync = true;
 
    powervr_transfer_dma_sync(trans, true);
+
+   if (is_buffer) {
+      trans->base.stride = 0;
+      trans->base.layer_stride = 0;
+      trans->base.offset = box->x;
+      return &trans->base;
+   }
+
+   const struct powervr_layout *layout = &res->layout;
+   const unsigned block_w = layout->block_w;
+   const unsigned block_h = layout->block_h;
+   const unsigned block_bytes = layout->block_bytes;
+   const unsigned bx = box->x / block_w;
+   const unsigned by = box->y / block_h;
+   const unsigned bw = DIV_ROUND_UP(box->width + box->x % block_w, block_w);
+   const unsigned bh = DIV_ROUND_UP(box->height + box->y % block_h, block_h);
+   const unsigned bd = MAX2(box->depth, 1);
+   const struct powervr_mip_level *mip = &layout->level[level];
+   const uint64_t level_base = res->cpu_offset + mip->offset;
+
+   if (layout->twiddled) {
+      const unsigned stride = bw * block_bytes;
+      const unsigned layer_stride = stride * bh;
+
+      trans->staging_size = (uint64_t)layer_stride * bd;
+      trans->staging = malloc(trans->staging_size);
+      if (!trans->staging) {
+         powervr_transfer_dma_sync(trans, false);
+         if (trans->dma_fd >= 0)
+            close(trans->dma_fd);
+         pvr_drm_bo_unmap(res->bo, false);
+         pipe_resource_reference(&trans->base.resource, NULL);
+         FREE(trans);
+         return NULL;
+      }
+
+      if (usage & PIPE_MAP_READ) {
+         powervr_layout_copy_out(layout,
+                                 (uint8_t *)trans->map + res->cpu_offset,
+                                 level,
+                                 box->z,
+                                 bx,
+                                 by,
+                                 0,
+                                 bw,
+                                 bh,
+                                 bd,
+                                 trans->staging,
+                                 stride,
+                                 layer_stride);
+      }
+
+      trans->base.stride = stride;
+      trans->base.layer_stride = layer_stride;
+      trans->base.offset = 0;
+
+      return &trans->base;
+   }
+
+   trans->base.stride = mip->pitch;
+   trans->base.layer_stride = res->level[level].layer_stride;
+   trans->base.offset = level_base +
+                        (uint64_t)box->y / block_h * mip->pitch +
+                        (uint64_t)box->z * trans->base.layer_stride +
+                        (uint64_t)bx * block_bytes;
 
    return &trans->base;
 }
@@ -156,8 +204,13 @@ powervr_texture_map(struct pipe_context *pctx,
 
    *transfer_out = trans;
 
-   return trans ? (uint8_t *)powervr_transfer(trans)->map + trans->offset
-                : NULL;
+   if (!trans)
+      return NULL;
+
+   if (powervr_transfer(trans)->staging)
+      return powervr_transfer(trans)->staging;
+
+   return (uint8_t *)powervr_transfer(trans)->map + trans->offset;
 }
 
 static void
@@ -165,6 +218,34 @@ powervr_transfer_unmap(struct pipe_context *pctx,
                        struct pipe_transfer *ptrans)
 {
    struct powervr_transfer *trans = powervr_transfer(ptrans);
+
+   if (trans->staging) {
+      if (trans->base.usage & PIPE_MAP_WRITE) {
+         const struct powervr_layout *layout = &trans->res->layout;
+
+         const struct pipe_box *box = &trans->base.box;
+         const unsigned block_w = layout->block_w;
+         const unsigned block_h = layout->block_h;
+
+         powervr_layout_copy_in(layout,
+                                (uint8_t *)trans->map + trans->res->cpu_offset,
+                                ptrans->level,
+                                box->z,
+                                box->x / block_w,
+                                box->y / block_h,
+                                0,
+                                DIV_ROUND_UP(box->width + box->x % block_w,
+                                             block_w),
+                                DIV_ROUND_UP(box->height + box->y % block_h,
+                                             block_h),
+                                MAX2(box->depth, 1),
+                                trans->staging,
+                                ptrans->stride,
+                                ptrans->layer_stride);
+      }
+
+      free(trans->staging);
+   }
 
    powervr_transfer_dma_sync(trans, false);
 
@@ -216,17 +297,22 @@ powervr_texture_subdata(struct pipe_context *pctx,
    struct pipe_transfer *trans;
    uint8_t *map;
    unsigned cpp = util_format_get_blocksize(pres->format);
-   unsigned row_bytes = box->width * cpp;
+   unsigned row_bytes = DIV_ROUND_UP(box->width, powervr_resource(pres)->layout.block_w) *
+                        cpp;
 
    map = powervr_texture_map(pctx, pres, level, usage | PIPE_MAP_WRITE, box,
                              &trans);
    if (!map)
       return;
 
-   for (unsigned y = 0; y < box->height; y++) {
-      memcpy(map + (uint64_t)y * trans->stride,
-             (const uint8_t *)data + (uint64_t)y * stride,
-             row_bytes);
+   for (unsigned z = 0; z < MAX2(box->depth, 1); z++) {
+      for (unsigned y = 0; y < box->height; y++) {
+         memcpy(map + (uint64_t)z * trans->layer_stride +
+                   (uint64_t)y * trans->stride,
+                (const uint8_t *)data + (uint64_t)z * layer_stride +
+                   (uint64_t)y * stride,
+                row_bytes);
+      }
    }
 
    pctx->buffer_unmap(pctx, trans);
@@ -246,7 +332,8 @@ powervr_resource_copy_region(struct pipe_context *pctx,
    struct pipe_transfer *src_trans, *dst_trans;
    uint8_t *src_map, *dst_map;
    unsigned cpp = util_format_get_blocksize(src->format);
-   unsigned row_bytes = src_box->width * cpp;
+   unsigned src_bw = powervr_resource(src)->layout.block_w;
+   unsigned row_bytes = DIV_ROUND_UP(src_box->width, src_bw) * cpp;
 
    if (util_format_get_blocksize(dst->format) != cpp)
       return;
@@ -271,7 +358,7 @@ powervr_resource_copy_region(struct pipe_context *pctx,
       return;
    }
 
-   for (unsigned z = 0; z < src_box->depth; z++) {
+   for (unsigned z = 0; z < MAX2(src_box->depth, 1); z++) {
       for (unsigned y = 0; y < src_box->height; y++) {
          memcpy(dst_map + (uint64_t)z * dst_trans->layer_stride +
                    (uint64_t)y * dst_trans->stride,

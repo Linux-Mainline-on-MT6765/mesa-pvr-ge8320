@@ -27,7 +27,22 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                         const struct pipe_resource *templat,
                         struct powervr_resource *res, uint64_t *size)
 {
-   unsigned stride, height;
+   struct powervr_screen *screen = powervr_screen(pscreen);
+   const unsigned page_size = pvr_drm_heap_page_size(
+      pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL));
+   const bool sampled =
+      templat->bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE);
+   /* Single-level 2D images can be addressed linearly (STRIDE); mipmaps,
+   * cube/array/3D storage and block-compressed sampling must be twiddled.
+   * The PBE needs the linear layout, so a texture that is both rendered to
+   * and sampled keeps using the linear layout until it needs twiddling.
+   */
+   const bool needs_twiddle =
+      sampled && (templat->target != PIPE_TEXTURE_2D ||
+                  templat->last_level > 0 || templat->depth0 > 1 ||
+                  templat->array_size > 1 ||
+                  util_format_is_compressed(templat->format));
+   const bool twiddled = needs_twiddle;
 
    if (templat->target == PIPE_BUFFER) {
       res->level[0].offset = 0;
@@ -37,12 +52,20 @@ powervr_resource_layout(struct pipe_screen *pscreen,
       return true;
    }
 
-   if (templat->target != PIPE_TEXTURE_2D)
+   if (templat->width0 == 0 || templat->height0 == 0 ||
+       templat->nr_samples > 1)
       return false;
 
-   if (templat->width0 == 0 || templat->height0 == 0 ||
-       templat->last_level != 0 || templat->depth0 != 1 ||
-       templat->array_size != 1 || templat->nr_samples > 1)
+   if (templat->target != PIPE_TEXTURE_2D &&
+       templat->target != PIPE_TEXTURE_CUBE &&
+       templat->target != PIPE_TEXTURE_CUBE_ARRAY &&
+       templat->target != PIPE_TEXTURE_2D_ARRAY &&
+       templat->target != PIPE_TEXTURE_3D)
+      return false;
+
+   if (!twiddled &&
+       (templat->target != PIPE_TEXTURE_2D || templat->last_level != 0 ||
+        templat->depth0 != 1 || templat->array_size != 1))
       return false;
 
    if (!pscreen->is_format_supported(pscreen, templat->format,
@@ -50,16 +73,26 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                                      templat->nr_samples, templat->bind))
       return false;
 
-   /* Linear only for now; keep the pitch 64-byte aligned so the buffer can
-    * be shared, reused for scanout and used directly by the PBE.
-    */
-   stride = align(util_format_get_stride(templat->format, templat->width0), 64);
-   height = templat->height0;
+   powervr_layout_init(&res->layout,
+                       templat->format,
+                       templat->width0,
+                       templat->height0,
+                       templat->depth0,
+                       templat->array_size,
+                       templat->last_level,
+                       twiddled,
+                       page_size);
 
-   res->level[0].offset = 0;
-   res->level[0].pitch = stride;
-   res->level[0].layer_stride = (uint64_t)stride * height;
-   *size = (uint64_t)stride * height;
+   *size = MAX2(res->layout.total_size, 1);
+
+   for (unsigned level = 0; level <= templat->last_level; level++) {
+      const struct powervr_mip_level *mip = &res->layout.level[level];
+
+      res->level[level].offset = mip->offset;
+      res->level[level].pitch =
+         mip->pitch ? mip->pitch : mip->width * res->layout.block_bytes;
+      res->level[level].layer_stride = res->layout.layer_stride;
+   }
 
    return true;
 }
@@ -254,6 +287,7 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    res->level[0].offset = handle->offset;
    res->level[0].pitch = handle->stride;
    res->level[0].layer_stride = (uint64_t)handle->stride * templat->height0;
+   res->cpu_offset = handle->offset;
    size = res->level[0].layer_stride;
 
    ret = pvr_drm_bo_import(screen->drm, handle->handle, &res->bo);
@@ -262,6 +296,12 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
 
    heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
    page_size = pvr_drm_heap_page_size(heap);
+
+   powervr_layout_init(&res->layout, templat->format, templat->width0,
+                       templat->height0, 1, 1, 0, false, page_size);
+   res->layout.level[0].pitch = handle->stride;
+   res->layout.layer_stride = res->level[0].layer_stride;
+   res->layout.total_size = res->level[0].layer_stride;
 
    ret = pvr_drm_vma_alloc(heap, handle->offset + size, page_size, &res->vma);
    if (ret)

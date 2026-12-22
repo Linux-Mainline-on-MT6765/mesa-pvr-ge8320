@@ -16,6 +16,12 @@ struct powervr_lower_data {
    unsigned ubo_size;
    unsigned binding_count;
    unsigned used_mask;
+
+   /* Texture units reached by the shader, split into the image and sampler
+    * banks of descriptor set 2.
+    */
+   unsigned tex_image_mask;
+   unsigned tex_sampler_mask;
 };
 
 /* GL-specific NIR preparation applied to cloned shaders before PCO. */

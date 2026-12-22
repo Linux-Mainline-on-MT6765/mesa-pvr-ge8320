@@ -44,6 +44,7 @@
 #include "powervr_fb.h"
 #include "powervr_ppp.h"
 #include "powervr_resource.h"
+#include "powervr_sampler.h"
 #include "powervr_screen.h"
 #include "powervr_shader.h"
 #include "powervr_state.h"
@@ -142,6 +143,119 @@ powervr_upload_user_data(struct powervr_context *ctx,
    }
 
    pipe_resource_reference(&releasebuf, NULL);
+
+   return true;
+}
+
+static void
+powervr_fill_image_record(uint32_t *dst, const struct powervr_sampler_view *view)
+{
+   memcpy(&dst[0], &view->words[0], sizeof(uint64_t));
+   memcpy(&dst[2], &view->words[1], sizeof(uint64_t));
+   memcpy(&dst[4], view->meta, sizeof(view->meta));
+   memcpy(&dst[8], &view->face_words[0], sizeof(uint64_t));
+   memcpy(&dst[10], &view->face_words[1], sizeof(uint64_t));
+}
+
+static void
+powervr_fill_sampler_record(uint32_t *dst,
+                           const struct powervr_sampler_state *sampler)
+{
+   memcpy(&dst[0], &sampler->words[0], sizeof(uint64_t));
+   memcpy(&dst[2], &sampler->words[1], sizeof(uint64_t));
+   memcpy(&dst[4], sampler->meta, sizeof(sampler->meta));
+   memcpy(&dst[8], &sampler->gather_words[0], sizeof(uint64_t));
+   memcpy(&dst[10], &sampler->gather_words[1], sizeof(uint64_t));
+   memcpy(&dst[12], &sampler->min_words[0], sizeof(uint64_t));
+   memcpy(&dst[14], &sampler->min_words[1], sizeof(uint64_t));
+}
+
+/* Upload the image/sampler records of descriptor set 2 and the internal point
+ * sampler, appending their DMA entries to the descriptor program arguments.
+ */
+static bool
+powervr_emit_texture_state(struct powervr_batch *batch,
+                           pco_data *data,
+                           mesa_shader_stage stage,
+                           struct pdsc_descriptor_arguments *args,
+                           unsigned *buffer)
+{
+   struct powervr_context *ctx = batch->ctx;
+   pco_descriptor_set_data *set = &data->common.desc_sets[2];
+
+   if (set->used && set->range.count) {
+      struct powervr_pool_alloc alloc;
+      const unsigned dwords = set->range.count;
+      uint32_t *map = powervr_batch_upload(batch,
+                                           &ctx->screen->general_pool,
+                                           dwords * sizeof(uint32_t),
+                                           16,
+                                           &alloc);
+      if (!map)
+         return false;
+
+      memset(map, 0, dwords * sizeof(uint32_t));
+
+      for (unsigned i = 0; i < POWERVR_MAX_TEXTURE_UNITS; i++) {
+         struct powervr_sampler_view *view;
+         unsigned offset;
+
+         if (!set->bindings[i].used)
+            continue;
+
+         view = (struct powervr_sampler_view *)ctx->sampler_views[stage][i];
+         if (!view)
+            view = (struct powervr_sampler_view *)ctx->dummy_view;
+
+         offset = set->bindings[i].range.start - set->range.start;
+         powervr_fill_image_record(map + offset, view);
+         powervr_batch_add_bo(batch,
+                              powervr_resource(view->base.texture)->bo, false);
+      }
+
+      for (unsigned j = 0; j < POWERVR_MAX_TEXTURE_UNITS; j++) {
+         struct powervr_sampler_state *sampler;
+         unsigned offset;
+
+         if (!set->bindings[POWERVR_MAX_TEXTURE_UNITS + j].used)
+            continue;
+
+         sampler =
+            (struct powervr_sampler_state *)ctx->sampler_states[stage][j];
+         if (!sampler)
+            sampler = (struct powervr_sampler_state *)ctx->dummy_sampler_state;
+
+         offset = set->bindings[POWERVR_MAX_TEXTURE_UNITS + j].range.start -
+                  set->range.start;
+         powervr_fill_sampler_record(map + offset, sampler);
+      }
+
+      args->buffer[*buffer].start = set->range.start;
+      args->buffer[*buffer].count = set->range.count;
+      args->buffer[*buffer].addr = alloc.dev_addr.addr;
+      (*buffer)++;
+   }
+
+   if (data->common.uses.point_sampler) {
+      static const uint64_t point_words[2] = {
+         0x0002240000000fffULL, 0,
+      };
+      struct powervr_pool_alloc alloc;
+      void *map = powervr_batch_upload(batch,
+                                        &ctx->screen->general_pool,
+                                        sizeof(point_words),
+                                        16,
+                                        &alloc);
+      if (!map)
+         return false;
+
+      memcpy(map, point_words, sizeof(point_words));
+
+      args->buffer[*buffer].start = data->common.point_sampler.start;
+      args->buffer[*buffer].count = data->common.point_sampler.count;
+      args->buffer[*buffer].addr = alloc.dev_addr.addr;
+      (*buffer)++;
+   }
 
    return true;
 }
@@ -448,8 +562,12 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
    pdsc_program *p = pdsc_precomp_descriptor_variant(NULL, 0);
    struct pdsc_descriptor_arguments args = { 0 };
    uint32_t shared_regs = 0;
+   unsigned buffer = 0;
+   const bool has_ubo = vs_data->common.desc_sets[0].used &&
+                        (cb->buffer || cb->user_buffer);
 
-   if (!vs_data->common.desc_sets[0].used || (!cb->buffer && !cb->user_buffer))
+   if (!has_ubo && !vs_data->common.desc_sets[2].used &&
+       !vs_data->common.uses.point_sampler)
       return false;
 
    if (!powervr_batch_pds_upload(batch, p, 0,
@@ -458,40 +576,48 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
                                  &descriptor))
       return false;
 
-   struct powervr_pool_alloc ubo_alloc;
+   if (has_ubo) {
+      struct powervr_pool_alloc ubo_alloc;
 
-   if (variant->key.vs_ubo_inline) {
-      unsigned dwords = DIV_ROUND_UP(cb->buffer_size, 4);
-      void *map = powervr_batch_upload(batch,
-                                        &ctx->screen->general_pool,
-                                        dwords * 4,
-                                        16,
-                                        &ubo_alloc);
+      if (variant->key.vs_ubo_inline) {
+         unsigned dwords = DIV_ROUND_UP(cb->buffer_size, 4);
+         void *map = powervr_batch_upload(batch,
+                                           &ctx->screen->general_pool,
+                                           dwords * 4,
+                                           16,
+                                           &ubo_alloc);
 
-      if (!map || !powervr_constant_buffer_copy(ctx, cb, map, dwords * 4))
-         return false;
-   } else {
-      void *map = powervr_batch_upload(batch,
-                                        &ctx->screen->general_pool,
-                                        16,
-                                        16,
-                                        &ubo_alloc);
-      pvr_dev_addr_t va;
-      uint32_t words[4];
+         if (!map || !powervr_constant_buffer_copy(ctx, cb, map, dwords * 4))
+            return false;
+      } else {
+         void *map = powervr_batch_upload(batch,
+                                           &ctx->screen->general_pool,
+                                           16,
+                                           16,
+                                           &ubo_alloc);
+         pvr_dev_addr_t va;
+         uint32_t words[4];
 
-      if (!map || !powervr_constant_buffer_addr(ctx, batch, cb, &va))
-         return false;
+         if (!map || !powervr_constant_buffer_addr(ctx, batch, cb, &va))
+            return false;
 
-      words[0] = (uint32_t)va.addr;
-      words[1] = (uint32_t)(va.addr >> 32);
-      words[2] = cb->buffer_size;
-      words[3] = 0;
-      memcpy(map, words, sizeof(words));
+         words[0] = (uint32_t)va.addr;
+         words[1] = (uint32_t)(va.addr >> 32);
+         words[2] = cb->buffer_size;
+         words[3] = 0;
+         memcpy(map, words, sizeof(words));
+      }
+
+      args.buffer[buffer].start = vs_data->common.desc_sets[0].range.start;
+      args.buffer[buffer].count = vs_data->common.desc_sets[0].range.count;
+      args.buffer[buffer].addr = ubo_alloc.dev_addr.addr;
+      buffer++;
    }
 
-   args.buffer[0].start = vs_data->common.desc_sets[0].range.start;
-   args.buffer[0].count = vs_data->common.desc_sets[0].range.count;
-   args.buffer[0].addr = ubo_alloc.dev_addr.addr;
+   if (!powervr_emit_texture_state(batch, vs_data, MESA_SHADER_VERTEX,
+                                    &args, &buffer))
+      return false;
+
    args.sec_shader_addr = 0;
    pdsc_patch_descriptor(p, &args, descriptor.map);
 
@@ -719,6 +845,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          args.buffer[buffer].addr = ubo_alloc.dev_addr.addr;
          buffer++;
       }
+
+      if (!powervr_emit_texture_state(batch, fs_data, MESA_SHADER_FRAGMENT,
+                                       &args, &buffer))
+         return false;
 
       /* Front-facing shared op: PCO lowers gl_FrontFacing to a select on
        * this value, so it must be uploaded whenever the sysval is read.
@@ -1024,7 +1154,11 @@ powervr_emit_draw(struct powervr_batch *batch,
 
    powervr_vdm_emit_index(&batch->vdm, &params->index);
 
-   powervr_batch_add_bo(batch, powervr_resource(batch->fb->base.cbufs[0].texture)->bo, true);
+   if (batch->fb->nr_atts) {
+      powervr_batch_add_bo(batch,
+                           powervr_resource(batch->fb->base.cbufs[0].texture)->bo,
+                           true);
+   }
 
    batch->has_draws = true;
    ok = true;
@@ -1123,7 +1257,9 @@ powervr_draw_vbo(struct pipe_context *pctx,
    if (!powervr_batch_ensure(ctx))
       return;
 
-   fs_format = powervr_fs_output_format(ctx->fb->att[0].format);
+   fs_format = ctx->fb->nr_atts
+                  ? powervr_fs_output_format(ctx->fb->att[0].format)
+                  : PIPE_FORMAT_R8G8B8A8_UNORM;
    ctx->variant_clip_halfz = clip_halfz;
 
    for (unsigned d = 0; d < num_draws; d++) {

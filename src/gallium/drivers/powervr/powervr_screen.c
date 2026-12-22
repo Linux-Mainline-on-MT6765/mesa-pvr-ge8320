@@ -21,6 +21,7 @@
 #include "util/u_screen.h"
 
 #include "common/pvr_device_info.h"
+#include "common/pvr_rogue_format.h"
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
 #include "winsys/pvr_drm.h"
@@ -133,11 +134,34 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (format == PIPE_FORMAT_NONE)
       return false;
 
-   if (target != PIPE_TEXTURE_2D)
+   const struct pvr_format *pvr_format = pvr_rogue_format(format);
+   if (!pvr_format)
       return false;
 
-   if (!powervr_format_supported(format))
-      return false;
+   if (bind & PIPE_BIND_SAMPLER_VIEW) {
+      if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW))
+         return false;
+
+      switch (target) {
+      case PIPE_TEXTURE_2D:
+      case PIPE_TEXTURE_2D_ARRAY:
+      case PIPE_TEXTURE_CUBE:
+      case PIPE_TEXTURE_CUBE_ARRAY:
+      case PIPE_TEXTURE_3D:
+         break;
+      default:
+         return false;
+      }
+   }
+
+   if (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
+               PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) {
+      /* Non-2D textures are sampling-only; the bind mask records what the
+       * resource could be used for, not what it is used for.
+       */
+      if (target == PIPE_TEXTURE_2D && !powervr_format_supported(format))
+         return false;
+   }
 
    if (bind & (PIPE_BIND_DEPTH_STENCIL |
                PIPE_BIND_SHADER_IMAGE |
@@ -200,7 +224,7 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
     */
    caps->max_instructions = 16384;
    caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 0;
+   caps->max_tex_instructions = 1024;
    caps->max_control_flow_depth = 8;
    caps->max_inputs = 16;
    caps->max_outputs = 8;
@@ -220,7 +244,7 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
    caps->max_instructions = 16384;
    caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 0;
+   caps->max_tex_instructions = 1024;
    caps->max_control_flow_depth = 8;
    caps->max_inputs = 8;
    caps->max_outputs = 1;
@@ -247,10 +271,13 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_render_targets = 1;
    caps->max_viewports = 1;
 
-   /* SIPF limit of this GPU; only linear 8-bit RGBA formats are enabled. */
+   /* SIPF limit of this GPU. */
    caps->max_texture_2d_size = 4096;
+   caps->max_texture_cube_levels = 13;
+   caps->max_texture_3d_levels = 12;
+   caps->max_texture_array_layers = 64;
 
-   /* Resources are PIPE_TEXTURE_2D only; PIPE_TEXTURE_RECT is unsupported. */
+   /* PIPE_TEXTURE_RECT is unsupported. */
    caps->npot_textures = true;
 
    caps->constant_buffer_offset_alignment = 4;

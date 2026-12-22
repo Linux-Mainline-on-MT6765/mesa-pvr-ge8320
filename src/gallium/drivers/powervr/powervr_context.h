@@ -70,6 +70,10 @@ struct powervr_context {
    struct pipe_sampler_view *
       sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
 
+   /* 1x1 fallback texture for unbound units and the matching sampler. */
+   struct pipe_sampler_view *dummy_view;
+   void *dummy_sampler_state;
+
    struct hash_table *variants;
 
    /* Whether the draw variant compiled without half-z normalization. */
