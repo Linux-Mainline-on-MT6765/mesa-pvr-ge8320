@@ -278,24 +278,48 @@ powervr_setup_descriptors(pco_data *data,
    bool inline_ubo = is_vertex ? key->vs_ubo_inline : key->fs_ubo_inline;
    unsigned size = is_vertex ? key->vs_ubo_size : key->fs_ubo_size;
 
-   if (has_ubo && data->common.desc_sets[0].used) {
-      data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+   /* Set 0 layout is fixed: binding 0 is the ordinary default-uniform UBO
+    * (inline data or one 4-dword address record) and binding 1 is the
+    * contiguous bank of 12 explicit UBO records at a 4-dword stride. One PDS
+    * DMA uploads the whole set range. bindings[i] i+1 maps to GL constant
+    * buffer slot i+1, i.e. explicit block ordinal i.
+    */
+   {
+      pco_descriptor_set_data *set = &data->common.desc_sets[0];
 
-      unsigned inline_dwords = DIV_ROUND_UP(size, 4);
-      unsigned count = inline_ubo ? inline_dwords : 4;
+      if (set->used) {
+         data->common.shareds = ALIGN_POT(data->common.shareds, 4);
 
-      data->common.desc_sets[0].range = (pco_range){
-         .start = data->common.shareds,
-         .count = count,
-      };
+         const unsigned base = data->common.shareds;
+         unsigned count = 0;
 
-      data->common.desc_sets[0].bindings[0].range = (pco_range){
-         .start = data->common.shareds,
-         .count = count,
-         .stride = inline_ubo ? 0 : 4,
-      };
+         if (set->bindings[0].used && has_ubo) {
+            unsigned inline_dwords = MAX2(DIV_ROUND_UP(size, 4), 1);
+            unsigned n = inline_ubo ? inline_dwords : 4;
 
-      data->common.shareds += count;
+            set->bindings[0].range = (pco_range){
+               .start = base,
+               .count = n,
+               .stride = inline_ubo ? 0 : 4,
+            };
+            count += n;
+         }
+
+         if (set->bindings[1].used) {
+            set->bindings[1].range = (pco_range){
+               .start = base + count,
+               .count = POWERVR_EXPLICIT_UBO_COUNT * 4,
+               .stride = 4,
+            };
+            count += POWERVR_EXPLICIT_UBO_COUNT * 4;
+         }
+
+         set->range = (pco_range){
+            .start = base,
+            .count = count,
+         };
+         data->common.shareds += count;
+      }
    }
 
    /* Descriptor set 2: [0, N) are image records and [N, 2N) sampler records.
@@ -414,10 +438,13 @@ powervr_desc_set_init(pco_data *data, bool inline_ubo)
 {
    pco_descriptor_set_data *set = &data->common.desc_sets[0];
 
-   set->binding_count = 1;
-   set->bindings = rzalloc_array(NULL, pco_binding_data, 1);
+   set->binding_count = POWERVR_UBO_BINDING_COUNT;
+   set->bindings =
+      rzalloc_array(NULL, pco_binding_data, set->binding_count);
    set->bindings[0].is_inline_ubo = inline_ubo;
    set->bindings[0].is_img_smp = false;
+   set->bindings[1].is_inline_ubo = false;
+   set->bindings[1].is_img_smp = false;
 }
 
 /* Set 2 reserves separate image and sampler banks for every stage. The
@@ -494,7 +521,7 @@ powervr_program_compile(struct powervr_context *ctx,
       vs_lower = (struct powervr_lower_data){
          .ubo_inline = key->vs_ubo_inline,
          .ubo_size = key->vs_ubo_size,
-         .binding_count = key->vs_has_ubo ? 1 : 0,
+         .binding_count = POWERVR_UBO_BINDING_COUNT,
       };
    }
 
@@ -530,7 +557,7 @@ powervr_program_compile(struct powervr_context *ctx,
       fs_lower = (struct powervr_lower_data){
          .ubo_inline = key->fs_ubo_inline,
          .ubo_size = key->fs_ubo_size,
-         .binding_count = key->fs_has_ubo ? 1 : 0,
+         .binding_count = POWERVR_UBO_BINDING_COUNT,
       };
    }
 

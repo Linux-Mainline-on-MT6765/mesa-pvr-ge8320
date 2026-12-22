@@ -242,7 +242,8 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_inputs = 16;
    caps->max_outputs = 8;
    caps->max_const_buffer0_size = 4096;
-   caps->max_const_buffers = 1;
+   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
+   caps->max_const_buffers = 13;
    caps->max_temps = 64;
 
    /* ES2 requires at least one texture image unit in every stage even when
@@ -263,7 +264,8 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_inputs = 8;
    caps->max_outputs = 1;
    caps->max_const_buffer0_size = 4096;
-   caps->max_const_buffers = 1;
+   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
+   caps->max_const_buffers = 13;
    caps->max_temps = 64;
 
    caps->max_texture_samplers = 16;
@@ -302,6 +304,11 @@ powervr_init_caps(struct powervr_screen *screen)
 
    caps->constant_buffer_offset_alignment = 4;
    caps->shader_buffer_offset_alignment = 4;
+
+   /* Explicit uniform blocks are addressed through per-block records, so
+    * each one can be larger than the inline default block.
+    */
+   caps->max_constant_buffer_size = 16384;
 
    /* No native Y-flip/format-converting blits yet; keep the state tracker on
     * direct transfer paths instead of silently dropping its blits.

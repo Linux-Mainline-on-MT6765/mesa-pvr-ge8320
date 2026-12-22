@@ -233,6 +233,8 @@ powervr_emit_texture_state(struct powervr_batch *batch,
          powervr_fill_sampler_record(map + offset, sampler);
       }
 
+      if (*buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
+         return false;
       args->buffer[*buffer].start = set->range.start;
       args->buffer[*buffer].count = set->range.count;
       args->buffer[*buffer].addr = alloc.dev_addr.addr;
@@ -254,6 +256,8 @@ powervr_emit_texture_state(struct powervr_batch *batch,
 
       memcpy(map, point_words, sizeof(point_words));
 
+      if (*buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
+         return false;
       args->buffer[*buffer].start = data->common.point_sampler.start;
       args->buffer[*buffer].count = data->common.point_sampler.count;
       args->buffer[*buffer].addr = alloc.dev_addr.addr;
@@ -320,6 +324,120 @@ powervr_constant_buffer_addr(struct powervr_context *ctx,
    *addr_out = PVR_DEV_ADDR_OFFSET(powervr_resource(cb->buffer)->dev_addr,
                                    cb->buffer_offset);
    return true;
+}
+
+/* Append one descriptor DMA span. The descriptor program has a fixed number
+ * of DOUTD entries; every append is bounds-checked so a larger bank can never
+ * run into the following argument fields.
+ */
+static bool
+powervr_emit_desc_buffer(struct pdsc_descriptor_arguments *args,
+                         unsigned *buffer,
+                         uint32_t start,
+                         uint32_t count,
+                         uint64_t addr)
+{
+   if (!count)
+      return true;
+
+   if (*buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS) {
+      assert(!"descriptor DMA span overflow");
+      return false;
+   }
+
+   args->buffer[*buffer].start = start;
+   args->buffer[*buffer].count = count;
+   args->buffer[*buffer].addr = addr;
+   (*buffer)++;
+
+   return true;
+}
+
+/* Upload the set-0 register bank: the ordinary UBO0 (inline data or one
+ * address record) followed by the 12 explicit UBO records at a 4-dword
+ * stride. A single DMA span copies the whole set range in shared-register
+ * order. Explicit records are {addr_lo, addr_hi, size_B, dyn_offset_B}.
+ */
+static bool
+powervr_emit_desc_set0(struct powervr_batch *batch,
+                       struct powervr_variant *variant,
+                       mesa_shader_stage stage,
+                       bool inline_ubo,
+                       struct pdsc_descriptor_arguments *args,
+                       unsigned *buffer)
+{
+   struct powervr_context *ctx = batch->ctx;
+   struct powervr_screen *screen = ctx->screen;
+   pco_descriptor_set_data *set =
+      stage == MESA_SHADER_VERTEX
+         ? &variant->vs_data.common.desc_sets[0]
+         : &variant->fs_data.common.desc_sets[0];
+   struct pipe_constant_buffer *cbs = ctx->stage[stage].const_bufs;
+   struct powervr_pool_alloc alloc;
+   uint32_t *map;
+   unsigned pos = 0;
+
+   if (!set->used || !set->range.count)
+      return true;
+
+   map = powervr_batch_upload(batch, &screen->general_pool,
+                              set->range.count * 4, 16, &alloc);
+   if (!map)
+      return false;
+
+   /* Unbound records must never hand the shader an uninitialized address. */
+   memset(map, 0, set->range.count * 4);
+
+   if (set->bindings[0].range.count) {
+      const struct pipe_constant_buffer *cb = &cbs[0];
+      const unsigned count = set->bindings[0].range.count;
+
+      if (!inline_ubo) {
+         if (cb->buffer || cb->user_buffer) {
+            pvr_dev_addr_t va;
+
+            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va))
+               return false;
+
+            map[0] = (uint32_t)va.addr;
+            map[1] = (uint32_t)(va.addr >> 32);
+            map[2] = cb->buffer_size;
+            map[3] = 0;
+         }
+      } else if ((cb->buffer || cb->user_buffer) &&
+                 !powervr_constant_buffer_copy(ctx, cb, map, count * 4)) {
+         return false;
+      }
+
+      pos += count;
+   }
+
+   if (set->bindings[1].range.count) {
+      assert(set->bindings[1].range.count == POWERVR_EXPLICIT_UBO_COUNT * 4);
+
+      for (unsigned i = 0; i < POWERVR_EXPLICIT_UBO_COUNT; i++) {
+         const struct pipe_constant_buffer *cb = &cbs[1 + i];
+
+         if (cb->buffer || cb->user_buffer) {
+            pvr_dev_addr_t va;
+
+            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va))
+               return false;
+
+            map[pos + 0] = (uint32_t)va.addr;
+            map[pos + 1] = (uint32_t)(va.addr >> 32);
+            map[pos + 2] = cb->buffer_size;
+            map[pos + 3] = 0;
+         }
+
+         pos += 4;
+      }
+   }
+
+   assert(pos == set->range.count);
+
+   return powervr_emit_desc_buffer(args, buffer, set->range.start,
+                                   set->range.count, alloc.dev_addr.addr);
 }
 
 static bool
@@ -558,18 +676,16 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
                            uint32_t *state2_out)
 {
    struct powervr_context *ctx = batch->ctx;
-   struct pipe_constant_buffer *cb =
-      &ctx->stage[MESA_SHADER_VERTEX].const_bufs[0];
    pco_data *vs_data = &variant->vs_data;
    struct powervr_pds_upload descriptor;
    pdsc_program *p = pdsc_precomp_descriptor_variant(NULL, 0);
    struct pdsc_descriptor_arguments args = { 0 };
    uint32_t shared_regs = 0;
    unsigned buffer = 0;
-   const bool has_ubo = vs_data->common.desc_sets[0].used &&
-                        (cb->buffer || cb->user_buffer);
+   const bool has_desc0 = vs_data->common.desc_sets[0].used &&
+                          vs_data->common.desc_sets[0].range.count;
 
-   if (!has_ubo && !vs_data->common.desc_sets[2].used &&
+   if (!has_desc0 && !vs_data->common.desc_sets[2].used &&
        !vs_data->common.uses.point_sampler) {
       ralloc_free(p);
       return false;
@@ -583,46 +699,10 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
       return false;
    }
 
-   if (has_ubo) {
-      struct powervr_pool_alloc ubo_alloc;
-
-      if (variant->key.vs_ubo_inline) {
-         unsigned dwords = DIV_ROUND_UP(cb->buffer_size, 4);
-         void *map = powervr_batch_upload(batch,
-                                           &ctx->screen->general_pool,
-                                           dwords * 4,
-                                           16,
-                                           &ubo_alloc);
-
-         if (!map || !powervr_constant_buffer_copy(ctx, cb, map, dwords * 4)) {
-            ralloc_free(p);
-            return false;
-         }
-      } else {
-         void *map = powervr_batch_upload(batch,
-                                           &ctx->screen->general_pool,
-                                           16,
-                                           16,
-                                           &ubo_alloc);
-         pvr_dev_addr_t va;
-         uint32_t words[4];
-
-         if (!map || !powervr_constant_buffer_addr(ctx, batch, cb, &va)) {
-            ralloc_free(p);
-            return false;
-         }
-
-         words[0] = (uint32_t)va.addr;
-         words[1] = (uint32_t)(va.addr >> 32);
-         words[2] = cb->buffer_size;
-         words[3] = 0;
-         memcpy(map, words, sizeof(words));
-      }
-
-      args.buffer[buffer].start = vs_data->common.desc_sets[0].range.start;
-      args.buffer[buffer].count = vs_data->common.desc_sets[0].range.count;
-      args.buffer[buffer].addr = ubo_alloc.dev_addr.addr;
-      buffer++;
+   if (!powervr_emit_desc_set0(batch, variant, MESA_SHADER_VERTEX,
+                                variant->key.vs_ubo_inline, &args, &buffer)) {
+      ralloc_free(p);
+      return false;
    }
 
    if (!powervr_emit_texture_state(batch, vs_data, MESA_SHADER_VERTEX,
@@ -815,66 +895,20 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
 
          memcpy(map, &fs_meta, sizeof(fs_meta));
 
-         args.buffer[buffer].start = fs_data->fs.meta.start;
-         args.buffer[buffer].count = fs_data->fs.meta.count;
-         args.buffer[buffer].addr = meta_alloc.dev_addr.addr;
-         buffer++;
+         if (!powervr_emit_desc_buffer(&args, &buffer,
+                                        fs_data->fs.meta.start,
+                                        fs_data->fs.meta.count,
+                                        meta_alloc.dev_addr.addr)) {
+            ralloc_free(p);
+            return false;
+         }
       }
 
-      if (fs_data->common.desc_sets[0].used &&
-          (ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0].buffer ||
-           ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0].user_buffer)) {
-         struct pipe_constant_buffer *cb =
-            &ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0];
-         pco_descriptor_set_data *set = &fs_data->common.desc_sets[0];
-         struct powervr_pool_alloc ubo_alloc;
-
-         if (variant->key.fs_ubo_inline) {
-            unsigned dwords = DIV_ROUND_UP(cb->buffer_size, 4);
-            void *map = powervr_batch_upload(batch,
-                                              &screen->general_pool,
-                                              dwords * 4,
-                                              16,
-                                              &ubo_alloc);
-            if (!map) {
-               ralloc_free(p);
-               return false;
-            }
-
-            if (!powervr_constant_buffer_copy(ctx, cb, map, dwords * 4)) {
-               ralloc_free(p);
-               return false;
-            }
-         } else {
-            void *map = powervr_batch_upload(batch,
-                                              &screen->general_pool,
-                                              16,
-                                              16,
-                                              &ubo_alloc);
-            pvr_dev_addr_t va;
-            uint32_t words[4];
-
-            if (!map) {
-               ralloc_free(p);
-               return false;
-            }
-
-            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va)) {
-               ralloc_free(p);
-               return false;
-            }
-
-            words[0] = (uint32_t)va.addr;
-            words[1] = (uint32_t)(va.addr >> 32);
-            words[2] = cb->buffer_size;
-            words[3] = 0;
-            memcpy(map, words, sizeof(words));
-         }
-
-         args.buffer[buffer].start = set->range.start;
-         args.buffer[buffer].count = set->range.count;
-         args.buffer[buffer].addr = ubo_alloc.dev_addr.addr;
-         buffer++;
+      if (!powervr_emit_desc_set0(batch, variant, MESA_SHADER_FRAGMENT,
+                                   variant->key.fs_ubo_inline,
+                                   &args, &buffer)) {
+         ralloc_free(p);
+         return false;
       }
 
       if (!powervr_emit_texture_state(batch, fs_data, MESA_SHADER_FRAGMENT,
@@ -906,10 +940,13 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                packed[idx++] = ctx->blend_color.color[i];
          }
 
-         args.buffer[buffer].start = fs_data->fs.blend_consts.start;
-         args.buffer[buffer].count = count;
-         args.buffer[buffer].addr = blend_alloc.dev_addr.addr;
-         buffer++;
+         if (!powervr_emit_desc_buffer(&args, &buffer,
+                                        fs_data->fs.blend_consts.start,
+                                        count,
+                                        blend_alloc.dev_addr.addr)) {
+            ralloc_free(p);
+            return false;
+         }
       }
 
       /* Front-facing shared op: PCO lowers gl_FrontFacing to a select on
@@ -929,12 +966,14 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
 
          memcpy(map, &ff_op, sizeof(ff_op));
 
-         args.buffer[buffer].start =
-            fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start;
-         args.buffer[buffer].count =
-            fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count;
-         args.buffer[buffer].addr = ff_alloc.dev_addr.addr;
-         buffer++;
+         if (!powervr_emit_desc_buffer(
+                &args, &buffer,
+                fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start,
+                fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count,
+                ff_alloc.dev_addr.addr)) {
+            ralloc_free(p);
+            return false;
+         }
       }
 
       args.sec_shader_addr = 0;

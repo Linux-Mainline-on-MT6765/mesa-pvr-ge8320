@@ -36,7 +36,8 @@ powervr_lower_load_ubo(nir_builder *b,
 {
    struct powervr_lower_data *lower = cb_data;
    nir_def *desc;
-   unsigned binding = 0;
+   nir_def *elem;
+   unsigned binding;
 
    if (intr->intrinsic != nir_intrinsic_load_ubo &&
        intr->intrinsic != nir_intrinsic_load_ubo_vec4)
@@ -44,12 +45,6 @@ powervr_lower_load_ubo(nir_builder *b,
 
    if (lower->binding_count == 0)
       return false;
-
-   if (nir_src_is_const(intr->src[0]))
-      binding = nir_src_as_uint(intr->src[0]);
-
-   if (binding >= lower->binding_count)
-      binding = 0;
 
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -73,13 +68,34 @@ powervr_lower_load_ubo(nir_builder *b,
       nir_intrinsic_set_align(intr, MAX2(intr->def.bit_size / 8, 1), 0);
    }
 
+   /* Source 0 is the Gallium constant buffer slot: slot 0 is the ordinary
+    * default-uniform block, slots 1..12 are explicit uniform blocks in
+    * linked block order. Slot 0 stays on binding 0; an explicit slot i+1
+    * addresses element i of the binding-1 record bank. A dynamic block
+    * index only spans explicit blocks, so lane 1 carries slot - 1.
+    */
+   if (nir_src_is_const(intr->src[0])) {
+      unsigned slot = nir_src_as_uint(intr->src[0]);
+
+      if (slot == 0) {
+         binding = 0;
+         elem = nir_imm_int(b, 0);
+      } else {
+         binding = 1;
+         elem = nir_imm_int(b, slot - 1);
+      }
+   } else {
+      binding = 1;
+      elem = nir_iadd_imm(b, intr->src[0].ssa, -1);
+   }
+
    /* PCO expects {packed descriptor, element}. The buffer byte offset stays
     * in source 1 and is added by the translator.
     */
    desc = nir_vec2(b,
                    nir_imm_int(b, powervr_pack_desc(POWERVR_DESC_SET_UBO,
                                                    binding)),
-                   nir_imm_int(b, 0));
+                   elem);
    nir_src_rewrite(&intr->src[0], desc);
 
    lower->used_mask |= 1u << binding;

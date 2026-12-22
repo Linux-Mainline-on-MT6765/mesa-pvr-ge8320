@@ -24,6 +24,13 @@ struct powervr_screen;
 /* Keep small default-uniform blocks in shared registers. */
 #define POWERVR_UBO_INLINE_MAX_BYTES 256
 
+/* Set-0 descriptor layout: binding 0 = ordinary default-uniform UBO,
+ * binding 1 = 12 explicit UBO address records (GL constant buffer slots
+ * 1..12) at a 4-dword stride.
+ */
+#define POWERVR_UBO_BINDING_COUNT 2
+#define POWERVR_EXPLICIT_UBO_COUNT 12
+
 struct powervr_shader_state {
    struct pipe_shader_state base;
 
