@@ -172,11 +172,12 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    }
 
    if (bind & PIPE_BIND_SHADER_IMAGE) {
-      /* Storage images are read and written through the TPU, so the format
-       * only needs a texture descriptor. Multisampled storage images are not
-       * part of GLES 3.1.
+      /* Storage images are read and written through the TPU. Require a format
+       * the shared table marks as image-capable: that excludes depth/stencil
+       * and compressed formats, which have no writable image encoding.
+       * Multisampled storage images are not part of GLES 3.1.
        */
-      if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW) || sample_count > 1)
+      if (!(pvr_format->bind & PVR_BIND_STORAGE_IMAGE) || sample_count > 1)
          return false;
 
       switch (target) {

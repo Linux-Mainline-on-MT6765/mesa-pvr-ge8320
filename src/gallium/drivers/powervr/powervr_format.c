@@ -294,6 +294,7 @@ powervr_format_is_renderable(enum pipe_format format)
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    /* Integer 32-bit targets: the PBE accumulator has UINT32/SINT32
     * elements and the EOT source format follows the RT format, so these

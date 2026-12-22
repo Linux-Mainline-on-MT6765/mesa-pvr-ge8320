@@ -28,6 +28,7 @@
 
 #include "csbgen/rogue/pds.h"
 #include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/texstate.h"
 #include "csbgen/rogue/vdm.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pco/pco_data.h"
@@ -169,6 +170,27 @@ powervr_fill_sampler_record(uint32_t *dst,
    memcpy(&dst[14], &sampler->min_words[1], sizeof(uint64_t));
 }
 
+/* Pack the internal point sampler used for texelFetch and image load/store.
+ * The TPU still applies its address modes to integer coordinates, so clamp
+ * to border with a zero LOD bias and point filtering. Generate the words
+ * instead of copying a raw literal so a field rename cannot silently drift.
+ */
+static void
+powervr_pack_point_sampler(uint32_t *dst)
+{
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0 = { 0 };
+   struct ROGUE_TEXSTATE_SAMPLER_WORD1 word1 = { 0 };
+
+   word0.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+   word0.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+   word0.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+   word0.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
+   word0.maxlod = ROGUE_TEXSTATE_CLAMP_MAX;
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&dst[0], &word0);
+   ROGUE_TEXSTATE_SAMPLER_WORD1_pack(&dst[2], &word1);
+}
+
 /* Upload the image/sampler records of descriptor set 2 and the internal point
  * sampler, appending their DMA entries to the descriptor program arguments.
  */
@@ -243,15 +265,17 @@ powervr_emit_texture_state(struct powervr_batch *batch,
    }
 
    if (data->common.uses.point_sampler) {
-      static const uint64_t point_words[2] = {
-         0x0002240000000fffULL, 0,
-      };
+      uint32_t point_words[ROGUE_NUM_TEXSTATE_DWORDS];
       struct powervr_pool_alloc alloc;
-      void *map = powervr_batch_upload(batch,
-                                        &ctx->screen->general_pool,
-                                        sizeof(point_words),
-                                        16,
-                                        &alloc);
+      void *map;
+
+      powervr_pack_point_sampler(point_words);
+
+      map = powervr_batch_upload(batch,
+                                 &ctx->screen->general_pool,
+                                 sizeof(point_words),
+                                 16,
+                                 &alloc);
       if (!map)
          return false;
 
