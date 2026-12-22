@@ -419,6 +419,26 @@ powervr_tex_format_tex_type(enum pipe_texture_target target,
    }
 }
 
+/* A stencil-aspect sampler view aliases a packed depth/stencil resource.
+ * Only the matching packed depth format is valid: the TPU format extracts the
+ * stencil byte, and the address pitch comes from the resource layout.
+ */
+static bool
+powervr_is_stencil_view(enum pipe_format view_format,
+                        enum pipe_format resource_format)
+{
+   switch (view_format) {
+   case PIPE_FORMAT_X24S8_UINT:
+      return resource_format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   case PIPE_FORMAT_X32_S8X24_UINT:
+      return resource_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   case PIPE_FORMAT_S8_UINT:
+      return resource_format == PIPE_FORMAT_S8_UINT;
+   default:
+      return false;
+   }
+}
+
 bool
 powervr_pack_image_view(struct powervr_sampler_view *view,
                         struct pipe_resource *texture,
@@ -433,7 +453,15 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
    const bool twiddled = layout->twiddled;
    const bool is_cube = texture->target == PIPE_TEXTURE_CUBE ||
                         texture->target == PIPE_TEXTURE_CUBE_ARRAY;
+   const bool is_stencil =
+      powervr_is_stencil_view(format, texture->format);
    enum ROGUE_TEXSTATE_TEXTYPE textype;
+
+   if ((format == PIPE_FORMAT_X24S8_UINT ||
+        format == PIPE_FORMAT_X32_S8X24_UINT ||
+        format == PIPE_FORMAT_S8_UINT) &&
+       !is_stencil)
+      return false;
 
    /* This initializes textype and must run in every build: with NDEBUG an
     * assert() would leave the descriptor field indeterminate.
@@ -473,8 +501,31 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
 
       for (unsigned i = 0; i < 4; i++) {
          const unsigned char swz = view_swz[i];
-         const unsigned char composed =
-            swz <= PIPE_SWIZZLE_W ? desc->swizzle[swz] : swz;
+         unsigned char composed;
+
+         if (is_stencil) {
+            /* The TPU presents the stencil byte as the logical texel
+             * (s,0,0,1). Apply the GL swizzle to that logical result once;
+             * composing it with the packed format's byte swizzle again
+             * would turn a requested zero into the stencil channel.
+             */
+            switch (swz) {
+            case PIPE_SWIZZLE_X:
+               composed = PIPE_SWIZZLE_X;
+               break;
+            case PIPE_SWIZZLE_1:
+               composed = PIPE_SWIZZLE_1;
+               break;
+            case PIPE_SWIZZLE_W:
+               composed = PIPE_SWIZZLE_1;
+               break;
+            default:
+               composed = PIPE_SWIZZLE_0;
+               break;
+            }
+         } else {
+            composed = swz <= PIPE_SWIZZLE_W ? desc->swizzle[swz] : swz;
+         }
 
          switch (i) {
          case 0:

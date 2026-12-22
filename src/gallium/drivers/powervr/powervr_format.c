@@ -152,6 +152,27 @@ static const struct pvr_format powervr_x8_formats[] = {
 
 #undef X8_FORMAT
 
+/* Stencil-aspect sampler views of a packed depth/stencil resource. These are
+ * sampling-only aliases: ST asks for them when GL_DEPTH_STENCIL_TEXTURE_MODE
+ * selects the stencil aspect, and the TPU needs the stencil-only format
+ * instead of the combined one. The matching depth formats are validated in
+ * powervr_pack_image_view().
+ */
+static const struct pvr_format powervr_stencil_formats[] = {
+   [PIPE_FORMAT_X24S8_UINT] = {
+      .tex_format = ROGUE_TEXSTATE_FORMAT_U8X24,
+      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .bind = PVR_BIND_SAMPLER_VIEW,
+   },
+   [PIPE_FORMAT_X32_S8X24_UINT] = {
+      .tex_format = ROGUE_TEXSTATE_FORMAT_X24G8X32,
+      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .bind = PVR_BIND_SAMPLER_VIEW,
+   },
+};
+
 const struct pvr_format *
 powervr_rogue_format(enum pipe_format format)
 {
@@ -163,6 +184,10 @@ powervr_rogue_format(enum pipe_format format)
    if (format < ARRAY_SIZE(powervr_x8_formats) &&
        powervr_x8_formats[format].bind)
       return &powervr_x8_formats[format];
+
+   if (format < ARRAY_SIZE(powervr_stencil_formats) &&
+       powervr_stencil_formats[format].bind)
+      return &powervr_stencil_formats[format];
 
    return pvr_rogue_format(format);
 }
