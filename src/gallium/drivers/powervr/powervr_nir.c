@@ -266,6 +266,34 @@ bool powervr_lower_nir_resources(nir_shader *nir,
    return true;
 }
 
+/* GL exposes gl_FrontFacing as a builtin input variable at VARYING_SLOT_FACE,
+ * which is not an interpolated coefficient: it comes from the ISP face
+ * registers. Turn the reads into load_front_face so PCO can lower them to the
+ * face_ccw special register and the front-face-op select.
+ */
+static bool
+powervr_lower_face_input(nir_builder *b, nir_intrinsic_instr *intr,
+                         UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref)
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || var->data.mode != nir_var_shader_in ||
+       var->data.location != VARYING_SLOT_FACE)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *front = nir_b2i32(b, nir_load_front_face(b, 1));
+   nir_def_rewrite_uses(&intr->def, front);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 void powervr_nir_prepare(nir_shader *vs, nir_shader *fs, bool clip_halfz)
 {
    if (vs && !clip_halfz)
@@ -321,6 +349,13 @@ void powervr_nir_prepare(nir_shader *vs, nir_shader *fs, bool clip_halfz)
    }
 
    if (fs) {
+      if (nir_shader_intrinsics_pass(fs, powervr_lower_face_input,
+                                     nir_metadata_control_flow, NULL)) {
+         fs->info.inputs_read &= ~VARYING_BIT_FACE;
+         BITSET_SET(fs->info.system_values_read, SYSTEM_VALUE_FRONT_FACE);
+         nir_remove_dead_variables(fs, nir_var_shader_in, NULL);
+      }
+
       NIR_PASS(_, fs, nir_lower_fragcolor, 1);
 
       /* PCO addresses fragment color outputs by semantic location, not by a

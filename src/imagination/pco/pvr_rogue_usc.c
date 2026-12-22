@@ -164,6 +164,7 @@ bool pvr_rogue_uscgen_background_clear(
 bool pvr_rogue_uscgen_background_load(
    pco_ctx *ctx,
    enum pipe_format format,
+   unsigned output_dwords,
    struct pvr_rogue_usc_binary *const binary_out)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -180,7 +181,7 @@ bool pvr_rogue_uscgen_background_load(
    data.fs.output_formats[FRAG_RESULT_DATA0] = format;
    data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
       .start = 0,
-      .count = 1,
+      .count = MAX2(output_dwords, 1),
    };
 
    nir_create_variable_with_location(b.shader,

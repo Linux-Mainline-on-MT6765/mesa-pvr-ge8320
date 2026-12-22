@@ -61,6 +61,7 @@ bool pvr_rogue_uscgen_background_clear(pco_ctx *ctx,
  */
 bool pvr_rogue_uscgen_background_load(pco_ctx *ctx,
                                      enum pipe_format format,
+                                     unsigned output_dwords,
                                      struct pvr_rogue_usc_binary *binary_out);
 
 /* One render target for the explicit clear draw. */
