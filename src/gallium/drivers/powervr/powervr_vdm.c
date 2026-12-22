@@ -417,7 +417,17 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_ISP_BGOBJVALS_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_AA, value) {
-      value.mode = ROGUE_CR_ISP_AA_MODE_TYPE_AA_NONE;
+      switch (params->samples) {
+      case 2:
+         value.mode = ROGUE_CR_ISP_AA_MODE_TYPE_AA_2X;
+         break;
+      case 4:
+         value.mode = ROGUE_CR_ISP_AA_MODE_TYPE_AA_4X;
+         break;
+      default:
+         value.mode = ROGUE_CR_ISP_AA_MODE_TYPE_AA_NONE;
+         break;
+      }
    }
    stream_ptr += ROGUE_CR_ISP_AA_length;
 

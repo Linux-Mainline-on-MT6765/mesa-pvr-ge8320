@@ -12,8 +12,10 @@
 
 #include <xf86drm.h>
 
+#include "util/bitpack_helpers.h"
 #include "util/bitscan.h"
 #include "util/format/format_utils.h"
+#include "util/half_float.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
@@ -36,6 +38,7 @@
 #include "csbgen/rogue/texstate.h"
 #include "csbgen/rogue/vdm.h"
 #include "hwdef/rogue_hw_defs.h"
+#include "hwdef/rogue_hw_utils.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_precomp_programs.h"
 #include "pdsc/programs/pdsc_coeff.h"
@@ -51,6 +54,7 @@
 
 #include "powervr_context.h"
 #include "powervr_fb.h"
+#include "powervr_format.h"
 #include "powervr_fence.h"
 #include "powervr_ppp.h"
 #include "powervr_resource.h"
@@ -73,24 +77,85 @@ void powervr_get_hw_clear_color(enum pipe_format format,
                                uint32_t packed_out[4])
 {
    const enum pvr_pbe_accum_format accum =
-      pvr_rogue_format_pbe_accum_format(format);
-
-   memset(packed_out, 0, 4 * sizeof(packed_out[0]));
+      powervr_format_pbe_accum_format(format);
+   union {
+      uint32_t u32[4];
+      int32_t i32[4];
+      uint16_t u16[8];
+      int16_t i16[8];
+      uint8_t u8[16];
+      int8_t i8[16];
+   } packed = { 0 };
 
    switch (accum) {
    case PVR_PBE_ACCUM_FORMAT_U8:
-   case PVR_PBE_ACCUM_FORMAT_UINT8: {
-      uint8_t *bytes = (uint8_t *)packed_out;
-
       for (unsigned i = 0; i < 4; i++)
-         bytes[i] = _mesa_float_to_unorm(color->f[i], 8);
+         packed.u8[i] = _mesa_float_to_unorm(color->f[i], 8);
+      break;
+   case PVR_PBE_ACCUM_FORMAT_S8:
+      for (unsigned i = 0; i < 4; i++)
+         packed.i8[i] = _mesa_float_to_snorm(color->f[i], 8);
+      break;
+   case PVR_PBE_ACCUM_FORMAT_UINT8:
+      for (unsigned i = 0; i < 4; i++)
+         packed.u8[i] = color->ui[i];
+      break;
+   case PVR_PBE_ACCUM_FORMAT_SINT8:
+      for (unsigned i = 0; i < 4; i++)
+         packed.i8[i] = color->i[i];
+      break;
+
+   case PVR_PBE_ACCUM_FORMAT_U16:
+      for (unsigned i = 0; i < 4; i++)
+         packed.u16[i] = _mesa_float_to_unorm(color->f[i], 16);
+      break;
+   case PVR_PBE_ACCUM_FORMAT_S16:
+      for (unsigned i = 0; i < 4; i++)
+         packed.i16[i] = _mesa_float_to_snorm(color->f[i], 16);
+      break;
+   case PVR_PBE_ACCUM_FORMAT_F16:
+      for (unsigned i = 0; i < 4; i++)
+         packed.u16[i] = _mesa_float_to_half(color->f[i]);
+      break;
+   case PVR_PBE_ACCUM_FORMAT_UINT16:
+      for (unsigned i = 0; i < 4; i++)
+         packed.u16[i] = color->ui[i];
+      break;
+   case PVR_PBE_ACCUM_FORMAT_SINT16:
+      for (unsigned i = 0; i < 4; i++)
+         packed.i16[i] = color->i[i];
+      break;
+
+   case PVR_PBE_ACCUM_FORMAT_U1010102: {
+      const uint32_t *v = color->ui;
+      uint32_t p = util_bitpack_uint(v[3] & BITSET_MASK(2), 30, 31);
+
+      p |= util_bitpack_uint(v[0] & BITSET_MASK(10), 20, 29);
+      p |= util_bitpack_uint(v[1] & BITSET_MASK(10), 10, 19);
+      p |= util_bitpack_uint(v[2] & BITSET_MASK(10), 0, 9);
+      packed.u32[0] = p;
       break;
    }
+
+   case PVR_PBE_ACCUM_FORMAT_F32:
+      for (unsigned i = 0; i < 4; i++)
+         packed.u32[i] = fui(color->f[i]);
+      break;
+   case PVR_PBE_ACCUM_FORMAT_UINT32:
+      for (unsigned i = 0; i < 4; i++)
+         packed.u32[i] = color->ui[i];
+      break;
+   case PVR_PBE_ACCUM_FORMAT_SINT32:
+      for (unsigned i = 0; i < 4; i++)
+         packed.i32[i] = color->i[i];
+      break;
 
    default:
-      /* Only 8-bit UNORM color targets are supported in M1. */
+      /* No PBE representation: keep a defined zero value. */
       break;
    }
+
+   memcpy(packed_out, packed.u32, 4 * sizeof(packed.u32[0]));
 }
 
 bool powervr_batch_add_upload(struct powervr_batch *batch,
@@ -332,20 +397,61 @@ bool powervr_batch_clear(struct powervr_batch *batch,
    batch->has_clear = true;
    batch->has_color_writes = true;
    batch->color_initialized = true;
+   batch->rt_store_mask |= 1u;
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
 }
 
+/* USC output buffer packing for the PBE source. Mirrors the shared Vulkan
+ * helper, based on the pipe format description.
+ */
+static bool
+powervr_format_has_32bit_component(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+
+   for (unsigned i = 0; i < 4; i++) {
+      if (desc->channel[i].size >= 32)
+         return true;
+   }
+
+   return false;
+}
+
+static uint32_t
+powervr_pbe_source_format(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   const unsigned chan_0_width = desc->channel[0].size;
+
+   if (powervr_format_has_32bit_component(format) ||
+       util_format_is_pure_integer(format))
+      return ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
+   if (util_format_is_float(format))
+      return ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
+   if (util_format_is_srgb(format))
+      return ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
+   if (chan_0_width > 16)
+      return ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
+   if (chan_0_width > 8)
+      return ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
+
+   return ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
+}
+
 static void
-powervr_get_pbe_surf_params(const struct powervr_framebuffer_state *fb,
+powervr_get_pbe_surf_params(const struct powervr_attachment *att,
+                            const struct pipe_framebuffer_state *base,
                             struct pvr_rogue_pbe_surf_params *surf,
                             struct pvr_rogue_pbe_render_params *render,
-                            enum pipe_format fs_output_format)
+                            enum pipe_format fs_output_format,
+                            unsigned mrt_index)
 {
-   const struct powervr_attachment *att = &fb->att[0];
+   const enum pipe_format format = powervr_fs_output_format(att->format);
    const struct util_format_description *desc =
       util_format_description(att->format);
+   const bool is_srgb = util_format_is_srgb(att->format);
 
    *surf = (struct pvr_rogue_pbe_surf_params){
       .addr = att->addr.addr,
@@ -359,24 +465,25 @@ powervr_get_pbe_surf_params(const struct powervr_framebuffer_state *fb,
          desc->swizzle[2],
          att->is_x8 ? PIPE_SWIZZLE_1 : desc->swizzle[3],
       },
-      .pbe_packmode = ROGUE_PBESTATE_PACKMODE_U8U8U8U8,
-      .source_format = ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL,
+      .pbe_packmode = powervr_format_pbe_packmode(format),
+      .source_format = powervr_pbe_source_format(format),
       .mem_layout = att->twiddled ? PVR_ROGUE_MEMLAYOUT_TWIDDLED
                                  : PVR_ROGUE_MEMLAYOUT_LINEAR,
       .down_scale = 0,
       .nr_components = util_format_get_nr_components(att->format),
-      .is_normalized = true,
-      .gamma = PVR_ROGUE_PBE_GAMMA_NONE,
+      .is_normalized = !util_format_is_pure_integer(att->format),
+      .gamma = is_srgb ? PVR_ROGUE_PBE_GAMMA_ENABLED
+                       : PVR_ROGUE_PBE_GAMMA_NONE,
    };
 
    *render = (struct pvr_rogue_pbe_render_params){
       .min_x_clip = 0,
-      .max_x_clip = fb->base.width - 1,
+      .max_x_clip = base->width - 1,
       .min_y_clip = 0,
-      .max_y_clip = fb->base.height - 1,
+      .max_y_clip = base->height - 1,
       .source_start = PVR_ROGUE_PBE_STARTPOS_BIT0,
       .slice = 0,
-      .mrt_index = 0,
+      .mrt_index = mrt_index,
       .z_only_render = false,
    };
 
@@ -408,7 +515,16 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
    color = map;
    memcpy(color, batch->clear_color, sizeof(batch->clear_color));
 
-   if (!pvr_rogue_uscgen_background_clear(screen->pco, &clear_usc))
+   const unsigned clear_dwords =
+      MAX2(DIV_ROUND_UP(powervr_pbe_accum_format_size(
+                           batch->fb->att[0].present
+                              ? batch->fb->att[0].format
+                              : PIPE_FORMAT_R8G8B8A8_UNORM),
+                        4),
+           1);
+
+   if (!pvr_rogue_uscgen_background_clear(screen->pco, clear_dwords,
+                                          &clear_usc))
       return false;
 
    map = powervr_batch_upload(batch,
@@ -467,7 +583,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
          /* The clear program loads one dword (the packed colour) from
           * common register 0.
           */
-         .buffer_count = 1,
+         .buffer_count = clear_dwords,
       };
       pdsc_patch_texture_uniform(p, &args, tex.map);
       ralloc_free(p);
@@ -485,7 +601,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
    /* The clear program reads one dword from common register 0, but PCO does
     * not account for the preamble load in common.shareds.
     */
-   const uint32_t clear_shareds = MAX2(clear_usc.shareds, 1);
+   const uint32_t clear_shareds = MAX2(clear_usc.shareds, clear_dwords);
 
    POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
       value.usc_sharedsize =
@@ -892,12 +1008,18 @@ unlock:
 
 static bool
 powervr_batch_setup_eot(struct powervr_batch *batch,
-                        const uint32_t state_words[2],
+                        const uint32_t *state_words,
+                        unsigned emit_count,
                         uint32_t *eot_pds_data_offset_out)
 {
    struct powervr_screen *screen = batch->ctx->screen;
+   /* The single-emit EOT cache key is the exact pair of PBE state words. A
+    * multi-emit program would need all 2*emit_count words in the key, so it
+    * is generated privately instead.
+    */
+   const bool cacheable = emit_count == 1;
    const uint64_t key =
-      state_words[0] | ((uint64_t)state_words[1] << 32);
+      cacheable ? state_words[0] | ((uint64_t)state_words[1] << 32) : 0;
    struct powervr_pool_alloc eot_code;
    struct pvr_rogue_usc_binary eot;
    struct powervr_pds_upload upl;
@@ -905,14 +1027,16 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
    uint32_t temps;
    void *map;
 
-   if (!powervr_eot_cache_get(batch, key, &eot_code, &temps)) {
-      if (!pvr_rogue_uscgen_eot(screen->pco, state_words[0], state_words[1],
-                               &eot))
+   if (!cacheable ||
+       !powervr_eot_cache_get(batch, key, &eot_code, &temps)) {
+      if (!pvr_rogue_uscgen_eot_multi(screen->pco, state_words, emit_count,
+                                      &eot))
          return false;
 
       temps = eot.temps;
 
-      if (!powervr_eot_cache_add(batch, key, &eot, &eot_code, &temps)) {
+      if (!cacheable ||
+          !powervr_eot_cache_add(batch, key, &eot, &eot_code, &temps)) {
          map = powervr_batch_upload(batch,
                                     &screen->usc_pool,
                                     eot.code_size_B + 32,
@@ -967,8 +1091,12 @@ powervr_batch_submit(struct powervr_batch *batch,
    struct powervr_pds_upload kick = { 0 }, tex = { 0 };
    uint64_t bgnd_words[3] = { 0 };
    uint32_t shareds = 0, temps = 0;
-   uint32_t pbe_state_words[ROGUE_NUM_PBESTATE_STATE_WORDS];
-   uint64_t pbe_reg_words[ROGUE_NUM_PBESTATE_REG_WORDS];
+   uint32_t pbe_state_words[PVR_MAX_COLOR_ATTACHMENTS *
+                            ROGUE_NUM_PBESTATE_STATE_WORDS] = { 0 };
+   uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS *
+                          ROGUE_NUM_PBESTATE_REG_WORDS] = { 0 };
+   unsigned nr_pbe = 0;
+   unsigned pbe_pixel_width = 2;
    struct powervr_pool_alloc vdm_alloc, terminate_alloc, scissor_alloc;
    uint32_t geom_stream[48];
    uint32_t geom_stream_len;
@@ -995,24 +1123,65 @@ powervr_batch_submit(struct powervr_batch *batch,
    ty = DIV_ROUND_UP(fb->base.height, 16);
 
    {
-      struct pvr_rogue_pbe_surf_params surf = { 0 };
-      struct pvr_rogue_pbe_render_params render = { 0 };
+      unsigned output_reg = 0;
+      unsigned emit = 0;
+      const uint32_t live = batch->rt_store_mask | batch->rt_load_mask;
 
-      if (fb->nr_atts) {
-         powervr_get_pbe_surf_params(fb, &surf, &render, PIPE_FORMAT_NONE);
+      for (unsigned i = 0; i < fb->nr_atts; i++) {
+         const struct powervr_attachment *att = &fb->att[i];
+         struct pvr_rogue_pbe_surf_params surf = { 0 };
+         struct pvr_rogue_pbe_render_params render = { 0 };
+
+         if (!att->present)
+            continue;
+
+         /* Only render targets that were written (or loaded) hold defined
+          * tile data. An attached but untouched target must keep its stored
+          * contents, so it gets no PBE emit.
+          */
+         if (!(live & BITFIELD_BIT(i)) ||
+             emit >= PVR_MAX_COLOR_ATTACHMENTS) {
+            output_reg += powervr_pbe_accum_dwords(att->format);
+            continue;
+         }
+
+         powervr_get_pbe_surf_params(att, &fb->base, &surf, &render,
+                                     PIPE_FORMAT_NONE, emit);
+         render.source_start =
+            PVR_ROGUE_PBE_STARTPOS_BIT0 + MIN2(output_reg, 7);
          /* A depth/stencil-only clear draw must not enable an unprogrammed
           * color background: only geometry that writes color sets this.
           */
          render.z_only_render = !batch->has_color_writes;
-      } else {
-         render.z_only_render = true;
+
+         pvr_rogue_setup_pbe_state(dev_info,
+                                  &surf,
+                                  &render,
+                                  &pbe_state_words[emit *
+                                                   ROGUE_NUM_PBESTATE_STATE_WORDS],
+                                  &pbe_reg_words[emit *
+                                                 ROGUE_NUM_PBESTATE_REG_WORDS]);
+         emit++;
+         output_reg += powervr_pbe_accum_dwords(att->format);
+      }
+      nr_pbe = emit;
+
+      if (!nr_pbe) {
+         /* Depth/stencil-only target: one empty no-output emit. */
+         struct pvr_rogue_pbe_surf_params surf = { 0 };
+         struct pvr_rogue_pbe_render_params render = {
+            .z_only_render = true,
+         };
+
+         pvr_rogue_setup_pbe_state(dev_info,
+                                  &surf,
+                                  &render,
+                                  pbe_state_words,
+                                  pbe_reg_words);
+         nr_pbe = 1;
       }
 
-      pvr_rogue_setup_pbe_state(dev_info,
-                               &surf,
-                               &render,
-                               pbe_state_words,
-                               pbe_reg_words);
+      pbe_pixel_width = MAX2(output_reg, 2);
    }
 
    if (fb->has_zs) {
@@ -1028,16 +1197,24 @@ powervr_batch_submit(struct powervr_batch *batch,
        */
       const bool zs_touched = batch->has_draws || batch->has_depth_clear ||
                               batch->has_stencil_clear;
+      uint32_t zls_tiles_x, zls_tiles_y;
+
+      /* The ZLS backing extent depends on the sample count: mulitsample
+       * modes expand the ISP tile X/Y by (1,2)/(2,2).
+       */
+      rogue_get_isp_num_tiles_xy(dev_info,
+                                 MAX2(fb->base.samples, 1),
+                                 align(zs->width, 32),
+                                 align(zs->height, 32),
+                                 &zls_tiles_x,
+                                 &zls_tiles_y);
 
       frag.zls = (struct powervr_zls){
          .present = true,
          .has_depth = has_depth,
          .has_stencil = has_stencil,
-         /* The ISP walks 16x16 tiles while ZLS addresses 32x32 backing
-          * rows: on GE8320 at 1x the extent is align(physical, 32) / 16 - 1.
-          */
-         .x_extent = align(zs->width, 32) / 16 - 1,
-         .y_extent = align(zs->height, 32) / 16 - 1,
+         .x_extent = zls_tiles_x - 1,
+         .y_extent = zls_tiles_y - 1,
          .zload_format = powervr_zls_format(zs->format),
          .zstore_format = powervr_zls_format(zs->format),
          .load_twiddled = zs->twiddled,
@@ -1070,8 +1247,10 @@ powervr_batch_submit(struct powervr_batch *batch,
       powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
    frag.scissor_addr = scissor_alloc.dev_addr;
    frag.border_table_addr = PVR_DEV_ADDR(ctx->job.border_addr);
+   frag.samples = MAX2(fb->base.samples, 1);
 
-   memcpy(frag.pbe_reg_words[0], pbe_reg_words, sizeof(pbe_reg_words));
+   memcpy(frag.pbe_reg_words[0], pbe_reg_words,
+          nr_pbe * ROGUE_NUM_PBESTATE_REG_WORDS * sizeof(uint64_t));
 
    if (batch->has_clear) {
       if (!powervr_batch_setup_clear(batch, bgnd_words, &kick, &tex,
@@ -1096,14 +1275,18 @@ powervr_batch_submit(struct powervr_batch *batch,
 
    pvr_rogue_calc_tiles_in_flight(dev_info,
                                    pvr_drm_runtime(screen->drm),
-                                   ROGUE_CR_ISP_AA_MODE_TYPE_AA_NONE,
-                                   2,
+                                   frag.samples == 4
+                                      ? ROGUE_CR_ISP_AA_MODE_TYPE_AA_4X
+                                      : frag.samples == 2
+                                           ? ROGUE_CR_ISP_AA_MODE_TYPE_AA_2X
+                                           : ROGUE_CR_ISP_AA_MODE_TYPE_AA_NONE,
+                                   pbe_pixel_width,
                                    false,
                                    0,
                                    &frag.isp_ctl_bits,
                                    &frag.pixel_ctl);
 
-   if (!powervr_batch_setup_eot(batch, pbe_state_words,
+   if (!powervr_batch_setup_eot(batch, pbe_state_words, nr_pbe,
                                 &frag.eot_pds_data_offset))
       return false;
 

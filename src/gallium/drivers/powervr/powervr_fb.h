@@ -85,6 +85,9 @@ struct powervr_attachment {
    bool bgra;
    bool is_x8;
    bool twiddled;
+   bool present;
+   /* Dense index among the present color attachments (PBE/EOT emit). */
+   uint32_t emit_index;
 };
 
 struct powervr_framebuffer_state {
@@ -93,7 +96,10 @@ struct powervr_framebuffer_state {
 
    struct powervr_dataset *rt;
    struct powervr_attachment att[PIPE_MAX_COLOR_BUFS];
+   /* Gallium color buffer span (holes included). */
    unsigned nr_atts;
+   /* Number of non-hole attachments. */
+   unsigned nr_present;
 
    /* Depth/stencil attachment (packed formats use one allocation). */
    struct powervr_attachment zs;

@@ -36,6 +36,7 @@ struct powervr_mip_level {
 struct powervr_layout {
    enum pipe_format format;
    bool twiddled;
+   unsigned samples;
 
    unsigned block_w;
    unsigned block_h;
@@ -61,7 +62,8 @@ void powervr_layout_init(struct powervr_layout *layout,
                          unsigned array_size,
                          unsigned last_level,
                          bool twiddled,
-                         unsigned layer_alignment);
+                         unsigned layer_alignment,
+                         unsigned samples);
 
 /* Byte offset of one element (texel or compressed block) inside a level and
  * layer. */

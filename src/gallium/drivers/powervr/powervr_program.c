@@ -24,6 +24,7 @@
 #include "hwdef/rogue_hw_defs.h"
 
 #include "powervr_context.h"
+#include "powervr_format.h"
 #include "powervr_nir.h"
 #include "powervr_sampler.h"
 #include "powervr_screen.h"
@@ -395,10 +396,25 @@ powervr_setup_descriptors(pco_data *data,
 static void
 powervr_setup_fs_outputs(pco_data *data)
 {
-   data->fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
-      .start = 0,
-      .count = 1,
-   };
+   unsigned reg = 0;
+
+   /* Dense PIXOUT allocation in Gallium slot order, matching the dense PBE
+    * emit index used for the FRAG stream and the EOT program.
+    */
+   for (unsigned i = 0; i < PVR_MAX_COLOR_ATTACHMENTS; i++) {
+      const enum pipe_format format =
+         data->fs.output_formats[FRAG_RESULT_DATA0 + i];
+      const uint32_t dwords = powervr_pbe_accum_dwords(format);
+
+      if (!dwords)
+         continue;
+
+      data->fs.outputs[FRAG_RESULT_DATA0 + i] = (pco_range){
+         .start = reg,
+         .count = dwords,
+      };
+      reg += dwords;
+   }
 }
 
 static void
@@ -526,27 +542,31 @@ powervr_program_compile(struct powervr_context *ctx,
    }
 
    if (fs_nir) {
-      fs_data.fs.output_formats[FRAG_RESULT_DATA0] = key->fs_output_format;
       fs_data.fs.z_replicate = ~0u;
-      fs_data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
-         .format = key->fs_output_format,
-         .colormask = key->blend_colormask,
-         .rgb = {
-            .func = key->blend_enable ? key->blend_rgb_func : PIPE_BLEND_ADD,
-            .src_factor = key->blend_enable ? key->blend_rgb_src
-                                           : PIPE_BLENDFACTOR_ONE,
-            .dst_factor = key->blend_enable ? key->blend_rgb_dst
-                                           : PIPE_BLENDFACTOR_ZERO,
-         },
-         .alpha = {
-            .func = key->blend_enable ? key->blend_alpha_func
-                                     : PIPE_BLEND_ADD,
-            .src_factor = key->blend_enable ? key->blend_alpha_src
-                                           : PIPE_BLENDFACTOR_ONE,
-            .dst_factor = key->blend_enable ? key->blend_alpha_dst
-                                           : PIPE_BLENDFACTOR_ZERO,
-         },
-      };
+      for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
+         const struct powervr_blend_rt_key *rt = &key->blend_rt[i];
+
+         fs_data.fs.output_formats[FRAG_RESULT_DATA0 + i] =
+            key->fs_output_format[i];
+         fs_data.fs.blend_opts.rt[i] = (nir_lower_blend_rt){
+            .format = key->fs_output_format[i],
+            .colormask = rt->colormask,
+            .rgb = {
+               .func = rt->blend_enable ? rt->rgb_func : PIPE_BLEND_ADD,
+               .src_factor = rt->blend_enable ? rt->rgb_src
+                                              : PIPE_BLENDFACTOR_ONE,
+               .dst_factor = rt->blend_enable ? rt->rgb_dst
+                                              : PIPE_BLENDFACTOR_ZERO,
+            },
+            .alpha = {
+               .func = rt->blend_enable ? rt->alpha_func : PIPE_BLEND_ADD,
+               .src_factor = rt->blend_enable ? rt->alpha_src
+                                              : PIPE_BLENDFACTOR_ONE,
+               .dst_factor = rt->blend_enable ? rt->alpha_dst
+                                              : PIPE_BLENDFACTOR_ZERO,
+            },
+         };
+      }
       fs_data.fs.blend_opts.logicop_enable = key->logicop_enable;
       fs_data.fs.blend_opts.logicop_func = key->logicop_func;
 
@@ -639,6 +659,17 @@ powervr_program_compile(struct powervr_context *ctx,
    variant->fs_data = fs_data;
 
    if (fs_nir) {
+      uint64_t outputs_written = fs_nir->info.outputs_written;
+
+      /* gl_FragColor is still COLOR when the unlower pass runs; it reaches
+       * the same DATA0 pixel output register.
+       */
+      if (outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))
+         outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      variant->fs_rt_mask =
+         (uint32_t)((outputs_written >> FRAG_RESULT_DATA0) & 0xf);
+
       /* Record the final linked interpolation qualifiers for the DOUTI
        * coefficient loads.
        */

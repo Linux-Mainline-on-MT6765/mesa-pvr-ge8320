@@ -39,6 +39,17 @@ struct powervr_shader_state {
    uint64_t serial;
 };
 
+struct powervr_blend_rt_key {
+   uint8_t blend_enable;
+   uint8_t colormask;
+   uint16_t rgb_func;
+   uint16_t alpha_func;
+   uint16_t rgb_src;
+   uint16_t rgb_dst;
+   uint16_t alpha_src;
+   uint16_t alpha_dst;
+};
+
 struct powervr_variant_key {
    uint64_t vs_serial;
    uint64_t fs_serial;
@@ -46,7 +57,7 @@ struct powervr_variant_key {
    uint16_t attrib_format[VERT_ATTRIB_MAX];
    uint32_t attrib_location_mask;
 
-   uint16_t fs_output_format;
+   uint16_t fs_output_format[PIPE_MAX_COLOR_BUFS];
 
    uint8_t clip_halfz;
    uint8_t vs_has_ubo;
@@ -54,20 +65,14 @@ struct powervr_variant_key {
    uint8_t vs_ubo_inline;
    uint8_t fs_ubo_inline;
    uint8_t fs_meta;
-
-   /* RT0 blend state. The blend constants are dynamic and uploaded per draw,
-    * so they are not part of the key.
-    */
-   uint8_t blend_enable;
-   uint8_t blend_colormask;
    uint8_t logicop_enable;
    uint8_t logicop_func;
-   uint16_t blend_rgb_func;
-   uint16_t blend_alpha_func;
-   uint16_t blend_rgb_src;
-   uint16_t blend_rgb_dst;
-   uint16_t blend_alpha_src;
-   uint16_t blend_alpha_dst;
+
+   /* Per-render-target blend state, indexed by Gallium color buffer slot.
+    * The blend constants are dynamic and uploaded per draw, so they are not
+    * part of the key.
+    */
+   struct powervr_blend_rt_key blend_rt[PIPE_MAX_COLOR_BUFS];
 
    uint32_t vs_ubo_size;
    uint32_t fs_ubo_size;
@@ -82,6 +87,9 @@ struct powervr_variant {
 
    pco_data vs_data;
    pco_data fs_data;
+
+   /* Gallium color buffer slots the FS writes to. */
+   uint32_t fs_rt_mask;
 
    /* Final linked fragment input interpolation modes, indexed by varying. */
    uint8_t fs_interp[VARYING_SLOT_MAX];
@@ -99,7 +107,6 @@ struct powervr_variant *
 powervr_variant_get(struct powervr_context *ctx,
                     struct powervr_shader_state *vs,
                     struct powervr_shader_state *fs,
-                    uint16_t fs_output_format,
                     bool clip_halfz);
 
 void powervr_variant_ref(struct powervr_variant *variant);

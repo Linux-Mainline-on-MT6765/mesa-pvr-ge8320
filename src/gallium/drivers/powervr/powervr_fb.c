@@ -496,13 +496,16 @@ powervr_attachment_init(struct powervr_attachment *att,
                                              0) == 8 &&
                desc->swizzle[0] == PIPE_SWIZZLE_Z;
    att->twiddled = res->layout.twiddled;
+   const unsigned samples = MAX2(surf->texture->nr_samples, 1);
+
    if (att->twiddled) {
       att->layer_size = res->layout.layer_stride;
    } else if (util_format_is_depth_or_stencil(surf->format)) {
       /* The ZLS works on 32x32 tiles: the resource layout pads the extent. */
-      att->layer_size = (uint64_t)att->pitch * align(att->height, 32);
+      att->layer_size = (uint64_t)att->pitch * align(att->height, 32) *
+                        samples;
    } else {
-      att->layer_size = (uint64_t)att->pitch * att->height;
+      att->layer_size = (uint64_t)att->pitch * att->height * samples;
    }
    (void)plane;
 }
@@ -521,8 +524,14 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
    powervr_framebuffer_copy(&state->base, fb);
 
    state->nr_atts = MIN2(fb->nr_cbufs, PIPE_MAX_COLOR_BUFS);
-   for (unsigned i = 0; i < state->nr_atts; i++)
+   for (unsigned i = 0; i < state->nr_atts; i++) {
+      if (!fb->cbufs[i].texture)
+         continue;
+
       powervr_attachment_init(&state->att[i], &fb->cbufs[i]);
+      state->att[i].present = true;
+      state->att[i].emit_index = state->nr_present++;
+   }
 
    if (fb->zsbuf.texture) {
       powervr_attachment_init(&state->zs, &fb->zsbuf);

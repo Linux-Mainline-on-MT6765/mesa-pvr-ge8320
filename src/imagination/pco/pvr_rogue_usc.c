@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "common/pvr_limits.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "pco.h"
@@ -73,17 +74,37 @@ bool pvr_rogue_uscgen_eot(pco_ctx *ctx,
                          uint32_t state1,
                          struct pvr_rogue_usc_binary *const binary_out)
 {
+   const uint32_t state_words[2] = { state0, state1 };
+
+   return pvr_rogue_uscgen_eot_multi(ctx, state_words, 1, binary_out);
+}
+
+/* End-of-tile program for up to four live PBE emits. Each emit consumes two
+ * state words; WOP separates emits and only the last emit frees the pixel.
+ */
+bool pvr_rogue_uscgen_eot_multi(pco_ctx *ctx,
+                               const uint32_t *state_words,
+                               unsigned emit_count,
+                               struct pvr_rogue_usc_binary *const binary_out)
+{
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   pco_nir_options(),
-                                                  "eot");
-   nir_intrinsic_instr *last_emit;
+                                                  "eot%u", emit_count);
+   nir_intrinsic_instr *last_emit = NULL;
    pco_data data = {
       .fs.uses.olchk_skip = true,
    };
    pco_shader *shader;
 
-   last_emit = nir_emitpix_pco(&b, nir_imm_int(&b, state0),
-                               nir_imm_int(&b, state1));
+   assert(emit_count >= 1 && emit_count <= PVR_MAX_COLOR_ATTACHMENTS);
+
+   for (unsigned u = 0; u < emit_count; u++) {
+      if (u > 0)
+         nir_wop_pco(&b);
+
+      last_emit = nir_emitpix_pco(&b, nir_imm_int(&b, state_words[2 * u]),
+                                  nir_imm_int(&b, state_words[2 * u + 1]));
+   }
    nir_intrinsic_set_freep(last_emit, true);
 
    shader = pvr_rogue_build_shader_from_lowered_nir(ctx, b.shader, &data);
@@ -95,7 +116,9 @@ bool pvr_rogue_uscgen_eot(pco_ctx *ctx,
 }
 
 bool pvr_rogue_uscgen_background_clear(
-   pco_ctx *ctx, struct pvr_rogue_usc_binary *const binary_out)
+   pco_ctx *ctx,
+   unsigned dwords,
+   struct pvr_rogue_usc_binary *const binary_out)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   pco_nir_options(),
@@ -104,18 +127,21 @@ bool pvr_rogue_uscgen_background_clear(
    pco_shader *shader;
    nir_def *chan;
 
-   data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R32_UINT;
+   assert(dwords >= 1 && dwords <= 4);
+
+   data.fs.output_formats[FRAG_RESULT_DATA0] =
+      dwords > 1 ? PIPE_FORMAT_R32G32B32A32_UINT : PIPE_FORMAT_R32_UINT;
    data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
       .start = 0,
-      .count = 1,
+      .count = dwords,
    };
 
    nir_create_variable_with_location(b.shader,
                                      nir_var_shader_out,
                                      FRAG_RESULT_DATA0,
-                                     glsl_uvec_type(1));
+                                     glsl_uvec_type(dwords));
 
-   chan = nir_load_preamble(&b, 1, 32, .base = 0);
+   chan = nir_load_preamble(&b, dwords, 32, .base = 0);
 
    nir_store_output(&b,
                     chan,
@@ -123,7 +149,7 @@ bool pvr_rogue_uscgen_background_clear(
                     .base = 0,
                     .component = 0,
                     .src_type = nir_type_invalid | 32,
-                    .write_mask = 1,
+                    .write_mask = BITFIELD_MASK(dwords),
                     .io_semantics.location = FRAG_RESULT_DATA0,
                     .io_semantics.num_slots = 1);
 
@@ -211,7 +237,8 @@ bool pvr_rogue_uscgen_background_load(
 bool pvr_rogue_uscgen_color_clear(
    pco_ctx *ctx,
    const float color[4],
-   uint8_t color_mask,
+   const struct pvr_clear_rt *rts,
+   unsigned rt_count,
    struct pvr_rogue_usc_binary *const binary_out)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -221,30 +248,7 @@ bool pvr_rogue_uscgen_color_clear(
    nir_def *value;
    pco_shader *shader;
 
-   data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
-   data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
-      .start = 0,
-      .count = 1,
-   };
-   data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
-      .colormask = color_mask,
-      .rgb = {
-         .func = PIPE_BLEND_ADD,
-         .src_factor = PIPE_BLENDFACTOR_ONE,
-         .dst_factor = PIPE_BLENDFACTOR_ZERO,
-      },
-      .alpha = {
-         .func = PIPE_BLEND_ADD,
-         .src_factor = PIPE_BLENDFACTOR_ONE,
-         .dst_factor = PIPE_BLENDFACTOR_ZERO,
-      },
-   };
-
-   nir_create_variable_with_location(b.shader,
-                                     nir_var_shader_out,
-                                     FRAG_RESULT_DATA0,
-                                     glsl_vec4_type());
+   assert(rt_count >= 1 && rt_count <= PVR_MAX_COLOR_ATTACHMENTS);
 
    value = nir_vec4(&b,
                     nir_imm_float(&b, color[0]),
@@ -252,15 +256,45 @@ bool pvr_rogue_uscgen_color_clear(
                     nir_imm_float(&b, color[2]),
                     nir_imm_float(&b, color[3]));
 
-   nir_store_output(&b,
-                    value,
-                    nir_imm_int(&b, 0),
-                    .base = 0,
-                    .component = 0,
-                    .src_type = nir_type_float32,
-                    .write_mask = 0xf,
-                    .io_semantics.location = FRAG_RESULT_DATA0,
-                    .io_semantics.num_slots = 1);
+   for (unsigned i = 0; i < rt_count; i++) {
+      const enum pipe_format format = rts[i].format;
+      const uint32_t dwords = MAX2(rts[i].dwords, 1);
+
+      data.fs.output_formats[FRAG_RESULT_DATA0 + i] = format;
+      data.fs.outputs[FRAG_RESULT_DATA0 + i] = (pco_range){
+         .start = rts[i].reg,
+         .count = dwords,
+      };
+      data.fs.blend_opts.rt[i] = (nir_lower_blend_rt){
+         .format = format,
+         .colormask = rts[i].colormask,
+         .rgb = {
+            .func = PIPE_BLEND_ADD,
+            .src_factor = PIPE_BLENDFACTOR_ONE,
+            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+         },
+         .alpha = {
+            .func = PIPE_BLEND_ADD,
+            .src_factor = PIPE_BLENDFACTOR_ONE,
+            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+         },
+      };
+
+      nir_create_variable_with_location(b.shader,
+                                        nir_var_shader_out,
+                                        FRAG_RESULT_DATA0 + i,
+                                        glsl_vec4_type());
+
+      nir_store_output(&b,
+                       value,
+                       nir_imm_int(&b, 0),
+                       .base = 0,
+                       .component = 0,
+                       .src_type = nir_type_float32,
+                       .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0 + i,
+                       .io_semantics.num_slots = 1);
+   }
 
    nir_jump(&b, nir_jump_return);
 

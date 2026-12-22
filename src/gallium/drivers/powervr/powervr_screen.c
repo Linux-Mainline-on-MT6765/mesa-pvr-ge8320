@@ -97,20 +97,11 @@ powervr_screen_get_fd(struct pipe_screen *pscreen)
 static bool
 powervr_format_supported(enum pipe_format format)
 {
-   switch (format) {
-   case PIPE_FORMAT_R8G8B8A8_UNORM:
-   case PIPE_FORMAT_R8G8B8X8_UNORM:
-   case PIPE_FORMAT_B8G8R8A8_UNORM:
-   case PIPE_FORMAT_B8G8R8X8_UNORM:
-   case PIPE_FORMAT_X8R8G8B8_UNORM:
-   case PIPE_FORMAT_A8R8G8B8_UNORM:
-   case PIPE_FORMAT_X8B8G8R8_UNORM:
-   case PIPE_FORMAT_A8B8G8R8_UNORM:
-      return true;
-
-   default:
-      return false;
-   }
+   /* A color target must be representable by the PBE. This covers the
+    * ES 2.0 set plus the sRGB, R/RG, packed-float, 16/32-bit float and
+    * integer formats the hardware table knows.
+    */
+   return powervr_format_is_renderable(format);
 }
 
 static bool
@@ -124,8 +115,13 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (MAX2(sample_count, 1) != MAX2(storage_sample_count, 1))
       return false;
 
-   /* Multisampling is not implemented yet. */
-   if (sample_count > 1)
+   /* Raster and storage sample counts must match until implicit resolves
+    * (EXT_multisampled_render_to_texture) exist.
+    */
+   if (sample_count > 4)
+      return false;
+
+   if (sample_count > 1 && target != PIPE_TEXTURE_2D)
       return false;
 
    if (target == PIPE_BUFFER) {
@@ -262,7 +258,7 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_tex_instructions = 1024;
    caps->max_control_flow_depth = 8;
    caps->max_inputs = 8;
-   caps->max_outputs = 1;
+   caps->max_outputs = 4;
    caps->max_const_buffer0_size = 4096;
    /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
    caps->max_const_buffers = 13;
@@ -283,8 +279,8 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->vendor_id = 0x1010; /* Imagination Technologies */
    caps->device_id = dev_info->ident.device_id;
 
-   /* M1 engineering slice: a single color attachment and viewport, no MSAA. */
-   caps->max_render_targets = 1;
+   /* Up to four color attachments; one viewport. */
+   caps->max_render_targets = 4;
    caps->max_viewports = 1;
 
    /* SIPF limit of this GPU. */

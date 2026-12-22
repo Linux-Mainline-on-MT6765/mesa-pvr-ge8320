@@ -52,8 +52,16 @@ powervr_resource_layout(struct pipe_screen *pscreen,
       return true;
    }
 
-   if (templat->width0 == 0 || templat->height0 == 0 ||
-       templat->nr_samples > 1)
+   if (templat->width0 == 0 || templat->height0 == 0)
+      return false;
+
+   /* Multisampled storage is a single-level 2D allocation addressed by the
+    * PBE/TPU with the sample count in the descriptor. Mipmapped, layered or
+    * 3D MSAA is not supported yet.
+    */
+   if (templat->nr_samples > 1 &&
+       (templat->target != PIPE_TEXTURE_2D || templat->last_level != 0 ||
+        templat->depth0 != 1 || templat->array_size != 1))
       return false;
 
    if (templat->target != PIPE_TEXTURE_2D &&
@@ -81,7 +89,8 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                        templat->array_size,
                        templat->last_level,
                        twiddled,
-                       page_size);
+                       page_size,
+                       templat->nr_samples);
 
    /* ZLS works on 32x32 pixel tiles, so depth/stencil storage must cover a
     * 32-pixel aligned extent even when the surface is smaller.
@@ -314,7 +323,7 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    page_size = pvr_drm_heap_page_size(heap);
 
    powervr_layout_init(&res->layout, templat->format, templat->width0,
-                       templat->height0, 1, 1, 0, false, page_size);
+                       templat->height0, 1, 1, 0, false, page_size, templat->nr_samples);
    res->layout.level[0].pitch = handle->stride;
    res->layout.layer_stride = res->level[0].layer_stride;
    res->layout.total_size = res->level[0].layer_stride;

@@ -15,6 +15,7 @@
 #include "util/u_memory.h"
 
 #include "powervr_context.h"
+#include "powervr_format.h"
 #include "powervr_screen.h"
 #include "powervr_state.h"
 
@@ -90,32 +91,49 @@ static void
 powervr_variant_key_init(struct powervr_context *ctx,
                          struct powervr_shader_state *vs,
                          struct powervr_shader_state *fs,
-                         uint16_t fs_output_format,
                          bool clip_halfz,
                          struct powervr_variant_key *key)
 {
    memset(key, 0, sizeof(*key));
    key->vs_serial = vs ? vs->serial : 0;
    key->fs_serial = fs ? fs->serial : 0;
-   key->fs_output_format = fs_output_format;
    key->clip_halfz = clip_halfz;
    key->perf_options = pco_get_perf_options();
+
+   /* Match the Gallium color buffer span, holes included: the variant's
+    * outputs and blend state are indexed by Gallium slot.
+    */
+   const unsigned nr_rt = ctx->fb ? MIN2(ctx->fb->nr_atts, PIPE_MAX_COLOR_BUFS) : 0;
+   for (unsigned i = 0; i < nr_rt; i++) {
+      if (!ctx->fb->att[i].present)
+         continue;
+      key->fs_output_format[i] =
+         powervr_fs_output_format(ctx->fb->att[i].format);
+   }
 
    if (ctx->blend) {
       const struct pipe_blend_state *blend = &ctx->blend->base;
 
-      key->blend_enable = blend->rt[0].blend_enable;
-      key->blend_colormask = blend->rt[0].colormask;
+      for (unsigned i = 0; i < nr_rt; i++) {
+         const struct pipe_rt_blend_state *rt =
+            &blend->rt[blend->independent_blend_enable ? i : 0];
+
+         key->blend_rt[i] = (struct powervr_blend_rt_key){
+            .blend_enable = rt->blend_enable,
+            .colormask = rt->colormask,
+            .rgb_func = rt->rgb_func,
+            .alpha_func = rt->alpha_func,
+            .rgb_src = rt->rgb_src_factor,
+            .rgb_dst = rt->rgb_dst_factor,
+            .alpha_src = rt->alpha_src_factor,
+            .alpha_dst = rt->alpha_dst_factor,
+         };
+      }
       key->logicop_enable = blend->logicop_enable;
       key->logicop_func = blend->logicop_func;
-      key->blend_rgb_func = blend->rt[0].rgb_func;
-      key->blend_alpha_func = blend->rt[0].alpha_func;
-      key->blend_rgb_src = blend->rt[0].rgb_src_factor;
-      key->blend_rgb_dst = blend->rt[0].rgb_dst_factor;
-      key->blend_alpha_src = blend->rt[0].alpha_src_factor;
-      key->blend_alpha_dst = blend->rt[0].alpha_dst_factor;
    } else {
-      key->blend_colormask = 0xf;
+      for (unsigned i = 0; i < nr_rt; i++)
+         key->blend_rt[i].colormask = 0xf;
    }
 
    if (ctx->velems) {
@@ -186,7 +204,6 @@ struct powervr_variant *
 powervr_variant_get(struct powervr_context *ctx,
                     struct powervr_shader_state *vs,
                     struct powervr_shader_state *fs,
-                    uint16_t fs_output_format,
                     bool clip_halfz)
 {
    struct powervr_screen *screen = ctx->screen;
@@ -194,7 +211,7 @@ powervr_variant_get(struct powervr_context *ctx,
    struct hash_entry *entry;
    struct powervr_variant *variant;
 
-   powervr_variant_key_init(ctx, vs, fs, fs_output_format, clip_halfz, &key);
+   powervr_variant_key_init(ctx, vs, fs, clip_halfz, &key);
 
    simple_mtx_lock(&screen->program_lock);
    entry = _mesa_hash_table_search(screen->programs, &key);

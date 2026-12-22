@@ -572,7 +572,7 @@ test_layout(void)
     * follows the previous one: 256 + 64 + 16 + 4 = 340 bytes.
     */
    powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 3,
-                       true, 4096);
+                       true, 4096, 1);
    CHECK_EQ(layout.levels, 4);
    CHECK_EQ(layout.level[0].offset, 0);
    CHECK_EQ(layout.level[1].offset, 256);
@@ -590,13 +590,13 @@ test_layout(void)
 
    /* A cube face holds a full chain and faces are page aligned. */
    powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6, 3,
-                       true, 4096);
+                       true, 4096, 1);
    CHECK_EQ(layout.total_size, 6 * 4096);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 1, 0, 0, 0), 4096);
 
    /* Linear 2D keeps the logical extent with a 64-byte aligned pitch. */
    powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 0,
-                       false, 4096);
+                       false, 4096, 1);
    CHECK_EQ(layout.levels, 1);
    CHECK_EQ(layout.level[0].pitch, 64);
    CHECK_EQ(layout.total_size, 64 * 5);
@@ -604,7 +604,7 @@ test_layout(void)
 
    /* ETC2 RGB8 is 8 bytes per 4x4 block. */
    powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 16, 8, 1, 1, 0,
-                       true, 4096);
+                       true, 4096, 1);
    CHECK_EQ(layout.block_w, 4);
    CHECK_EQ(layout.block_h, 4);
    CHECK_EQ(layout.block_bytes, 8);

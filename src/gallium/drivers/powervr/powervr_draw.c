@@ -45,6 +45,7 @@
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_fb.h"
+#include "powervr_format.h"
 #include "powervr_ppp.h"
 #include "powervr_resource.h"
 #include "powervr_sampler.h"
@@ -754,6 +755,38 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
    return true;
 }
 
+/* Fragment shader metadata: sample mask, per-target color write enables and
+ * the alpha-to-coverage/one modes. */
+static uint32_t
+powervr_fs_meta(struct powervr_context *ctx,
+                const pco_data *fs_data,
+                unsigned samples)
+{
+   uint32_t mask = ctx->sample_mask & ((1u << samples) - 1);
+   uint32_t color_writes = 0;
+   uint32_t meta;
+
+   if (!mask)
+      mask = 1;
+
+   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
+      if (fs_data->fs.blend_opts.rt[i].colormask)
+         color_writes |= BITFIELD_BIT(i);
+   }
+
+   meta = (mask << PVR_FS_META_SAMPLE_MASK_OFFSET) |
+          (color_writes << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET);
+
+   if (ctx->blend) {
+      if (ctx->blend->base.alpha_to_one)
+         meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_ONE_OFFSET);
+      if (ctx->blend->base.alpha_to_coverage)
+         meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET);
+   }
+
+   return meta;
+}
+
 static bool
 powervr_emit_fs_pds(struct powervr_batch *batch,
                     struct powervr_variant *variant,
@@ -1296,8 +1329,8 @@ powervr_emit_draw(struct powervr_batch *batch,
                                &vs))
       goto out;
 
-   fs_meta = (1u << PVR_FS_META_SAMPLE_MASK_OFFSET) |
-             (1u << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET);
+   fs_meta = powervr_fs_meta(ctx, &variant->fs_data,
+                             MAX2(ctx->fb->base.samples, 1));
 
    if (!powervr_emit_fs_pds(batch, variant, fs_meta,
                             powervr_ff_op(ctx, params->prim),
@@ -1347,9 +1380,11 @@ powervr_emit_draw(struct powervr_batch *batch,
 
    powervr_vdm_emit_index(&batch->vdm, &params->index);
 
-   if (batch->fb->nr_atts) {
+   for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
+      if (!batch->fb->att[i].present)
+         continue;
       powervr_batch_add_bo(batch,
-                           powervr_resource(batch->fb->base.cbufs[0].texture)->bo,
+                           powervr_resource(batch->fb->base.cbufs[i].texture)->bo,
                            true);
    }
 
@@ -1410,23 +1445,6 @@ powervr_vertex_buffer_addr(struct powervr_context *ctx,
                               vbuf->buffer_offset);
 }
 
-static enum pipe_format
-powervr_fs_output_format(enum pipe_format format)
-{
-   switch (format) {
-   case PIPE_FORMAT_R8G8B8X8_UNORM:
-      return PIPE_FORMAT_R8G8B8A8_UNORM;
-   case PIPE_FORMAT_B8G8R8X8_UNORM:
-      return PIPE_FORMAT_B8G8R8A8_UNORM;
-   case PIPE_FORMAT_X8R8G8B8_UNORM:
-      return PIPE_FORMAT_A8R8G8B8_UNORM;
-   case PIPE_FORMAT_X8B8G8R8_UNORM:
-      return PIPE_FORMAT_A8B8G8R8_UNORM;
-   default:
-      return format;
-   }
-}
-
 static void
 powervr_draw_vbo(struct pipe_context *pctx,
                  const struct pipe_draw_info *info,
@@ -1438,7 +1456,6 @@ powervr_draw_vbo(struct pipe_context *pctx,
    struct powervr_context *ctx = powervr_context(pctx);
    const bool clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
    const uint32_t topology = powervr_vdm_primitive_topology(info->mode);
-   enum pipe_format fs_format;
 
    if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
       return;
@@ -1457,9 +1474,6 @@ powervr_draw_vbo(struct pipe_context *pctx,
    if (!powervr_batch_ensure(ctx))
       return;
 
-   fs_format = ctx->fb->nr_atts
-                  ? powervr_fs_output_format(ctx->fb->att[0].format)
-                  : PIPE_FORMAT_R8G8B8A8_UNORM;
    ctx->variant_clip_halfz = clip_halfz;
 
    for (unsigned d = 0; d < num_draws; d++) {
@@ -1467,8 +1481,7 @@ powervr_draw_vbo(struct pipe_context *pctx,
       struct powervr_draw_params params = { 0 };
       struct powervr_variant *variant;
 
-      variant = powervr_variant_get(ctx, ctx->vs, ctx->fs, fs_format,
-                                     clip_halfz);
+      variant = powervr_variant_get(ctx, ctx->vs, ctx->fs, clip_halfz);
       if (!variant)
          continue;
 
@@ -1476,12 +1489,16 @@ powervr_draw_vbo(struct pipe_context *pctx,
        * work completes, even if the screen cache evicts it meanwhile.
        */
       powervr_batch_add_variant(ctx->recording, variant);
+      ctx->recording->rt_store_mask |= variant->fs_rt_mask;
 
       /* The tile buffer starts undefined; preserving previously stored
        * contents requires a background load before the first draw. */
       if (ctx->fb->nr_atts) {
-         if (!ctx->recording->color_initialized)
+         if (!ctx->recording->color_initialized) {
             ctx->recording->needs_color_load = true;
+            /* Only RT0 has a background load program for now. */
+            ctx->recording->rt_load_mask |= 1u;
+         }
          ctx->recording->color_initialized = true;
       }
 
@@ -1556,23 +1573,54 @@ struct powervr_clear_fs_pds {
 };
 
 /* Build the constant-color fragment program of a masked color clear and its
- * PDS state. */
+ * PDS state. color_mask holds four mask bits per Gallium color buffer slot
+ * and rt_mask selects the slots to clear. */
 static bool
 powervr_clear_prepare_fs(struct powervr_batch *batch,
                          const union pipe_color_union *color,
-                         uint8_t color_mask,
+                         uint32_t color_mask,
+                         uint32_t rt_mask,
                          struct powervr_clear_fs_pds *out)
 {
    struct powervr_context *ctx = batch->ctx;
    struct powervr_screen *screen = ctx->screen;
+   struct powervr_framebuffer_state *fb = batch->fb;
+   struct pvr_clear_rt rts[PVR_MAX_COLOR_ATTACHMENTS];
    struct pvr_rogue_usc_binary clear_usc;
    struct powervr_pool_alloc code_alloc;
    struct powervr_variant clear_variant = { 0 };
    struct powervr_fs_pds fs = { 0 };
    uint32_t fs_meta;
+   unsigned rt_count = 0, reg = 0;
    void *map;
 
-   if (!pvr_rogue_uscgen_color_clear(screen->pco, color->f, color_mask,
+   for (unsigned i = 0; i < fb->nr_atts && rt_count < PVR_MAX_COLOR_ATTACHMENTS;
+        i++) {
+      const struct powervr_attachment *att = &fb->att[i];
+
+      if (!att->present)
+         continue;
+
+      const uint32_t dwords =
+         MAX2(powervr_pbe_accum_dwords(att->format), 1);
+
+      if (rt_mask & BITFIELD_BIT(i)) {
+         rts[rt_count] = (struct pvr_clear_rt){
+            .format = powervr_fs_output_format(att->format),
+            .reg = reg,
+            .dwords = dwords,
+            .colormask = (color_mask >> (4 * i)) & 0xf,
+         };
+         rt_count++;
+      }
+
+      reg += dwords;
+   }
+
+   if (!rt_count)
+      return true;
+
+   if (!pvr_rogue_uscgen_color_clear(screen->pco, color->f, rts, rt_count,
                                     &clear_usc))
       return false;
 
@@ -1597,8 +1645,8 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    clear_variant.fs_usc = code_alloc;
    clear_variant.fs_entry = clear_usc.entry_offset;
 
-   fs_meta = (1u << PVR_FS_META_SAMPLE_MASK_OFFSET) |
-             (1u << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET);
+   fs_meta = powervr_fs_meta(ctx, &clear_variant.fs_data,
+                             MAX2(fb->base.samples, 1));
 
    if (!powervr_emit_fs_pds(batch,
                             &clear_variant,
@@ -1635,7 +1683,8 @@ static bool
 powervr_emit_clear_draw(struct powervr_context *ctx,
                         const union pipe_color_union *color,
                         bool has_color,
-                        uint8_t color_mask,
+                        uint32_t color_mask,
+                        uint32_t color_rt_mask,
                         bool has_depth,
                         double depth,
                         bool has_stencil,
@@ -1658,7 +1707,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    uint32_t x0 = 0, y0 = 0, x1 = fb->base.width, y1 = fb->base.height;
    uint32_t word_count;
 
-   if (has_color && !fb->nr_atts)
+   if (has_color && !fb->nr_present)
       has_color = false;
    if ((has_depth || has_stencil) && !fb->has_zs)
       has_depth = has_stencil = false;
@@ -1760,7 +1809,8 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
                                   &vdm_vs.max_instances);
 
    if (has_color) {
-      if (!powervr_clear_prepare_fs(batch, color, color_mask, &fs_pds))
+      if (!powervr_clear_prepare_fs(batch, color, color_mask, color_rt_mask,
+                                     &fs_pds))
          return false;
    }
 
@@ -1813,6 +1863,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    batch->has_draws = true;
    if (has_color && color_mask) {
       batch->has_color_writes = true;
+      batch->rt_store_mask |= color_rt_mask;
       if (!batch->color_initialized)
          batch->needs_color_load = true;
       /* The load program covers every pixel of the target. */
@@ -1840,7 +1891,11 @@ powervr_clear(struct pipe_context *pctx,
       ctx->fb->has_zs;
    const bool clear_depth = has_zs && (buffers & PIPE_CLEAR_DEPTH);
    const bool clear_stencil = has_zs && (buffers & PIPE_CLEAR_STENCIL);
-   const bool color_full = has_color && (color_clear_mask & 0xf) == 0xf;
+   /* The background-object fast path only programs RT0. */
+   const bool single_rt = ctx->fb && ctx->fb->nr_present == 1 &&
+                          ctx->fb->att[0].present;
+   const bool color_full =
+      has_color && single_rt && (color_clear_mask & 0xf) == 0xf;
    bool has_scissor = false;
    bool color_draw, ds_draw;
 
@@ -1883,12 +1938,13 @@ powervr_clear(struct pipe_context *pctx,
          return;
 
       if (color_draw &&
-          !powervr_emit_clear_draw(ctx, color, true, color_clear_mask & 0xf,
+          !powervr_emit_clear_draw(ctx, color, true, color_clear_mask,
+                                   (buffers >> PIPE_CLEAR_COLOR0) & 0xff,
                                    false, 0.0, false, 0, 0, scissor))
          powervr_context_flush(ctx, NULL, 0);
 
       if (ds_draw &&
-          !powervr_emit_clear_draw(ctx, NULL, false, 0, clear_depth, depth,
+          !powervr_emit_clear_draw(ctx, NULL, false, 0, 0, clear_depth, depth,
                                    clear_stencil, stencil,
                                    stencil_clear_mask, scissor))
          powervr_context_flush(ctx, NULL, 0);

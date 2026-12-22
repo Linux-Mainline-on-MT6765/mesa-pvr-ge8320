@@ -309,6 +309,34 @@ void powervr_nir_prepare(nir_shader *vs, nir_shader *fs, bool clip_halfz)
       }
    }
 
-   if (fs)
+   if (fs) {
       NIR_PASS(_, fs, nir_lower_fragcolor, 1);
+
+      /* PCO addresses fragment color outputs by semantic location, not by a
+       * driver location base. The linker assigned a compacted base to every
+       * output, so an MRT store to DATA1 arrives with base 1 and PCO rejects
+       * it. Drop the base for fragment outputs: the dense output range is
+       * assigned from the locations in powervr_setup_fs_outputs(). The
+       * variables may still be derefs at this point, so normalize both the
+       * variable and the already lowered intrinsics.
+       */
+      nir_foreach_variable_with_modes (var, fs, nir_var_shader_out)
+         var->data.driver_location = 0;
+
+      nir_foreach_function_impl (impl, fs) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+               if ((intr->intrinsic == nir_intrinsic_store_output ||
+                    intr->intrinsic == nir_intrinsic_load_output) &&
+                   nir_intrinsic_has_base(intr))
+                  nir_intrinsic_set_base(intr, 0);
+            }
+         }
+      }
+   }
 }

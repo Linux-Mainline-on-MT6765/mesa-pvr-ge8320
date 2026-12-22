@@ -64,6 +64,10 @@ struct powervr_batch {
    bool needs_color_load;
    /* RT0 tile contents are known to be fully defined (a full clear). */
    bool color_initialized;
+   /* Which render targets received writes / need their stored contents
+    * loaded, indexed by Gallium color buffer slot. */
+   uint32_t rt_store_mask;
+   uint32_t rt_load_mask;
    uint32_t clear_color[4];
    uint32_t clear_depth;
    uint32_t clear_stencil;

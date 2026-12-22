@@ -86,7 +86,8 @@ powervr_layout_init(struct powervr_layout *layout,
                     unsigned array_size,
                     unsigned last_level,
                     bool twiddled,
-                    unsigned layer_alignment)
+                    unsigned layer_alignment,
+                    unsigned samples)
 {
    const struct util_format_description *desc = util_format_description(format);
    const unsigned block_w = MAX2(desc->block.width, 1);
@@ -96,6 +97,7 @@ powervr_layout_init(struct powervr_layout *layout,
    memset(layout, 0, sizeof(*layout));
    layout->format = format;
    layout->twiddled = twiddled;
+   layout->samples = MAX2(samples, 1);
    layout->block_w = block_w;
    layout->block_h = block_h;
    layout->block_bytes = block_bytes;
@@ -134,7 +136,7 @@ powervr_layout_init(struct powervr_layout *layout,
             .depth = MAX2(pot_d >> level, 1),
          };
 
-         offset += row_bytes * pitch * slice;
+         offset += row_bytes * pitch * slice * layout->samples;
          ew = MAX2(ew >> 1, 1);
          eh = MAX2(eh >> 1, 1);
          ed = MAX2(ed >> 1, 1);
@@ -168,7 +170,7 @@ powervr_layout_init(struct powervr_layout *layout,
          };
 
          offset += (uint64_t)pitch * util_format_get_nblocksy(format, level_h) *
-                   level_d;
+                   level_d * layout->samples;
       }
 
       layout->levels = last_level + 1;

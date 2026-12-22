@@ -527,10 +527,104 @@ powervr_generate_mipmap(struct pipe_context *pctx,
                                      first_layer, last_layer);
 }
 
+/* Resolve a multisampled color source into a single-sample destination on the
+ * CPU. The MS storage is a linear allocation of sample planes (the layout
+ * accounts for the sample count), so each sample is read at its own plane
+ * offset and averaged. Only used until the PBE downscale resolve path covers
+ * blits.
+ */
+static bool
+powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+   struct pipe_resource *src = info->src.resource;
+   struct pipe_resource *dst = info->dst.resource;
+   struct powervr_resource *src_res = powervr_resource(src);
+   struct powervr_resource *dst_res = powervr_resource(dst);
+   const unsigned samples = src->nr_samples;
+   const unsigned bs = util_format_get_blocksize(src->format);
+   const unsigned sw = info->src.box.width;
+   const unsigned sh = info->src.box.height;
+   void *src_map = NULL, *dst_map = NULL;
+   bool ok = false;
+
+   if (samples <= 1 || dst->nr_samples > 1)
+      return false;
+
+   if (util_format_get_blocksize(dst->format) != bs ||
+       info->src.box.depth != info->dst.box.depth ||
+       sw != info->dst.box.width || sh != info->dst.box.height)
+      return false;
+
+   if (src_res->layout.twiddled || dst_res->layout.twiddled)
+      return false;
+
+   if (util_format_is_depth_or_stencil(src->format))
+      return false;
+
+   /* Any pending GPU writes must be visible before the CPU reads them. */
+   powervr_context_flush(ctx, NULL, 0);
+   powervr_context_wait_on_bo(ctx, src_res->bo);
+   powervr_context_wait_on_bo(ctx, dst_res->bo);
+
+   if (pvr_drm_bo_map(src_res->bo, NULL, &src_map) ||
+       pvr_drm_bo_map(dst_res->bo, NULL, &dst_map))
+      goto out;
+
+   const unsigned src_pitch = src_res->level[info->src.level].pitch;
+   const unsigned dst_pitch = dst_res->level[info->dst.level].pitch;
+   const uint64_t sample_stride = (uint64_t)src_pitch * src->height0;
+   const uint8_t *src_base = (const uint8_t *)src_map + src_res->cpu_offset +
+                             src_res->level[info->src.level].offset;
+   uint8_t *dst_base = (uint8_t *)dst_map + dst_res->cpu_offset +
+                       dst_res->level[info->dst.level].offset;
+
+   for (unsigned y = 0; y < sh; y++) {
+      const uint8_t *src_row =
+         src_base + (uint64_t)(info->src.box.y + y) * src_pitch +
+         (uint64_t)info->src.box.x * bs;
+      uint8_t *dst_row = dst_base +
+                         (uint64_t)(info->dst.box.y + y) * dst_pitch +
+                         (uint64_t)info->dst.box.x * bs;
+
+      for (unsigned x = 0; x < sw; x++) {
+         float sum[4] = { 0 };
+         float rgba[4];
+
+         for (unsigned s = 0; s < samples; s++) {
+            util_format_unpack_rgba(src->format, rgba,
+                                    src_row + s * sample_stride +
+                                       (uint64_t)x * bs, 1);
+            for (unsigned c = 0; c < 4; c++)
+               sum[c] += rgba[c];
+         }
+
+         for (unsigned c = 0; c < 4; c++)
+            sum[c] /= samples;
+
+         util_format_pack_rgba(dst->format, dst_row + (uint64_t)x * bs,
+                               sum, 1);
+      }
+   }
+
+   ok = true;
+
+out:
+   if (src_map)
+      pvr_drm_bo_unmap(src_res->bo, false);
+   if (dst_map)
+      pvr_drm_bo_unmap(dst_res->bo, false);
+
+   return ok;
+}
+
 static void
 powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
    struct pipe_box src_box = info->src.box;
+
+   if (powervr_resolve_ms(pctx, info))
+      return;
 
    if (powervr_blit_gpu(pctx, info))
       return;

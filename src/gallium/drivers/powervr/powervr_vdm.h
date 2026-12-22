@@ -121,6 +121,7 @@ struct powervr_frag_params {
 
    uint32_t pixel_ctl;
    uint32_t isp_ctl_bits;
+   uint8_t samples;
 
    uint32_t eot_pds_data_offset;
 

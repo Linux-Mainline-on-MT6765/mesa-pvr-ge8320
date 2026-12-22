@@ -39,10 +39,19 @@ bool pvr_rogue_uscgen_eot(pco_ctx *ctx,
                          uint32_t state1,
                          struct pvr_rogue_usc_binary *binary_out);
 
-/* Full-target background clear program. The packed color is loaded from
- * shared register zero and stored to output register zero.
+/* End-of-tile program for emit_count live PBE emits. state_words holds two
+ * words per emit. */
+bool pvr_rogue_uscgen_eot_multi(pco_ctx *ctx,
+                               const uint32_t *state_words,
+                               unsigned emit_count,
+                               struct pvr_rogue_usc_binary *binary_out);
+
+
+/* Full-target background clear program. The packed color (dwords registers)
+ * is loaded from shared register zero and stored to the output registers.
  */
 bool pvr_rogue_uscgen_background_clear(pco_ctx *ctx,
+                                      unsigned dwords,
                                       struct pvr_rogue_usc_binary *binary_out);
 
 /* Background load program: samples the current render target using the image
@@ -54,12 +63,23 @@ bool pvr_rogue_uscgen_background_load(pco_ctx *ctx,
                                      enum pipe_format format,
                                      struct pvr_rogue_usc_binary *binary_out);
 
+/* One render target for the explicit clear draw. */
+struct pvr_clear_rt {
+   enum pipe_format format;
+   /* First PIXOUT register and its dword count. */
+   uint32_t reg;
+   uint32_t dwords;
+   uint8_t colormask;
+};
+
 /* Constant-color fragment program for an explicit masked clear draw. Applies
- * the requested color mask through the normal blend lowering (replace).
+ * the requested color mask through the normal blend lowering (replace) for
+ * every listed render target.
  */
 bool pvr_rogue_uscgen_color_clear(pco_ctx *ctx,
                                  const float color[4],
-                                 uint8_t color_mask,
+                                 const struct pvr_clear_rt *rts,
+                                 unsigned rt_count,
                                  struct pvr_rogue_usc_binary *binary_out);
 
 #endif /* PVR_ROGUE_USC_H */
