@@ -49,9 +49,11 @@ jobs:
         id: abuild_key
         env:
           ABUILD_PRIVKEY: ${{ secrets.ABUILD_PRIVKEY }}
+          ABUILD_KEYNAME: ${{ secrets.ABUILD_KEYNAME }}
         run: |
           if [ -n "$ABUILD_PRIVKEY" ]; then
-            KEY_PATH="$RUNNER_TEMP/abuild-signing.rsa"
+            KEY_NAME="${ABUILD_KEYNAME:-root-6b2a6b40.rsa}"
+            KEY_PATH="$RUNNER_TEMP/$KEY_NAME"
             printf '%s\n' "$ABUILD_PRIVKEY" > "$KEY_PATH"
             chmod 600 "$KEY_PATH"
             echo "path=$KEY_PATH" >> "$GITHUB_OUTPUT"
@@ -71,7 +73,7 @@ jobs:
       - name: Cleaning up keys and permissions (cache / artifacts)
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/abuild-signing.rsa"
+          rm -f "${{ steps.abuild_key.outputs.path }}"
           for dir in "$CCACHE_DIR" dist; do
             if [ -d "$dir" ]; then
               sudo chown -R "$(id -u):$(id -g)" "$dir"
@@ -107,3 +109,32 @@ jobs:
             release-assets/*.apk
             release-assets/APKINDEX.tar.gz
           generate_release_notes: true
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mesa-pvr-ge8320-aarch64-apk
+          path: deploy-assets
+
+      - name: Deploy to srv-web
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+          PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$PORT" "$HOST" >> ~/.ssh/known_hosts
+
+          sftp -i ~/.ssh/id_deploy -P "$PORT" -o StrictHostKeyChecking=yes "$USER@$HOST" << 'EOF'
+          put deploy-assets/* /aarch64/
+          EOF
+
+          rm -f ~/.ssh/id_deploy
