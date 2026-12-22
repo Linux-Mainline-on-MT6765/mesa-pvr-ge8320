@@ -26,6 +26,7 @@
 #include "pco_uscgen_programs.h"
 #include "winsys/pvr_drm.h"
 
+#include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
@@ -34,7 +35,6 @@
 #include "powervr_resource.h"
 #include "powervr_screen.h"
 #include "powervr_shader.h"
-
 #define POWERVR_DRM_ALLOC_SCOPE PVR_DRM_ALLOC_SCOPE_INSTANCE
 
 #define POWERVR_GENERAL_POOL_SIZE (2 * 1024 * 1024)
@@ -373,6 +373,7 @@ powervr_screen_destroy(struct pipe_screen *pscreen)
 
    powervr_screen_programs_fini(screen);
    powervr_rt_cache_fini(screen);
+   powervr_eot_cache_fini(screen);
 
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
@@ -455,6 +456,7 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
                      POWERVR_USC_POOL_SIZE, 64);
 
    powervr_rt_cache_init(screen);
+   powervr_eot_cache_init(screen);
 
    simple_mtx_init(&screen->program_lock, mtx_plain);
    screen->programs = _mesa_hash_table_create(NULL,
@@ -504,6 +506,7 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
 err_pools:
    powervr_screen_programs_fini(screen);
    powervr_rt_cache_fini(screen);
+   powervr_eot_cache_fini(screen);
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
    powervr_pool_fini(&screen->usc_pool);

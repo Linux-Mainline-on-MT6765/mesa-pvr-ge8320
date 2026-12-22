@@ -28,6 +28,28 @@ struct renderonly;
  */
 #define POWERVR_RT_CACHE_SLOTS 16
 
+/* Canonical EOT (end-of-tile) USC uploads. The program is a pure function of
+ * the two immediate PBE state words, so identical programs are shared across
+ * batches until the slot is evicted.
+ */
+#define POWERVR_EOT_CACHE_SLOTS 16
+
+struct powervr_eot_cache_entry {
+   uint64_t key;
+   struct powervr_pool_alloc code;
+   uint32_t temps;
+   unsigned pins;
+   uint64_t last_used;
+   bool valid;
+};
+
+struct powervr_eot_cache {
+   simple_mtx_t lock;
+   bool enabled;
+   uint64_t clock;
+   struct powervr_eot_cache_entry entries[POWERVR_EOT_CACHE_SLOTS];
+};
+
 struct powervr_screen {
    struct pipe_screen base;
 
@@ -67,6 +89,9 @@ struct powervr_screen {
    bool rt_cache_enabled;
    unsigned rt_cache_count;
    struct powervr_dataset *rt_cache[POWERVR_RT_CACHE_SLOTS];
+
+   /* Shared EOT USC programs, pinned while a batch can still execute them. */
+   struct powervr_eot_cache eot_cache;
 
    uint32_t max_render_size;
 };

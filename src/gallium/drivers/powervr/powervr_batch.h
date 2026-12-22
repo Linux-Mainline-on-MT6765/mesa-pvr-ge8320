@@ -73,6 +73,11 @@ struct powervr_batch {
    bool has_clear_scissor;
 
    uint32_t max_shared_regs;
+
+   /* EOT cache slots referenced by this batch's pixel-event PDS, pinned
+    * until the batch completes.
+    */
+   uint32_t eot_cache_slots;
 };
 
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
@@ -140,5 +145,8 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
                                   const uint32_t *code,
                                   uint32_t code_dwords,
                                   struct powervr_pds_raw *raw_out);
+
+void powervr_eot_cache_init(struct powervr_screen *screen);
+void powervr_eot_cache_fini(struct powervr_screen *screen);
 
 #endif /* POWERVR_BATCH_H */

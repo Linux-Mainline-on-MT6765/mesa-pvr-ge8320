@@ -12,9 +12,11 @@
 
 #include <xf86drm.h>
 
+#include "util/bitscan.h"
 #include "util/format/format_utils.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 
@@ -252,6 +254,19 @@ void powervr_batch_destroy(struct powervr_batch *batch)
    util_dynarray_foreach (&batch->uploads, struct powervr_pool_alloc, alloc)
       powervr_pool_alloc_unref(alloc);
    util_dynarray_fini(&batch->uploads);
+
+   /* The upload references are gone, so the EOT programs may be evicted. */
+   if (batch->eot_cache_slots) {
+      struct powervr_eot_cache *cache = &batch->ctx->screen->eot_cache;
+
+      simple_mtx_lock(&cache->lock);
+      u_foreach_bit (slot, batch->eot_cache_slots) {
+         assert(cache->entries[slot].pins);
+         cache->entries[slot].pins--;
+      }
+      batch->eot_cache_slots = 0;
+      simple_mtx_unlock(&cache->lock);
+   }
 
    util_dynarray_foreach (&batch->resources, struct pipe_resource *, res)
       pipe_resource_reference(res, NULL);
@@ -689,32 +704,231 @@ powervr_batch_setup_load(struct powervr_batch *batch,
    return true;
 }
 
+void
+powervr_eot_cache_init(struct powervr_screen *screen)
+{
+   struct powervr_eot_cache *cache = &screen->eot_cache;
+
+   simple_mtx_init(&cache->lock, mtx_plain);
+   cache->enabled = debug_get_bool_option("POWERVR_EOT_CACHE", true);
+   cache->clock = 0;
+   memset(cache->entries, 0, sizeof(cache->entries));
+}
+
+void
+powervr_eot_cache_fini(struct powervr_screen *screen)
+{
+   struct powervr_eot_cache *cache = &screen->eot_cache;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); i++) {
+      struct powervr_eot_cache_entry *entry = &cache->entries[i];
+
+      if (!entry->valid)
+         continue;
+
+      powervr_pool_alloc_unref(&entry->code);
+      entry->valid = false;
+   }
+
+   simple_mtx_destroy(&cache->lock);
+}
+
+static unsigned
+powervr_eot_cache_find(const struct powervr_eot_cache *cache, uint64_t key)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); i++) {
+      if (cache->entries[i].valid && cache->entries[i].key == key)
+         return i;
+   }
+
+   return POWERVR_EOT_CACHE_SLOTS;
+}
+
+/* An empty slot first, otherwise the least recently used unpinned entry. A
+ * pinned entry may still be executed by a queued batch, so it can neither be
+ * evicted nor reused.
+ */
+static unsigned
+powervr_eot_cache_victim(const struct powervr_eot_cache *cache)
+{
+   unsigned victim = POWERVR_EOT_CACHE_SLOTS;
+   uint64_t oldest = UINT64_MAX;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); i++) {
+      const struct powervr_eot_cache_entry *entry = &cache->entries[i];
+
+      if (entry->pins)
+         continue;
+
+      if (!entry->valid)
+         return i;
+
+      if (entry->last_used < oldest) {
+         oldest = entry->last_used;
+         victim = i;
+      }
+   }
+
+   return victim;
+}
+
+/* One pin per batch and slot: the batch's PDS may reference the program until
+ * the batch completes, and a second draw in the same batch does not add a
+ * second reason to keep it. The returned allocation carries a reference owned
+ * by batch->uploads.
+ */
+static void
+powervr_eot_cache_pin(struct powervr_batch *batch,
+                      struct powervr_eot_cache_entry *entry,
+                      unsigned slot,
+                      struct powervr_pool_alloc *code_out,
+                      uint32_t *temps_out)
+{
+   if (!(batch->eot_cache_slots & BITFIELD_BIT(slot))) {
+      batch->eot_cache_slots |= BITFIELD_BIT(slot);
+      entry->pins++;
+   }
+
+   powervr_pool_alloc_ref(&entry->code);
+   util_dynarray_append(&batch->uploads, entry->code);
+
+   *code_out = entry->code;
+   *temps_out = entry->temps;
+}
+
+static bool
+powervr_eot_cache_get(struct powervr_batch *batch,
+                      uint64_t key,
+                      struct powervr_pool_alloc *code_out,
+                      uint32_t *temps_out)
+{
+   struct powervr_eot_cache *cache = &batch->ctx->screen->eot_cache;
+   bool hit = false;
+
+   if (!cache->enabled)
+      return false;
+
+   simple_mtx_lock(&cache->lock);
+
+   unsigned slot = powervr_eot_cache_find(cache, key);
+   if (slot < POWERVR_EOT_CACHE_SLOTS) {
+      struct powervr_eot_cache_entry *entry = &cache->entries[slot];
+
+      entry->last_used = ++cache->clock;
+      powervr_eot_cache_pin(batch, entry, slot, code_out, temps_out);
+      hit = true;
+   }
+
+   simple_mtx_unlock(&cache->lock);
+
+   return hit;
+}
+
+/* Insert a freshly generated program. Returns false when the cache is
+ * disabled or every slot is pinned; the caller then uses a private upload.
+ */
+static bool
+powervr_eot_cache_add(struct powervr_batch *batch,
+                      uint64_t key,
+                      const struct pvr_rogue_usc_binary *eot,
+                      struct powervr_pool_alloc *code_out,
+                      uint32_t *temps_out)
+{
+   struct powervr_screen *screen = batch->ctx->screen;
+   struct powervr_eot_cache *cache = &screen->eot_cache;
+   struct powervr_pool_alloc evicted = { 0 };
+   bool stored = false;
+
+   if (!cache->enabled)
+      return false;
+
+   simple_mtx_lock(&cache->lock);
+
+   unsigned slot = powervr_eot_cache_find(cache, key);
+   if (slot < POWERVR_EOT_CACHE_SLOTS) {
+      /* Another context inserted the same program while we compiled. */
+      struct powervr_eot_cache_entry *entry = &cache->entries[slot];
+
+      entry->last_used = ++cache->clock;
+      powervr_eot_cache_pin(batch, entry, slot, code_out, temps_out);
+      stored = true;
+      goto unlock;
+   }
+
+   slot = powervr_eot_cache_victim(cache);
+   if (slot == POWERVR_EOT_CACHE_SLOTS)
+      goto unlock;
+
+   struct powervr_eot_cache_entry *entry = &cache->entries[slot];
+
+   if (entry->valid) {
+      /* Drop the old program only after unlocking; the pool lock is taken
+       * inside powervr_pool_alloc_unref().
+       */
+      evicted = entry->code;
+      entry->valid = false;
+   }
+
+   if (powervr_pool_upload_usc(&screen->usc_pool,
+                              eot->code,
+                              eot->code_size_B,
+                              &entry->code)) {
+      entry->key = key;
+      entry->temps = eot->temps;
+      entry->valid = true;
+      entry->last_used = ++cache->clock;
+      powervr_eot_cache_pin(batch, entry, slot, code_out, temps_out);
+      stored = true;
+   }
+
+unlock:
+   simple_mtx_unlock(&cache->lock);
+
+   if (evicted.block)
+      powervr_pool_alloc_unref(&evicted);
+
+   return stored;
+}
+
 static bool
 powervr_batch_setup_eot(struct powervr_batch *batch,
                         const uint32_t state_words[2],
                         uint32_t *eot_pds_data_offset_out)
 {
    struct powervr_screen *screen = batch->ctx->screen;
-   struct pvr_rogue_usc_binary eot;
+   const uint64_t key =
+      state_words[0] | ((uint64_t)state_words[1] << 32);
    struct powervr_pool_alloc eot_code;
+   struct pvr_rogue_usc_binary eot;
    struct powervr_pds_upload upl;
    pdsc_program *p;
+   uint32_t temps;
    void *map;
 
-   if (!pvr_rogue_uscgen_eot(screen->pco, state_words[0], state_words[1], &eot))
-      return false;
+   if (!powervr_eot_cache_get(batch, key, &eot_code, &temps)) {
+      if (!pvr_rogue_uscgen_eot(screen->pco, state_words[0], state_words[1],
+                               &eot))
+         return false;
 
-   map = powervr_batch_upload(batch,
-                              &screen->usc_pool,
-                              eot.code_size_B + 32,
-                              64,
-                              &eot_code);
-   if (!map) {
+      temps = eot.temps;
+
+      if (!powervr_eot_cache_add(batch, key, &eot, &eot_code, &temps)) {
+         map = powervr_batch_upload(batch,
+                                    &screen->usc_pool,
+                                    eot.code_size_B + 32,
+                                    64,
+                                    &eot_code);
+         if (!map) {
+            ralloc_free(eot.shader);
+            return false;
+         }
+
+         memcpy(map, eot.code, eot.code_size_B);
+         memset((uint8_t *)map + eot.code_size_B, 0, 32);
+      }
+
       ralloc_free(eot.shader);
-      return false;
    }
-   memcpy(map, eot.code, eot.code_size_B);
-   memset((uint8_t *)map + eot.code_size_B, 0, 32);
 
    p = pdsc_precomp_pixel_event_eor_variant(NULL, 0);
    if (!powervr_batch_pds_upload(batch,
@@ -724,12 +938,11 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
                                 pdsc_program_data_size(p),
                                 &upl)) {
       ralloc_free(p);
-      ralloc_free(eot.shader);
       return false;
    }
 
    pdsc_patch_pixel_event(p,
-                          eot.temps,
+                          temps,
                           eot_code.dev_addr.addr,
                           0,
                           NULL,
@@ -738,7 +951,6 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
 
    *eot_pds_data_offset_out = upl.data_offset;
 
-   ralloc_free(eot.shader);
    return true;
 }
 
