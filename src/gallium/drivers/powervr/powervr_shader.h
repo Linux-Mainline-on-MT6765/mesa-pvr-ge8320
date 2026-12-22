@@ -81,6 +81,8 @@ powervr_variant_get(struct powervr_context *ctx,
                     uint16_t fs_output_format,
                     bool clip_halfz);
 
+void powervr_variant_ref(struct powervr_variant *variant);
+
 void powervr_variant_unref(struct powervr_context *ctx,
                            struct powervr_variant *variant);
 

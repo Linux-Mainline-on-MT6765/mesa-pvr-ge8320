@@ -56,9 +56,30 @@ struct powervr_ppp_params {
    bool fs_uses_w;
    bool has_psiz;
    uint32_t flatshade_vtx;
+
+   /* Explicit clear draw: no PDS state, pretransformed screen-space vertices
+    * and no color output when tagwrite_disable is set.
+    */
+   bool tagwrite_disable;
+   /* The clear draw has a fragment program (masked color clear). */
+   bool has_fs;
+   uint32_t clear_pds_shader_base;
+   uint32_t clear_pds_texunicode_base;
+   uint32_t clear_pds_varying_base;
+   uint32_t clear_pds_uniform_base;
+   uint32_t clear_pds_sizeinfo1;
+   uint32_t clear_pds_sizeinfo2;
 };
 
 uint32_t powervr_ppp_pack_draw(uint32_t *dst,
+                               const struct powervr_ppp_params *params);
+
+/* Pack the ISP state of an explicit clear draw: pretransformed vertices, no
+ * fragment program and no PDS state. Uses dcmpmode, dwritedisable,
+ * dfbztestenable, sref, scmpmode, the stencil ops, swmask and scmpmask from
+ * params.
+ */
+uint32_t powervr_ppp_pack_clear(uint32_t *dst,
                                const struct powervr_ppp_params *params);
 
 /* Map a Gallium primitive to the ISP object type. */

@@ -30,11 +30,14 @@
 #include "csbgen/rogue/vdm.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pco/pco_data.h"
+#include "pco/pvr_rogue_usc.h"
+#include "pco_uscgen_programs.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_precomp_programs.h"
 #include "pdsc/programs/pdsc_coeff.h"
 #include "pdsc/programs/pdsc_descriptor.h"
 #include "pdsc/programs/pdsc_kick_usc.h"
+#include "pdsc/programs/pdsc_vertex.h"
 #include "pdsc/programs/pdsc_vertex.h"
 #include "pds/pvr_pds.h"
 #include "winsys/pvr_drm.h"
@@ -977,7 +980,7 @@ powervr_dsa_params(struct powervr_context *ctx,
    const bool depth_write = depth_test && dsa->depth_writemask;
    const bool stencil_test = dsa && dsa->stencil[0].enabled;
 
-   params->dbenable = depth_test;
+   params->dbenable = false;
    params->dcmpmode = depth_test ? powervr_cmpmode(dsa->depth_func)
                                  : ROGUE_TA_CMPMODE_ALWAYS;
    params->dwritedisable = !depth_write;
@@ -1248,6 +1251,7 @@ powervr_emit_draw(struct powervr_batch *batch,
    }
 
    batch->has_draws = true;
+   batch->has_color_writes |= batch->fb->nr_atts != 0;
    ok = true;
 
 out:
@@ -1341,6 +1345,12 @@ powervr_draw_vbo(struct pipe_context *pctx,
       return;
    }
 
+   /* The fragment job carries one ISP scissor; a scissored background clear
+    * must not clip later draws of the same batch.
+    */
+   if (ctx->recording && ctx->recording->has_clear_scissor)
+      powervr_context_flush(ctx, NULL, 0);
+
    if (!powervr_batch_ensure(ctx))
       return;
 
@@ -1358,6 +1368,11 @@ powervr_draw_vbo(struct pipe_context *pctx,
                                      clip_halfz);
       if (!variant)
          continue;
+
+      /* Keep the variant (and its USC code) alive until this batch's GPU
+       * work completes, even if the screen cache evicts it meanwhile.
+       */
+      powervr_batch_add_variant(ctx->recording, variant);
 
       params.variant = variant;
       params.prim = info->mode;
@@ -1410,10 +1425,189 @@ powervr_draw_vbo(struct pipe_context *pctx,
       }
 
       powervr_emit_draw(ctx->recording, variant, &params);
-      powervr_variant_unref(ctx, variant);
 
-next:;
+next:
+      powervr_variant_unref(ctx, variant);
    }
+}
+
+/* Explicit clipped clear draw. Uses a pretransformed screen-space triangle
+ * strip: a passthrough vertex shader for the rectangle and, for color clears,
+ * a constant-color fragment program with replace blending and the requested
+ * color mask. Depth/stencil clears use ALWAYS tests with the requested write
+ * enables.
+ */
+static bool
+powervr_emit_clear_draw(struct powervr_context *ctx,
+                        const union pipe_color_union *color,
+                        bool has_color,
+                        uint8_t color_mask,
+                        bool has_depth,
+                        double depth,
+                        bool has_stencil,
+                        unsigned stencil,
+                        uint8_t stencil_mask,
+                        const struct pipe_scissor_state *scissor)
+{
+   struct powervr_batch *batch = ctx->recording;
+   struct powervr_screen *screen = ctx->screen;
+   struct powervr_framebuffer_state *fb = ctx->fb;
+   const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
+   struct powervr_pool_alloc valloc, usc_alloc, ppp_alloc;
+   struct powervr_pds_raw raw;
+   struct powervr_vdm_vs vdm_vs;
+   struct powervr_vdm_index index;
+   struct powervr_ppp_params params = { 0 };
+   pdsc_program *vertex_shader;
+   const pco_precomp_data *precomp;
+   uint32_t x0 = 0, y0 = 0, x1 = fb->base.width, y1 = fb->base.height;
+   uint32_t word_count;
+
+   if (has_color && !fb->nr_atts)
+      has_color = false;
+   if ((has_depth || has_stencil) && !fb->has_zs)
+      has_depth = has_stencil = false;
+
+   if (!has_color && !has_depth && !has_stencil)
+      return true;
+
+   if (scissor && scissor->maxx > scissor->minx && scissor->maxy > scissor->miny) {
+      x0 = MAX2(x0, scissor->minx);
+      y0 = MAX2(y0, scissor->miny);
+      x1 = MIN2(x1, scissor->maxx);
+      y1 = MIN2(y1, scissor->maxy);
+   }
+
+   if (x0 >= x1 || y0 >= y1)
+      return true;
+
+   {
+      const float z = has_depth ? (float)depth : 0.0f;
+      const float vertices[4][3] = {
+         { (float)x0, (float)y0, z },
+         { (float)x0, (float)y1, z },
+         { (float)x1, (float)y0, z },
+         { (float)x1, (float)y1, z },
+      };
+      void *map = powervr_batch_upload(batch,
+                                      &screen->general_pool,
+                                      sizeof(vertices),
+                                      4,
+                                      &valloc);
+
+      if (!map)
+         return false;
+
+      memcpy(map, vertices, sizeof(vertices));
+   }
+
+   /* VS passthrough USC program. */
+   precomp = (const pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_COMMON];
+   {
+      const uint32_t size = precomp->size_dwords * sizeof(uint32_t);
+      void *map = powervr_batch_upload(batch,
+                                       &screen->usc_pool,
+                                       size + 32,
+                                       64,
+                                       &usc_alloc);
+
+      if (!map)
+         return false;
+
+      memcpy(map, precomp->binary, size);
+      memset((uint8_t *)map + size, 0, 32);
+   }
+
+   /* Vertex PDS program: four vertices of three floats. */
+   vertex_shader = pdsc_precomp_vertex_shader_variant(NULL, 0);
+   if (!vertex_shader)
+      return false;
+
+   if (!powervr_batch_pds_raw_upload(batch,
+                                    NULL,
+                                    pdsc_program_data_size(vertex_shader),
+                                    NULL,
+                                    pdsc_program_code_size(vertex_shader),
+                                    &raw)) {
+      ralloc_free(vertex_shader);
+      return false;
+   }
+
+   memcpy((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_size),
+          pdsc_program_code(vertex_shader),
+          pdsc_program_code_size(vertex_shader));
+
+   pdsc_patch_vertex_shader(vertex_shader,
+                            3,
+                            valloc.dev_addr.addr,
+                            3 * sizeof(float),
+                            false,
+                            0,
+                            0,
+                            usc_alloc.dev_addr.addr,
+                            raw.map);
+
+   vdm_vs = (struct powervr_vdm_vs){
+      .vtxins = 3,
+      .vtxouts = 4,
+      .pds_temps = pdsc_program_temps_used(vertex_shader),
+      .pds_data_dwords = raw.data_size,
+      .vs_data_addr = raw.data_offset,
+      .vs_code_addr = raw.code_offset,
+      .flatshade_control = ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_0,
+   };
+   ralloc_free(vertex_shader);
+
+   pvr_rogue_calc_vertex_cam_size(dev_info,
+                                  vdm_vs.vtxouts,
+                                  true,
+                                  &vdm_vs.cam_size,
+                                  &vdm_vs.max_instances);
+
+   {
+      uint32_t *ppp = powervr_batch_upload(batch,
+                                          &screen->general_pool,
+                                          24 * sizeof(uint32_t),
+                                          4,
+                                          &ppp_alloc);
+      if (!ppp)
+         return false;
+
+      params = (struct powervr_ppp_params){
+         .dcmpmode = ROGUE_TA_CMPMODE_ALWAYS,
+         .dwritedisable = !has_depth,
+         .dfbztestenable = has_depth || has_stencil,
+         .sref = has_stencil ? (stencil & 0xff) : 0,
+         .scmpmode = ROGUE_TA_CMPMODE_ALWAYS,
+         .sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+         .sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+         .sop3 = has_stencil ? ROGUE_TA_ISPB_STENCILOP_REPLACE
+                             : ROGUE_TA_ISPB_STENCILOP_KEEP,
+         .swmask = has_stencil ? (stencil_mask & 0xff) : 0,
+         .scmpmask = 0xff,
+         .tagwrite_disable = !has_color,
+      };
+
+      word_count = powervr_ppp_pack_clear(ppp, &params);
+      powervr_vdm_emit_ppp(&batch->vdm, ppp_alloc.dev_addr, word_count);
+   }
+
+   /* The PPP state update must precede the geometry that consumes it. */
+   powervr_vdm_emit_vs(&batch->vdm, &vdm_vs);
+
+   index = (struct powervr_vdm_index){
+      .indexed = false,
+      .index_count = 4,
+      .instance_count = 1,
+      .topology = ROGUE_VDMCTRL_PRIMITIVE_TOPOLOGY_TRI_STRIP,
+   };
+   powervr_vdm_emit_index(&batch->vdm, &index);
+
+   batch->has_draws = true;
+   if (has_color && color_mask)
+      batch->has_color_writes = true;
+
+   return true;
 }
 
 static void
@@ -1432,17 +1626,14 @@ powervr_clear(struct pipe_context *pctx,
    const bool has_zs =
       (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) && ctx->fb &&
       ctx->fb->has_zs;
-   bool partial = false;
+   const bool clear_depth = has_zs && (buffers & PIPE_CLEAR_DEPTH);
+   const bool clear_stencil = has_zs && (buffers & PIPE_CLEAR_STENCIL);
+   const bool color_full = has_color && (color_clear_mask & 0xf) == 0xf;
    bool has_scissor = false;
+   bool color_draw, ds_draw;
 
    if (!has_color && !has_zs)
       return;
-
-   /* One nibble per render target holds its RGBA write mask. */
-   if (has_color && (color_clear_mask & 0xf) != 0xf)
-      partial = true;
-   if ((buffers & PIPE_CLEAR_STENCIL) && stencil_clear_mask != 0xff)
-      partial = true;
 
    /* A scissored clear is clipped by the ISP scissor of its own batch. */
    if (scissor && ctx->fb &&
@@ -1451,41 +1642,44 @@ powervr_clear(struct pipe_context *pctx,
         scissor->maxy < ctx->fb->base.height))
       has_scissor = true;
 
-   /* Masked clears need an explicit clear draw; until that is implemented,
-    * leave the target untouched rather than corrupt it.
-    */
-   if (partial) {
-      static bool warned;
+   color_draw = has_color && (!color_full || has_scissor);
+   ds_draw = has_zs && (clear_depth || clear_stencil);
 
-      if (!warned) {
-         mesa_logw("powervr: partial/masked clears are not implemented yet");
-         warned = true;
-      }
-      return;
-   }
+   /* Fast path: a full, unscissored color clear uses the background object. */
+   if (has_color && !color_draw) {
+      if (ctx->recording && ctx->recording->has_draws)
+         powervr_context_flush(ctx, NULL, 0);
 
-   if (ctx->recording && ctx->recording->has_draws)
-      powervr_context_flush(ctx, NULL, 0);
+      if (!powervr_batch_ensure(ctx))
+         return;
 
-   if (!powervr_batch_ensure(ctx))
-      return;
-
-   if (has_color) {
       if (!powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format)) {
          powervr_context_flush(ctx, NULL, 0);
          if (!powervr_batch_ensure(ctx))
             return;
          powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format);
       }
+
+      if (has_scissor) {
+         ctx->recording->clear_scissor = *scissor;
+         ctx->recording->has_clear_scissor = true;
+      }
    }
 
-   if (has_zs)
-      powervr_batch_clear_zs(ctx->recording, ctx->fb->zs.format, depth,
-                             stencil, buffers, stencil_clear_mask);
+   if (color_draw || ds_draw) {
+      if (!powervr_batch_ensure(ctx))
+         return;
 
-   if (has_scissor) {
-      ctx->recording->clear_scissor = *scissor;
-      ctx->recording->has_clear_scissor = true;
+      if (color_draw &&
+          !powervr_emit_clear_draw(ctx, color, true, color_clear_mask & 0xf,
+                                   false, 0.0, false, 0, 0, scissor))
+         powervr_context_flush(ctx, NULL, 0);
+
+      if (ds_draw &&
+          !powervr_emit_clear_draw(ctx, NULL, false, 0, clear_depth, depth,
+                                   clear_stencil, stencil,
+                                   stencil_clear_mask, scissor))
+         powervr_context_flush(ctx, NULL, 0);
    }
 }
 

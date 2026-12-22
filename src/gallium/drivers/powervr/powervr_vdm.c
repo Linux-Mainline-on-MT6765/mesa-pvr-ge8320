@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "util/macros.h"
+#include "util/format/format_utils.h"
 #include "util/u_math.h"
 
 #include "common/pvr_device_info.h"
@@ -301,7 +302,7 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    POWERVR_PACK (stream_ptr, CR_ISP_ZLSCTL, value) {
       const struct powervr_zls *zls = &params->zls;
 
-      value.zonlyrender = false;
+      value.zonlyrender = params->z_only_render;
       value.forcezload = zls->zload || zls->sload;
       value.forcezstore = zls->zstore || zls->sstore;
       value.zloaden = zls->zload;
@@ -318,14 +319,21 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_ISP_ZLSCTL_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_ZLOAD_BASE, value) {
-      value.addr = params->zls.present ? params->zls.zload_addr
-                                      : PVR_DEV_ADDR_INVALID;
+      if (params->zls.present && params->zls.has_depth)
+         value.addr = params->zls.zload_addr;
    }
    stream_ptr += ROGUE_CR_ISP_ZLOAD_BASE_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_STENCIL_LOAD_BASE, value) {
-      value.addr = params->zls.has_stencil ? params->zls.sload_addr
-                                          : PVR_DEV_ADDR_INVALID;
+      if (params->zls.present && params->zls.has_stencil) {
+         value.addr = params->zls.sload_addr;
+
+         /* The separate stencil base is only enabled when the buffer does
+          * not already contain a depth component; packed depth/stencil uses
+          * the Z base and preserves the untouched aspect through it.
+          */
+         value.enable = !params->zls.has_depth;
+      }
    }
    stream_ptr += ROGUE_CR_ISP_STENCIL_LOAD_BASE_length;
 
@@ -363,8 +371,24 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_USC_PIXEL_OUTPUT_CTRL_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_BGOBJDEPTH, value) {
-      value.value = params->bgobj_depth_present ? (uint32_t)params->bgobj_depth
-                                                : fui(1.0f);
+      /* The register format must match ZLS_STORE_FORMAT; an out-of-range
+       * value is undefined behaviour in the ISP.
+       */
+      const float depth = params->bgobj_depth_present
+                             ? (float)params->bgobj_depth
+                             : 1.0f;
+
+      switch ((enum ROGUE_CR_ZLS_FORMAT_TYPE)params->zls.zstore_format) {
+      case ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT:
+         value.value = _mesa_float_to_unorm(depth, 16);
+         break;
+      case ROGUE_CR_ZLS_FORMAT_TYPE_24BITINT:
+         value.value = _mesa_float_to_unorm(depth, 24);
+         break;
+      default:
+         value.value = fui(depth);
+         break;
+      }
    }
    stream_ptr += ROGUE_CR_ISP_BGOBJDEPTH_length;
 

@@ -240,6 +240,19 @@ void powervr_nir_prepare(nir_shader *vs, nir_shader *fs, bool clip_halfz)
    if (vs && !clip_halfz)
       NIR_PASS(_, vs, nir_lower_clip_halfz);
 
+   /* Internal Mesa shaders (clear quads, drawpixels) address vertex inputs
+    * with the legacy attribute locations. PCO expects GENERIC0..15 and the
+    * Gallium vertex element order maps element i to GENERIC i, so shift the
+    * legacy slots up. This keeps POS at GENERIC0, which is the only input the
+    * clear quad shader uses.
+    */
+   if (vs) {
+      nir_foreach_shader_in_variable (var, vs) {
+         if (var->data.location < VERT_ATTRIB_GENERIC0)
+            var->data.location += VERT_ATTRIB_GENERIC0;
+      }
+   }
+
    if (fs)
       NIR_PASS(_, fs, nir_lower_fragcolor, 1);
 }

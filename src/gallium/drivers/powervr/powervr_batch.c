@@ -30,6 +30,9 @@
 #include "csbgen/rogue/cr.h"
 #include "csbgen/rogue/pbestate.h"
 #include "csbgen/rogue/ipf.h"
+#include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/texstate.h"
+#include "csbgen/rogue/vdm.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_precomp_programs.h"
@@ -38,7 +41,10 @@
 #include "pdsc/programs/pdsc_kick_usc.h"
 #include "pdsc/programs/pdsc_pixel_event.h"
 #include "pdsc/programs/pdsc_texture_uniform.h"
+#include "pdsc/programs/pdsc_vertex.h"
+#include "pco/pco.h"
 #include "pco/pvr_rogue_usc.h"
+#include "pco_uscgen_programs.h"
 #include "winsys/pvr_drm.h"
 
 #include "powervr_context.h"
@@ -46,6 +52,7 @@
 #include "powervr_fence.h"
 #include "powervr_ppp.h"
 #include "powervr_resource.h"
+#include "powervr_sampler.h"
 #include "powervr_screen.h"
 #include "powervr_shader.h"
 #include "powervr_vdm.h"
@@ -98,6 +105,14 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
 
    pipe_resource_reference(&ref, res);
    util_dynarray_append(&batch->resources, ref);
+   return true;
+}
+
+bool powervr_batch_add_variant(struct powervr_batch *batch,
+                               struct powervr_variant *variant)
+{
+   powervr_variant_ref(variant);
+   util_dynarray_append(&batch->variants, variant);
    return true;
 }
 
@@ -223,6 +238,7 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    util_dynarray_init(&batch->vdm, NULL);
    util_dynarray_init(&batch->uploads, NULL);
    util_dynarray_init(&batch->resources, NULL);
+   util_dynarray_init(&batch->variants, NULL);
    util_dynarray_init(&batch->bos, NULL);
 
    return batch;
@@ -240,6 +256,10 @@ void powervr_batch_destroy(struct powervr_batch *batch)
    util_dynarray_foreach (&batch->resources, struct pipe_resource *, res)
       pipe_resource_reference(res, NULL);
    util_dynarray_fini(&batch->resources);
+
+   util_dynarray_foreach (&batch->variants, struct powervr_variant *, variant)
+      powervr_variant_unref(batch->ctx, *variant);
+   util_dynarray_fini(&batch->variants);
 
    util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref)
       pvr_drm_bo_unref(ref->bo);
@@ -295,38 +315,10 @@ bool powervr_batch_clear(struct powervr_batch *batch,
       return false;
 
    batch->has_clear = true;
+   batch->has_color_writes = true;
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
-}
-
-void powervr_batch_clear_zs(struct powervr_batch *batch,
-                            enum pipe_format format,
-                            double depth,
-                            unsigned stencil,
-                            unsigned buffers,
-                            uint8_t stencil_mask)
-{
-   if (buffers & PIPE_CLEAR_DEPTH) {
-      switch (format) {
-      case PIPE_FORMAT_Z16_UNORM:
-         batch->clear_depth = _mesa_float_to_unorm((float)depth, 16);
-         break;
-      case PIPE_FORMAT_Z24X8_UNORM:
-      case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-         batch->clear_depth = _mesa_float_to_unorm((float)depth, 24);
-         break;
-      default:
-         batch->clear_depth = fui((float)depth);
-         break;
-      }
-      batch->has_depth_clear = true;
-   }
-
-   if (buffers & PIPE_CLEAR_STENCIL) {
-      batch->clear_stencil = stencil & stencil_mask & 0xff;
-      batch->has_stencil_clear = true;
-   }
 }
 
 static void
@@ -353,7 +345,8 @@ powervr_get_pbe_surf_params(const struct powervr_framebuffer_state *fb,
       },
       .pbe_packmode = ROGUE_PBESTATE_PACKMODE_U8U8U8U8,
       .source_format = ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL,
-      .mem_layout = PVR_ROGUE_MEMLAYOUT_LINEAR,
+      .mem_layout = att->twiddled ? PVR_ROGUE_MEMLAYOUT_TWIDDLED
+                                 : PVR_ROGUE_MEMLAYOUT_LINEAR,
       .down_scale = 0,
       .nr_components = util_format_get_nr_components(att->format),
       .is_normalized = true,
@@ -572,7 +565,7 @@ powervr_batch_submit(struct powervr_batch *batch,
    uint32_t ppp_terminate_words[3];
    int ret;
 
-   assert(fb && fb->nr_atts && batch->rt);
+   assert(fb && (fb->nr_atts || fb->has_zs) && batch->rt);
 
    if (!batch->has_draws && !batch->has_clear && !batch->has_depth_clear &&
        !batch->has_stencil_clear) {
@@ -590,7 +583,10 @@ powervr_batch_submit(struct powervr_batch *batch,
 
       if (fb->nr_atts) {
          powervr_get_pbe_surf_params(fb, &surf, &render, PIPE_FORMAT_NONE);
-         render.z_only_render = !batch->has_clear && !batch->has_draws;
+         /* A depth/stencil-only clear draw must not enable an unprogrammed
+          * color background: only geometry that writes color sets this.
+          */
+         render.z_only_render = !batch->has_color_writes;
       } else {
          render.z_only_render = true;
       }
@@ -609,24 +605,37 @@ powervr_batch_submit(struct powervr_batch *batch,
       const bool has_depth = util_format_has_depth(zs_desc);
       const bool has_stencil = util_format_has_stencil(zs_desc);
 
+      /* A batch that neither draws nor clears depth/stencil leaves both
+       * aspects untouched in memory: don't load or store them, which also
+       * keeps a color-only background object from rewriting depth.
+       */
+      const bool zs_touched = batch->has_draws || batch->has_depth_clear ||
+                              batch->has_stencil_clear;
+
       frag.zls = (struct powervr_zls){
          .present = true,
          .has_depth = has_depth,
          .has_stencil = has_stencil,
-         .x_extent = align(fb->base.width, 32) / 16 - 1,
-         .y_extent = align(fb->base.height, 32) / 16 - 1,
+         /* The ISP walks 16x16 tiles while ZLS addresses 32x32 backing
+          * rows: on GE8320 at 1x the extent is align(physical, 32) / 16 - 1.
+          */
+         .x_extent = align(zs->width, 32) / 16 - 1,
+         .y_extent = align(zs->height, 32) / 16 - 1,
          .zload_format = powervr_zls_format(zs->format),
          .zstore_format = powervr_zls_format(zs->format),
          .load_twiddled = zs->twiddled,
          .store_twiddled = zs->twiddled,
-         .zload = has_depth,
-         .zstore = has_depth,
-         .sload = has_stencil,
-         .sstore = has_stencil,
+         .zload = has_depth && zs_touched,
+         .zstore = has_depth && zs_touched,
+         .sload = has_stencil && zs_touched,
+         .sstore = has_stencil && zs_touched,
          .zload_addr = zs->addr,
          .sload_addr = zs->addr,
-         .zls_stride = zs->pitch * align(zs->height, 32),
-         .sls_stride = zs->pitch * align(zs->height, 32),
+         /* Byte layer sizes, zero for an absent aspect. Packed depth/stencil
+          * shares one layer size.
+          */
+         .zls_stride = has_depth ? (uint32_t)zs->layer_size : 0,
+         .sls_stride = has_stencil ? (uint32_t)zs->layer_size : 0,
       };
    }
 
@@ -656,14 +665,10 @@ powervr_batch_submit(struct powervr_batch *batch,
       frag.process_empty_tiles = true;
    }
 
-   if (batch->has_depth_clear || batch->has_stencil_clear) {
-      frag.enable_bg_tag = true;
-      frag.process_empty_tiles = true;
-   }
-
    frag.bgnd_words[0] = bgnd_words[0];
    frag.bgnd_words[1] = bgnd_words[1];
    frag.bgnd_words[2] = bgnd_words[2];
+   frag.z_only_render = !batch->has_color_writes;
 
    pvr_rogue_calc_tiles_in_flight(dev_info,
                                    pvr_drm_runtime(screen->drm),

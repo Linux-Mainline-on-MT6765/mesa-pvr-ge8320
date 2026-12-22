@@ -120,6 +120,8 @@ struct powervr_frag_params {
 
    bool enable_bg_tag;
    bool process_empty_tiles;
+   /* No color writes at all in this fragment job (depth/stencil-only clear). */
+   bool z_only_render;
 };
 
 /* Pack the two ISP scissor words. Maxima are exclusive pixel coordinates. */

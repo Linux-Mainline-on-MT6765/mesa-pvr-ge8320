@@ -426,12 +426,16 @@ powervr_attachment_init(struct powervr_attachment *att,
    att->first_layer = surf->first_layer;
    att->last_layer = surf->last_layer;
    att->pitch = res->level[surf->level].pitch;
-   att->width = surf->texture->width0;
-   att->height = surf->texture->height0;
+   att->width = MAX2(surf->texture->width0 >> surf->level, 1);
+   att->height = MAX2(surf->texture->height0 >> surf->level, 1);
    /* dev_addr already includes any intra-page offset the kernel placed in
-    * the VMA; don't add the full physical offset a second time.
+    * the VMA; the layout offset starts at zero within the BO, so add only
+    * the level and layer offsets, never the imported handle offset again.
     */
-   att->addr = res->dev_addr;
+   att->addr = PVR_DEV_ADDR_OFFSET(res->dev_addr,
+                                   res->layout.level[surf->level].offset +
+                                      (uint64_t)surf->first_layer *
+                                         res->layout.layer_stride);
    att->is_x8 = util_format_has_alpha(surf->format) &&
                 util_format_get_component_bits(surf->format,
                                               UTIL_FORMAT_COLORSPACE_RGB,
@@ -441,6 +445,14 @@ powervr_attachment_init(struct powervr_attachment *att,
                                              0) == 8 &&
                desc->swizzle[0] == PIPE_SWIZZLE_Z;
    att->twiddled = res->layout.twiddled;
+   if (att->twiddled) {
+      att->layer_size = res->layout.layer_stride;
+   } else if (util_format_is_depth_or_stencil(surf->format)) {
+      /* The ZLS works on 32x32 tiles: the resource layout pads the extent. */
+      att->layer_size = (uint64_t)att->pitch * align(att->height, 32);
+   } else {
+      att->layer_size = (uint64_t)att->pitch * att->height;
+   }
    (void)plane;
 }
 

@@ -216,6 +216,147 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
    return dst - start;
 }
 
+uint32_t powervr_ppp_pack_clear(uint32_t *dst,
+                               const struct powervr_ppp_params *params)
+{
+   uint32_t *start = dst;
+
+   POWERVR_PACK (dst, TA_STATE_HEADER, header) {
+      header.pres_stream_out_size = true;
+      header.pres_ppp_ctrl = true;
+      header.pres_varying_word2 = true;
+      header.pres_varying_word1 = true;
+      header.pres_varying_word0 = true;
+      header.pres_outselects = true;
+      header.pres_wclamp = true;
+      header.pres_region_clip = true;
+      header.pres_pds_state_ptr2 = false;
+      header.pres_pds_state_ptr1 = params->has_fs;
+      header.pres_pds_state_ptr0 = params->has_fs;
+      header.pres_ispctl_fb = true;
+      header.pres_ispctl_fa = true;
+      header.pres_ispctl = true;
+   }
+   dst += ROGUE_TA_STATE_HEADER_length;
+
+   POWERVR_PACK (dst, TA_STATE_ISPCTL, ispctl) {
+      ispctl.upass = 0;
+      ispctl.tagwritedisable = params->tagwrite_disable;
+      ispctl.two_sided = false;
+      ispctl.bpres = true;
+      ispctl.dbenable = false;
+      ispctl.vistest = false;
+      ispctl.scenable = false;
+   }
+   dst += ROGUE_TA_STATE_ISPCTL_length;
+
+   POWERVR_PACK (dst, TA_STATE_ISPA, ispa) {
+      ispa.objtype = ROGUE_TA_OBJTYPE_TRIANGLE;
+      ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+      ispa.dcmpmode = (enum ROGUE_TA_CMPMODE)params->dcmpmode;
+      ispa.dwritedisable = params->dwritedisable;
+      ispa.dfbztestenable = params->dfbztestenable;
+      ispa.sref = params->sref;
+      ispa.pointlinewidth = 15;
+   }
+   dst += ROGUE_TA_STATE_ISPA_length;
+
+   POWERVR_PACK (dst, TA_STATE_ISPB, ispb) {
+      ispb.scmpmode = (enum ROGUE_TA_CMPMODE)params->scmpmode;
+      ispb.sop1 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop1;
+      ispb.sop2 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop2;
+      ispb.sop3 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop3;
+      ispb.swmask = params->swmask;
+      ispb.scmpmask = params->scmpmask;
+   }
+   dst += ROGUE_TA_STATE_ISPB_length;
+
+   if (params->has_fs) {
+      POWERVR_PACK (dst, TA_STATE_PDS_SHADERBASE, shaderbase) {
+         shaderbase.addr = PVR_DEV_ADDR(params->clear_pds_shader_base);
+      }
+      dst += ROGUE_TA_STATE_PDS_SHADERBASE_length;
+
+      POWERVR_PACK (dst, TA_STATE_PDS_TEXUNICODEBASE, texbase) {
+         texbase.addr = PVR_DEV_ADDR(params->clear_pds_texunicode_base);
+      }
+      dst += ROGUE_TA_STATE_PDS_TEXUNICODEBASE_length;
+
+      *dst++ = params->clear_pds_sizeinfo1;
+      *dst++ = params->clear_pds_sizeinfo2;
+
+      POWERVR_PACK (dst, TA_STATE_PDS_VARYINGBASE, varyingbase) {
+         varyingbase.addr = PVR_DEV_ADDR(params->clear_pds_varying_base);
+      }
+      dst += ROGUE_TA_STATE_PDS_VARYINGBASE_length;
+
+      POWERVR_PACK (dst, TA_STATE_PDS_UNIFORMDATABASE, uniformbase) {
+         uniformbase.addr = PVR_DEV_ADDR(params->clear_pds_uniform_base);
+      }
+      dst += ROGUE_TA_STATE_PDS_UNIFORMDATABASE_length;
+   }
+
+   POWERVR_PACK (dst, TA_REGION_CLIP0, clip0) {
+      clip0.mode = ROGUE_TA_REGION_CLIP_MODE_OUTSIDE;
+      clip0.left = 0;
+      clip0.right = ROGUE_TA_REGION_CLIP_MAX;
+   }
+   dst += ROGUE_TA_REGION_CLIP0_length;
+
+   POWERVR_PACK (dst, TA_REGION_CLIP1, clip1) {
+      clip1.top = 0;
+      clip1.bottom = ROGUE_TA_REGION_CLIP_MAX;
+   }
+   dst += ROGUE_TA_REGION_CLIP1_length;
+
+   POWERVR_PACK (dst, TA_WCLAMP, wclamp) {
+      wclamp.val = fui(1.0e-13f);
+   }
+   dst += ROGUE_TA_WCLAMP_length;
+
+   POWERVR_PACK (dst, TA_OUTPUT_SEL, outsel) {
+      outsel.rhw_pres = true;
+      outsel.tsp_unclamped_z_pres = false;
+      outsel.vtxsize = 4;
+      outsel.psprite_size_pres = false;
+   }
+   dst += ROGUE_TA_OUTPUT_SEL_length;
+
+   POWERVR_PACK (dst, TA_STATE_VARYING0, varying0) {
+      varying0.f32_linear = 0;
+      varying0.f32_flat = 0;
+      varying0.f32_npc = 0;
+   }
+   dst += ROGUE_TA_STATE_VARYING0_length;
+
+   POWERVR_PACK (dst, TA_STATE_VARYING1, varying1) {
+      varying1.f16_linear = 0;
+      varying1.f16_flat = 0;
+      varying1.f16_npc = 0;
+   }
+   dst += ROGUE_TA_STATE_VARYING1_length;
+
+   POWERVR_PACK (dst, TA_STATE_VARYING2, varying2) {
+      varying2.output_clip_planes = 0;
+   }
+   dst += ROGUE_TA_STATE_VARYING2_length;
+
+   POWERVR_PACK (dst, TA_STATE_PPP_CTRL, ctrl) {
+      ctrl.drawclippededges = true;
+      ctrl.wclampen = true;
+      ctrl.clip_mode = ROGUE_TA_CLIP_MODE_FRONT_REAR;
+      ctrl.pretransform = true;
+      ctrl.cullmode = ROGUE_TA_CULLMODE_NO_CULLING;
+      ctrl.flatshade_vtx = ROGUE_TA_FLATSHADE_VTX_VERTEX_0;
+   }
+   dst += ROGUE_TA_STATE_PPP_CTRL_length;
+
+   POWERVR_PACK (dst, TA_STATE_STREAM_OUT0, so0) {}
+   dst += ROGUE_TA_STATE_STREAM_OUT0_length;
+
+   return dst - start;
+}
+
 uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t tx, uint32_t ty)
 {
    uint32_t *start = dst;

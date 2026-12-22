@@ -35,8 +35,11 @@ powervr_create_shader_state(struct pipe_context *pctx,
    shader->stage = stage;
    shader->serial = ++powervr_shader_serial;
 
-   /* Own the input NIR: the backend links and rewrites variants of it. */
-   shader->nir = nir_shader_clone(NULL, state->ir.nir);
+   /* Adopt the input NIR: Gallium transfers ownership of pipe_shader_state's
+    * NIR to the driver, and the backend links and rewrites variants of it.
+    * Cloning here would leak the original.
+    */
+   shader->nir = state->ir.nir;
    if (!shader->nir) {
       FREE(shader);
       return NULL;
@@ -129,6 +132,39 @@ powervr_variant_key_init(struct powervr_context *ctx,
    }
 }
 
+/* Bounded variant cache. Every entry owns one reference; a variant is only
+ * evicted while that is the sole reference, i.e. no context or in-flight
+ * batch still uses its USC code.
+ */
+#define POWERVR_VARIANT_CACHE_MAX 64
+
+static void
+powervr_variant_cache_trim(struct powervr_screen *screen)
+{
+   while (_mesa_hash_table_num_entries(screen->programs) >
+          POWERVR_VARIANT_CACHE_MAX) {
+      struct hash_entry *victim = NULL;
+
+      hash_table_foreach (screen->programs, entry) {
+         struct powervr_variant *variant = entry->data;
+
+         if (variant->refcount == 1) {
+            victim = entry;
+            break;
+         }
+      }
+
+      if (!victim)
+         break;
+
+      struct powervr_variant *variant = victim->data;
+
+      free((void *)victim->key);
+      _mesa_hash_table_remove(screen->programs, victim);
+      powervr_program_destroy(variant);
+   }
+}
+
 struct powervr_variant *
 powervr_variant_get(struct powervr_context *ctx,
                     struct powervr_shader_state *vs,
@@ -172,9 +208,23 @@ powervr_variant_get(struct powervr_context *ctx,
    _mesa_hash_table_insert(screen->programs,
                            mem_dup(&key, sizeof(key)),
                            variant);
+   /* Pin the new variant across trimming: the cache owns one reference and
+    * the caller receives another, so the entry just inserted can never be
+    * evicted (and freed) before it is returned.
+    */
+   variant->refcount++;
+   powervr_variant_cache_trim(screen);
    simple_mtx_unlock(&screen->program_lock);
 
    return variant;
+}
+
+void powervr_variant_ref(struct powervr_variant *variant)
+{
+   if (!variant)
+      return;
+
+   variant->refcount++;
 }
 
 void powervr_variant_unref(struct powervr_context *ctx,
@@ -183,9 +233,11 @@ void powervr_variant_unref(struct powervr_context *ctx,
    if (!variant)
       return;
 
-   /* Variants are retained in the screen cache for their lifetime. */
+   /* The screen cache keeps one reference (released only by eviction); the
+    * context and any in-flight batch references are dropped here.
+    */
    (void)ctx;
-   assert(variant->refcount > 0);
+   assert(variant->refcount > 1);
    variant->refcount--;
 }
 

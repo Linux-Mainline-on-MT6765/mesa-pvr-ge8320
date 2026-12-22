@@ -86,7 +86,11 @@ bool powervr_context_flush(struct powervr_context *ctx,
 
    if (batch) {
       ok = powervr_batch_submit(batch, &done);
-      if (!ok)
+      /* A batch with no hardware work is never queued: submit succeeds with
+       * no fence. It must still be destroyed here or its uploads, render
+       * target and framebuffer references leak.
+       */
+      if (!ok || !done)
          powervr_batch_destroy(batch);
    }
 
@@ -156,15 +160,27 @@ powervr_context_flush_cb(struct pipe_context *pctx,
 void powervr_context_wait_on_bo(struct powervr_context *ctx,
                                 struct pvr_drm_bo *bo)
 {
-   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted, link) {
-      bool uses = false;
+   struct powervr_batch *last = NULL;
 
+   /* A BO can be referenced by several in-flight batches. Waiting on the
+    * first match would leave later users running while the CPU touches the
+    * same memory, so locate the last matching submission.
+    */
+   list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link) {
       util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
          if (ref->bo == bo) {
-            uses = true;
+            last = batch;
             break;
          }
       }
+   }
+
+   if (!last)
+      return;
+
+   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted,
+                             link) {
+      bool reached_last = batch == last;
 
       powervr_fence_wait(ctx->screen,
                          batch->fence,
@@ -172,7 +188,7 @@ void powervr_context_wait_on_bo(struct powervr_context *ctx,
       list_del(&batch->link);
       powervr_batch_destroy(batch);
 
-      if (uses)
+      if (reached_last)
          break;
    }
 }

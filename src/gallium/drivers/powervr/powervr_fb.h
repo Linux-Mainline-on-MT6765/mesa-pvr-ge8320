@@ -75,6 +75,9 @@ struct powervr_attachment {
    uint32_t width;
    uint32_t height;
 
+   /* Byte size of one layer, used by the ZLS load/store strides. */
+   uint64_t layer_size;
+
    /* Memory channel order is BGRA rather than RGBA. */
    bool bgra;
    bool is_x8;

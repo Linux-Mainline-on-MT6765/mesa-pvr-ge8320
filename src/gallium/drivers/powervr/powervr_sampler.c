@@ -427,13 +427,27 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
    assert(powervr_tex_format_tex_type(texture->target, twiddled, &textype));
 
    struct ROGUE_TEXSTATE_IMAGE_WORD0 word0 = { 0 };
+   const unsigned base_level = MIN2(templ->u.tex.first_level,
+                                    texture->last_level);
+   const unsigned num_mip_levels = templ->u.tex.last_level - base_level + 1;
+   const struct powervr_mip_level *base_mip = &layout->level[base_level];
 
    word0.textype = textype;
    word0.texformat = (enum ROGUE_TEXSTATE_FORMAT)
       pvr_rogue_format_tex_format(format);
    word0.smpcnt = 0;
-   word0.width = texture->width0 - 1;
-   word0.height = texture->height0 - 1;
+   /* Twiddled sampling keeps the resource extent and the base of mip 0;
+    * the view level is expressed by baselevel/mip count. A STRIDE
+    * descriptor has no baselevel field, so it must be rebased on the
+    * selected level with that level's extent.
+    */
+   if (twiddled) {
+      word0.width = texture->width0 - 1;
+      word0.height = texture->height0 - 1;
+   } else {
+      word0.width = MAX2(texture->width0 >> base_level, 1) - 1;
+      word0.height = MAX2(texture->height0 >> base_level, 1) - 1;
+   }
 
    /* Compose the view swizzle with the format's storage swizzle. */
    {
@@ -482,10 +496,6 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
       memcpy(&view->words[0], word0_dw, sizeof(word0_dw));
    }
 
-   const unsigned base_level = templ->u.tex.first_level;
-   const unsigned num_mip_levels =
-      templ->u.tex.last_level - templ->u.tex.first_level + 1;
-   const bool mipmaps_present = num_mip_levels > 1;
    const unsigned array_layers =
       is_cube && texture->target == PIPE_TEXTURE_CUBE_ARRAY
          ? texture->array_size / 6
@@ -496,13 +506,12 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
    if (!twiddled) {
       struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1 = { 0 };
 
-      word1.texaddr = PVR_DEV_ADDR_OFFSET(res->dev_addr,
-                                          layout->level[0].offset);
-      word1.stride = layout->level[0].pitch > 0
-                        ? layout->level[0].pitch / layout->block_bytes - 1
+      word1.texaddr = PVR_DEV_ADDR_OFFSET(res->dev_addr, base_mip->offset);
+      word1.stride = base_mip->pitch > 0
+                        ? base_mip->pitch / layout->block_bytes - 1
                         : 0;
-      word1.num_mip_levels = num_mip_levels;
-      word1.mipmaps_present = mipmaps_present;
+      word1.num_mip_levels = 1;
+      word1.mipmaps_present = false;
       word1.alpha_msb = powervr_format_alpha_msb(format);
       if (util_format_is_compressed(format))
          word1.tpu_image_state_v2_compression_mode =
@@ -512,11 +521,14 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
    } else {
       struct ROGUE_TEXSTATE_IMAGE_WORD1 word1 = { 0 };
 
-      word1.texaddr = PVR_DEV_ADDR_OFFSET(res->dev_addr,
-                                          layout->level[0].offset);
+      word1.texaddr = PVR_DEV_ADDR_OFFSET(res->dev_addr, layout->level[0].offset);
       word1.baselevel = base_level;
       word1.num_mip_levels = num_mip_levels;
-      word1.mipmaps_present = mipmaps_present;
+      /* The chain footprint follows the resource, not the view window: a
+       * single-level view of a mipmapped resource still addresses the full
+       * stored chain from mip 0.
+       */
+      word1.mipmaps_present = texture->last_level > 0;
       word1.alpha_msb = powervr_format_alpha_msb(format);
 
       if (texture->target == PIPE_TEXTURE_3D) {

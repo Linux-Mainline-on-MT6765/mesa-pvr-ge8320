@@ -89,9 +89,14 @@ powervr_transfer_create(struct pipe_context *pctx,
    trans->base.box = *box;
    trans->res = res;
 
-   /* Any pending GPU writes must be visible before the CPU maps. */
-   powervr_context_flush(ctx, NULL, 0);
-   powervr_context_wait_on_bo(ctx, res->bo);
+   /* Any pending GPU writes must be visible before the CPU maps. An
+    * unsynchronized map (used by u_upload for write-only staging) promises
+    * that the caller handles ordering, so it must not force a flush and wait.
+    */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+      powervr_context_flush(ctx, NULL, 0);
+      powervr_context_wait_on_bo(ctx, res->bo);
+   }
 
    ret = pvr_drm_bo_map(res->bo, NULL, &trans->map);
    if (ret) {
@@ -299,6 +304,7 @@ powervr_texture_subdata(struct pipe_context *pctx,
    unsigned cpp = util_format_get_blocksize(pres->format);
    unsigned row_bytes = DIV_ROUND_UP(box->width, powervr_resource(pres)->layout.block_w) *
                         cpp;
+   unsigned nblocksy = util_format_get_nblocksy(pres->format, box->height);
 
    map = powervr_texture_map(pctx, pres, level, usage | PIPE_MAP_WRITE, box,
                              &trans);
@@ -306,7 +312,7 @@ powervr_texture_subdata(struct pipe_context *pctx,
       return;
 
    for (unsigned z = 0; z < MAX2(box->depth, 1); z++) {
-      for (unsigned y = 0; y < box->height; y++) {
+      for (unsigned y = 0; y < nblocksy; y++) {
          memcpy(map + (uint64_t)z * trans->layer_stride +
                    (uint64_t)y * trans->stride,
                 (const uint8_t *)data + (uint64_t)z * layer_stride +
@@ -334,6 +340,7 @@ powervr_resource_copy_region(struct pipe_context *pctx,
    unsigned cpp = util_format_get_blocksize(src->format);
    unsigned src_bw = powervr_resource(src)->layout.block_w;
    unsigned row_bytes = DIV_ROUND_UP(src_box->width, src_bw) * cpp;
+   unsigned nblocksy = util_format_get_nblocksy(src->format, src_box->height);
 
    if (util_format_get_blocksize(dst->format) != cpp)
       return;
@@ -359,7 +366,7 @@ powervr_resource_copy_region(struct pipe_context *pctx,
    }
 
    for (unsigned z = 0; z < MAX2(src_box->depth, 1); z++) {
-      for (unsigned y = 0; y < src_box->height; y++) {
+      for (unsigned y = 0; y < nblocksy; y++) {
          memcpy(dst_map + (uint64_t)z * dst_trans->layer_stride +
                    (uint64_t)y * dst_trans->stride,
                 src_map + (uint64_t)z * src_trans->layer_stride +

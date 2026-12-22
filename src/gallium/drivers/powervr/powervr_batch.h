@@ -42,6 +42,10 @@ struct powervr_batch {
    struct util_dynarray uploads;
    /* Resources kept alive until completion. */
    struct util_dynarray resources;
+   /* Shader variants referenced by the recorded geometry, held until the
+    * batch completes so the screen cache cannot evict them mid-flight.
+    */
+   struct util_dynarray variants;
    /* Backing BOs for hazard tracking. */
    struct util_dynarray bos;
 
@@ -52,6 +56,10 @@ struct powervr_batch {
    bool has_depth_clear;
    bool has_stencil_clear;
    bool has_draws;
+   /* Geometry that writes color, as opposed to a depth/stencil-only clear
+    * draw. Controls the PBE z-only render bit independently of draws.
+    */
+   bool has_color_writes;
    uint32_t clear_color[4];
    uint32_t clear_depth;
    uint32_t clear_stencil;
@@ -70,6 +78,8 @@ bool powervr_batch_add_upload(struct powervr_batch *batch,
                               const struct powervr_pool_alloc *alloc);
 bool powervr_batch_add_resource(struct powervr_batch *batch,
                                 struct pipe_resource *res);
+bool powervr_batch_add_variant(struct powervr_batch *batch,
+                               struct powervr_variant *variant);
 bool powervr_batch_add_bo(struct powervr_batch *batch,
                           struct pvr_drm_bo *bo,
                           bool write);
@@ -80,14 +90,6 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          enum pipe_format format);
-
-/* Record a depth/stencil clear for the attached depth/stencil target. */
-void powervr_batch_clear_zs(struct powervr_batch *batch,
-                            enum pipe_format format,
-                            double depth,
-                            unsigned stencil,
-                            unsigned buffers,
-                            uint8_t stencil_mask);
 
 /* Seal the batch and submit it. On success the batch is moved to the
  * context's submitted list and fence_out (if non-NULL) receives a reference to
