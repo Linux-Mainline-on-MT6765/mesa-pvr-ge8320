@@ -544,11 +544,21 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    const unsigned samples = src->nr_samples;
    const unsigned bs = util_format_get_blocksize(src->format);
    const unsigned sw = info->src.box.width;
-   const unsigned sh = info->src.box.height;
+   /* A negative source height means the image is flipped: the region starts
+    * at box.y and extends downwards.
+    */
+   const bool flip = info->src.box.height < 0;
+   const unsigned sh = flip ? -info->src.box.height : info->src.box.height;
    void *src_map = NULL, *dst_map = NULL;
    bool ok = false;
 
-   if (samples <= 1 || dst->nr_samples > 1)
+   if (dst->nr_samples > 1)
+      return false;
+
+   /* A single-sample flip is still a copy; anything else is left to the
+    * GPU blit.
+    */
+   if (samples <= 1 && !flip)
       return false;
 
    if (util_format_get_blocksize(dst->format) != bs ||
@@ -573,16 +583,23 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
 
    const unsigned src_pitch = src_res->level[info->src.level].pitch;
    const unsigned dst_pitch = dst_res->level[info->dst.level].pitch;
-   const uint64_t sample_stride = (uint64_t)src_pitch * src->height0;
+   /* Multisample storage interleaves the samples of a pixel: the four
+    * sample values of pixel x follow each other, and the row is the
+    * single-sample pitch times the sample count. Verified on GE8320 with a
+    * per-pixel gradient: consecutive dwords repeat in groups of `samples`.
+    */
+   const uint64_t src_row_stride = (uint64_t)src_pitch * samples;
    const uint8_t *src_base = (const uint8_t *)src_map + src_res->cpu_offset +
                              src_res->level[info->src.level].offset;
    uint8_t *dst_base = (uint8_t *)dst_map + dst_res->cpu_offset +
                        dst_res->level[info->dst.level].offset;
 
    for (unsigned y = 0; y < sh; y++) {
+      const int src_y = flip ? info->src.box.y - 1 - (int)y
+                             : info->src.box.y + (int)y;
       const uint8_t *src_row =
-         src_base + (uint64_t)(info->src.box.y + y) * src_pitch +
-         (uint64_t)info->src.box.x * bs;
+         src_base + (uint64_t)src_y * src_row_stride +
+         (uint64_t)info->src.box.x * bs * samples;
       uint8_t *dst_row = dst_base +
                          (uint64_t)(info->dst.box.y + y) * dst_pitch +
                          (uint64_t)info->dst.box.x * bs;
@@ -593,8 +610,8 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
 
          for (unsigned s = 0; s < samples; s++) {
             util_format_unpack_rgba(src->format, rgba,
-                                    src_row + s * sample_stride +
-                                       (uint64_t)x * bs, 1);
+                                    src_row + ((uint64_t)x * samples + s) * bs,
+                                    1);
             for (unsigned c = 0; c < 4; c++)
                sum[c] += rgba[c];
          }

@@ -770,9 +770,25 @@ powervr_fs_meta(struct powervr_context *ctx,
                 const pco_data *fs_data,
                 unsigned samples)
 {
-   uint32_t mask = ctx->sample_mask & ((1u << samples) - 1);
+   uint32_t mask = ctx->sample_mask;
    uint32_t color_writes = 0;
    uint32_t meta;
+
+   if (samples > 1) {
+      /* Coverage is quantized before inversion so that
+       * glSampleCoverage(v, false) and glSampleCoverage(1 - v, true)
+       * produce complementary masks.
+       */
+      float coverage = ctx->sample_coverage_invert
+                          ? 1.0f - ctx->sample_coverage
+                          : ctx->sample_coverage;
+      unsigned bits = (unsigned)(coverage * samples + 0.5f);
+
+      bits = MIN2(bits, samples);
+      mask &= bits >= 32 ? ~0u : ((1u << bits) - 1);
+   }
+
+   mask &= (1u << samples) - 1;
 
    if (!mask)
       mask = 1;

@@ -116,9 +116,10 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
       return false;
 
    /* Raster and storage sample counts must match until implicit resolves
-    * (EXT_multisampled_render_to_texture) exist.
+    * (EXT_multisampled_render_to_texture) exist. The ISP only implements
+    * 2x and 4x modes on this BVNC.
     */
-   if (sample_count > 4)
+   if (sample_count > 1 && sample_count != 2 && sample_count != 4)
       return false;
 
    if (sample_count > 1 && target != PIPE_TEXTURE_2D)
@@ -240,6 +241,8 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_const_buffer0_size = 4096;
    /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
    caps->max_const_buffers = 13;
+   /* PCO carries a dynamic UBO index in descriptor lane 1. */
+   caps->indirect_const_addr = true;
    caps->max_temps = 64;
 
    /* ES2 requires at least one texture image unit in every stage even when
@@ -262,6 +265,8 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_const_buffer0_size = 4096;
    /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
    caps->max_const_buffers = 13;
+   /* PCO carries a dynamic UBO index in descriptor lane 1. */
+   caps->indirect_const_addr = true;
    caps->max_temps = 64;
 
    caps->max_texture_samplers = 16;
@@ -282,6 +287,10 @@ powervr_init_caps(struct powervr_screen *screen)
    /* Up to four color attachments; one viewport. */
    caps->max_render_targets = 4;
    caps->max_viewports = 1;
+
+   /* Every attachment is addressed with its own extent and stride, so a
+    * framebuffer may mix sizes. */
+   caps->mixed_framebuffer_sizes = true;
 
    /* SIPF limit of this GPU. */
    caps->max_texture_2d_size = 4096;
@@ -306,13 +315,23 @@ powervr_init_caps(struct powervr_screen *screen)
     */
    caps->max_constant_buffer_size = 16384;
 
-   /* No native Y-flip/format-converting blits yet; keep the state tracker on
-    * direct transfer paths instead of silently dropping its blits.
+   /* The blit path handles format conversion, scaling and multisample
+    * resolves, so let the state tracker use it for texture transfers.
     */
-   caps->texture_transfer_modes = 0;
+   caps->texture_transfer_modes = PIPE_TEXTURE_TRANSFER_BLIT;
 
    /* Mip levels are generated on the CPU with a box filter. */
    caps->generate_mipmap = true;
+
+   /* PCO lowers explicit-LOD sampling and the TPU filters 16F textures. */
+   caps->fragment_shader_texture_lod = true;
+   caps->texture_half_float_linear = true;
+
+   /* The NIR/GLSL frontend accepts GLSL 1.30 / ESSL 3.00 language
+    * features; the GL version gate decides what is actually exposed.
+    */
+   caps->glsl_feature_level = 130;
+   caps->essl_feature_level = 300;
 
    /* Fences are sync object waits; fence_fd export is implemented but import
     * is not wired up yet, so don't advertise native fence fds.

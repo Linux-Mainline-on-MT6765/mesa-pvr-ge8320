@@ -74,6 +74,8 @@ struct powervr_context {
    struct pipe_blend_color blend_color;
    struct pipe_stencil_ref stencil_ref;
    uint32_t sample_mask;
+   float sample_coverage;
+   bool sample_coverage_invert;
 
    void *sampler_states[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
    struct pipe_sampler_view *

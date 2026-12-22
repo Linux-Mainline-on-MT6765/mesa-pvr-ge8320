@@ -229,6 +229,15 @@ powervr_set_sample_mask(struct pipe_context *pctx, unsigned mask)
    powervr_context(pctx)->sample_mask = mask;
 }
 
+static void
+powervr_set_sample_coverage(struct pipe_context *pctx, float value, bool invert)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   ctx->sample_coverage = CLAMP(value, 0.0f, 1.0f);
+   ctx->sample_coverage_invert = invert;
+}
+
 void powervr_state_init(struct pipe_context *pctx)
 {
    pctx->create_blend_state = powervr_create_blend_state;
@@ -258,4 +267,5 @@ void powervr_state_init(struct pipe_context *pctx)
    pctx->set_polygon_stipple = powervr_set_polygon_stipple;
    pctx->set_stencil_ref = powervr_set_stencil_ref;
    pctx->set_sample_mask = powervr_set_sample_mask;
+   pctx->set_sample_coverage = powervr_set_sample_coverage;
 }

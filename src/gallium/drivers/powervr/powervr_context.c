@@ -250,6 +250,7 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    list_inithead(&ctx->submitted);
 
    ctx->sample_mask = ~0u;
+   ctx->sample_coverage = 1.0f;
    ctx->viewport = (struct pipe_viewport_state){
       .scale = { 1.0f, 1.0f, 1.0f },
       .translate = { 0.0f, 0.0f, 0.0f },
