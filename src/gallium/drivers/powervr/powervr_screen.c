@@ -223,6 +223,11 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
 
    caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_VERTEX];
    caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   /* PCO emits the Rogue integer ALU ops directly. Without this the GL
+    * frontend keeps ints as floats and e.g. a loop bound uniform arrives in
+    * the shader as 0x40a00000 instead of 5.
+    */
+   caps->integers = true;
    /* Engineering caps: PCO does its own allocation, so these only bound
     * what the frontend is allowed to hand us.
     */
@@ -246,6 +251,7 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
 
    caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_FRAGMENT];
    caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   caps->integers = true;
    caps->max_instructions = 16384;
    caps->max_alu_instructions = 16384;
    caps->max_tex_instructions = 1024;
