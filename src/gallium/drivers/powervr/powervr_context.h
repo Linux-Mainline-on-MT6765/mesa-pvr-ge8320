@@ -50,6 +50,9 @@ struct powervr_context {
    /* Completion fence of the most recent submission. */
    struct pipe_fence_handle *last_submit;
 
+   /* Last point this context signalled on the screen submission timeline. */
+   uint64_t timeline_tail;
+
    struct powervr_shader_state *vs;
    struct powervr_shader_state *fs;
    struct powervr_stage_state stage[MESA_SHADER_STAGES];

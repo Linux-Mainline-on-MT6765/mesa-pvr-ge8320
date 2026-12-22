@@ -22,7 +22,10 @@
 static void
 powervr_fence_destroy(struct powervr_fence *fence)
 {
-   if (fence->point.handle) {
+   /* Timeline points belong to the screen and are never destroyed with the
+    * fence; only a legacy per-submit binary sync object is owned here.
+    */
+   if (fence->point.handle && !fence->point.timeline) {
       drmSyncobjDestroy(pvr_drm_fd(fence->screen->drm), fence->point.handle);
    }
 

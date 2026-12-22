@@ -8,6 +8,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <xf86drm.h>
+
 #include "drm-uapi/drm_fourcc.h"
 
 #include "renderonly/renderonly.h"
@@ -16,6 +18,7 @@
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_screen.h"
@@ -385,6 +388,10 @@ powervr_screen_destroy(struct pipe_screen *pscreen)
 
    ralloc_free(screen->pco);
 
+   if (screen->timeline_handle)
+      drmSyncobjDestroy(screen->drm_fd, screen->timeline_handle);
+   simple_mtx_destroy(&screen->timeline_lock);
+
    pvr_drm_close(screen->drm);
    close(screen->drm_fd);
 
@@ -458,6 +465,15 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
    powervr_rt_cache_init(screen);
    powervr_eot_cache_init(screen);
 
+   simple_mtx_init(&screen->timeline_lock, mtx_plain);
+   screen->async_chain_enabled =
+      debug_get_bool_option("POWERVR_ASYNC_CHAIN", true);
+   if (screen->async_chain_enabled &&
+       drmSyncobjCreate(fd, 0, &screen->timeline_handle)) {
+      screen->timeline_handle = 0;
+      screen->async_chain_enabled = false;
+   }
+
    simple_mtx_init(&screen->program_lock, mtx_plain);
    screen->programs = _mesa_hash_table_create(NULL,
                                              powervr_variant_key_hash,
@@ -507,6 +523,9 @@ err_pools:
    powervr_screen_programs_fini(screen);
    powervr_rt_cache_fini(screen);
    powervr_eot_cache_fini(screen);
+   if (screen->timeline_handle)
+      drmSyncobjDestroy(fd, screen->timeline_handle);
+   simple_mtx_destroy(&screen->timeline_lock);
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
    powervr_pool_fini(&screen->usc_pool);

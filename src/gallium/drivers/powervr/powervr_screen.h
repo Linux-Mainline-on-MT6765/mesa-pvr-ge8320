@@ -93,6 +93,16 @@ struct powervr_screen {
    /* Shared EOT USC programs, pinned while a batch can still execute them. */
    struct powervr_eot_cache eot_cache;
 
+   /* Submission timeline. One sync object carries every render submit as a
+    * monotonic point, so consecutive submissions chain on the GPU instead of
+    * creating and destroying a binary sync object per batch. Points are never
+    * reused, which lets a fence outlive the context that submitted it.
+    */
+   simple_mtx_t timeline_lock;
+   uint32_t timeline_handle;
+   uint64_t timeline_next;
+   bool async_chain_enabled;
+
    uint32_t max_render_size;
 };
 

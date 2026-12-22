@@ -976,8 +976,10 @@ powervr_batch_submit(struct powervr_batch *batch,
    uint32_t *scissor;
    uint8_t *frag_stream;
    uint32_t frag_stream_len;
+   struct pvr_drm_point signal = { 0 }, wait = { 0 };
    uint32_t syncobj = 0;
    uint32_t ppp_terminate_words[3];
+   const bool chained = screen->async_chain_enabled;
    int ret;
 
    assert(fb && (fb->nr_atts || fb->has_zs) && batch->rt);
@@ -1180,9 +1182,34 @@ powervr_batch_submit(struct powervr_batch *batch,
       frag_stream = frag_map;
    }
 
-   ret = drmSyncobjCreate(pvr_drm_fd(screen->drm), 0, &syncobj);
-   if (ret)
-      return false;
+   if (chained) {
+      /* One timeline point per submit. The GPU waits for the previous point
+       * of this context, so back-to-back frames stay ordered without any CPU
+       * wait, and no sync object is created or destroyed per batch.
+       */
+      simple_mtx_lock(&screen->timeline_lock);
+      signal = (struct pvr_drm_point){
+         .handle = screen->timeline_handle,
+         .timeline = true,
+         .value = ++screen->timeline_next,
+      };
+      simple_mtx_unlock(&screen->timeline_lock);
+
+      wait = (struct pvr_drm_point){
+         .handle = screen->timeline_handle,
+         .timeline = true,
+         .value = ctx->timeline_tail,
+      };
+   } else {
+      ret = drmSyncobjCreate(pvr_drm_fd(screen->drm), 0, &syncobj);
+      if (ret)
+         return false;
+
+      signal = (struct pvr_drm_point){
+         .handle = syncobj,
+         .timeline = false,
+      };
+   }
 
    submit.hwrt = batch->rt->hwrt;
    submit.data_index = batch->rt_data_index;
@@ -1204,10 +1231,13 @@ powervr_batch_submit(struct powervr_batch *batch,
    };
 
    {
-      const struct pvr_drm_point signal = {
-         .handle = syncobj,
-         .timeline = false,
-      };
+      if (chained && wait.value) {
+         /* The previous point is signalled by its final fragment job; waiting
+          * before this geometry starts serializes whole submissions.
+          */
+         submit.geom_syncs.waits = &wait;
+         submit.geom_syncs.wait_count = 1;
+      }
 
       submit.frag_syncs.signals = &signal;
       submit.frag_syncs.signal_count = 1;
@@ -1217,7 +1247,8 @@ powervr_batch_submit(struct powervr_batch *batch,
 
    if (ret) {
       mesa_loge("powervr: render submit failed (%d)", ret);
-      drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
+      if (!chained)
+         drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
       return false;
    }
 
@@ -1227,19 +1258,25 @@ powervr_batch_submit(struct powervr_batch *batch,
    batch->rt->rt_data_index = (batch->rt_data_index + 1) % 2;
    batch->rt->need_frag = false;
 
-   batch->fence = powervr_fence_create(screen,
-                                      (struct pvr_drm_point){
-                                         .handle = syncobj,
-                                         .timeline = false,
-                                      });
+   if (chained)
+      ctx->timeline_tail = signal.value;
+
+   batch->fence = powervr_fence_create(screen, signal);
    if (!batch->fence) {
       /* The sync object is the only completion record; without a fence we
        * must not continue. Wait for it before dropping it.
        */
-      uint32_t handle = syncobj;
+      uint32_t handle = signal.handle;
 
-      drmSyncobjWait(pvr_drm_fd(screen->drm), &handle, 1, -1, 0, NULL);
-      drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
+      if (signal.timeline) {
+         uint64_t value = signal.value;
+
+         drmSyncobjTimelineWait(pvr_drm_fd(screen->drm), &handle, &value, 1,
+                                INT64_MAX, 0, NULL);
+      } else {
+         drmSyncobjWait(pvr_drm_fd(screen->drm), &handle, 1, -1, 0, NULL);
+         drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
+      }
       return false;
    }
 
