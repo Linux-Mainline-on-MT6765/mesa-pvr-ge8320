@@ -8,6 +8,8 @@
 
 #include <string.h>
 
+#include "util/ralloc.h"
+
 #include "pco/pco_data.h"
 #include "pco_uscgen_programs.h"
 #include "pdsc/pdsc.h"
@@ -42,6 +44,7 @@ void pvr_pdsc_static_vdm_sync(uint8_t *const pds_map,
 
    patch_addr = pdsc_program_write_linked(program, pds_map + pds_offset, 32);
    pdsc_patch_kick_usc(program, &doutu, patch_addr);
+   ralloc_free(program);
 }
 
 void pvr_pdsc_static_pixel_event(uint8_t *const pds_map, uint64_t pds_offset)
@@ -51,4 +54,5 @@ void pvr_pdsc_static_pixel_event(uint8_t *const pds_map, uint64_t pds_offset)
    memcpy(pds_map + pds_offset,
           pdsc_program_code(program),
           pdsc_program_code_size(program));
+   ralloc_free(program);
 }

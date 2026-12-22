@@ -570,14 +570,18 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
                         (cb->buffer || cb->user_buffer);
 
    if (!has_ubo && !vs_data->common.desc_sets[2].used &&
-       !vs_data->common.uses.point_sampler)
+       !vs_data->common.uses.point_sampler) {
+      ralloc_free(p);
       return false;
+   }
 
    if (!powervr_batch_pds_upload(batch, p, 0,
                                  pdsc_program_data(p),
                                  pdsc_program_data_size(p),
-                                 &descriptor))
+                                 &descriptor)) {
+      ralloc_free(p);
       return false;
+   }
 
    if (has_ubo) {
       struct powervr_pool_alloc ubo_alloc;
@@ -590,8 +594,10 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
                                            16,
                                            &ubo_alloc);
 
-         if (!map || !powervr_constant_buffer_copy(ctx, cb, map, dwords * 4))
+         if (!map || !powervr_constant_buffer_copy(ctx, cb, map, dwords * 4)) {
+            ralloc_free(p);
             return false;
+         }
       } else {
          void *map = powervr_batch_upload(batch,
                                            &ctx->screen->general_pool,
@@ -601,8 +607,10 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
          pvr_dev_addr_t va;
          uint32_t words[4];
 
-         if (!map || !powervr_constant_buffer_addr(ctx, batch, cb, &va))
+         if (!map || !powervr_constant_buffer_addr(ctx, batch, cb, &va)) {
+            ralloc_free(p);
             return false;
+         }
 
          words[0] = (uint32_t)va.addr;
          words[1] = (uint32_t)(va.addr >> 32);
@@ -618,8 +626,10 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
    }
 
    if (!powervr_emit_texture_state(batch, vs_data, MESA_SHADER_VERTEX,
-                                    &args, &buffer))
+                                    &args, &buffer)) {
+      ralloc_free(p);
       return false;
+   }
 
    args.sec_shader_addr = 0;
    pdsc_patch_descriptor(p, &args, descriptor.map);
@@ -659,6 +669,8 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
       ROGUE_VDMCTRL_PDS_STATE2_pack(state2_out, &state2);
    }
 
+   ralloc_free(p);
+
    return true;
 }
 
@@ -674,6 +686,7 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
    struct powervr_screen *screen = ctx->screen;
    pco_data *fs_data = &variant->fs_data;
    struct powervr_pds_upload kick, coeff, descriptor;
+   unsigned desc_temps;
 
    /* FS kick: data at 0, code at +32. */
    {
@@ -682,8 +695,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       if (!powervr_batch_pds_upload(batch, p, 32,
                                     pdsc_program_data(p),
                                     pdsc_program_data_size(p),
-                                    &kick))
+                                    &kick)) {
+         ralloc_free(p);
          return false;
+      }
 
       void *patch_addr = pdsc_program_write_linked(p, kick.map, 32);
 
@@ -694,6 +709,7 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          .dual_phase = fs_data->fs.uses.phase_change,
       };
       pdsc_patch_kick_usc(p, &doutu, patch_addr);
+      ralloc_free(p);
    }
 
    /* Coefficient loading program. */
@@ -779,8 +795,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       if (!powervr_batch_pds_upload(batch, p, 0,
                                     pdsc_program_data(p),
                                     pdsc_program_data_size(p),
-                                    &descriptor))
+                                    &descriptor)) {
+         ralloc_free(p);
          return false;
+      }
 
       /* Meta word. */
       {
@@ -790,8 +808,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                                            sizeof(fs_meta),
                                            4,
                                            &meta_alloc);
-         if (!map)
+         if (!map) {
+            ralloc_free(p);
             return false;
+         }
 
          memcpy(map, &fs_meta, sizeof(fs_meta));
 
@@ -816,11 +836,15 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                                               dwords * 4,
                                               16,
                                               &ubo_alloc);
-            if (!map)
+            if (!map) {
+               ralloc_free(p);
                return false;
+            }
 
-            if (!powervr_constant_buffer_copy(ctx, cb, map, dwords * 4))
+            if (!powervr_constant_buffer_copy(ctx, cb, map, dwords * 4)) {
+               ralloc_free(p);
                return false;
+            }
          } else {
             void *map = powervr_batch_upload(batch,
                                               &screen->general_pool,
@@ -830,11 +854,15 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
             pvr_dev_addr_t va;
             uint32_t words[4];
 
-            if (!map)
+            if (!map) {
+               ralloc_free(p);
                return false;
+            }
 
-            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va))
+            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va)) {
+               ralloc_free(p);
                return false;
+            }
 
             words[0] = (uint32_t)va.addr;
             words[1] = (uint32_t)(va.addr >> 32);
@@ -850,8 +878,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       }
 
       if (!powervr_emit_texture_state(batch, fs_data, MESA_SHADER_FRAGMENT,
-                                       &args, &buffer))
+                                       &args, &buffer)) {
+         ralloc_free(p);
          return false;
+      }
 
       /* Blend constants: pack only the components the lowered shader reads,
        * in the canonical ascending order used by PCO's offset computation.
@@ -866,8 +896,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                                               &blend_alloc);
          unsigned idx = 0;
 
-         if (!packed)
+         if (!packed) {
+            ralloc_free(p);
             return false;
+         }
 
          for (unsigned i = 0; i < 4; i++) {
             if (fs_data->fs.blend_consts_needed & BITFIELD_BIT(i))
@@ -890,8 +922,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                                            sizeof(ff_op),
                                            4,
                                            &ff_alloc);
-         if (!map)
+         if (!map) {
+            ralloc_free(p);
             return false;
+         }
 
          memcpy(map, &ff_op, sizeof(ff_op));
 
@@ -905,6 +939,8 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
 
       args.sec_shader_addr = 0;
       pdsc_patch_descriptor(p, &args, descriptor.map);
+      desc_temps = pdsc_program_temps_used(p);
+      ralloc_free(p);
    }
 
    out->kick_data = kick.data_offset;
@@ -920,7 +956,6 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       struct ROGUE_TA_STATE_PDS_SIZEINFO2 info2 = {
          ROGUE_TA_STATE_PDS_SIZEINFO2_header
       };
-      pdsc_program *descriptor_program = pdsc_precomp_descriptor_variant(NULL, 0);
 
       info1.pds_uniformsize = DIV_ROUND_UP(
          descriptor.data_size,
@@ -933,7 +968,7 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          fs_data->common.coeffs,
          ROGUE_TA_STATE_PDS_SIZEINFO1_USC_VARYINGSIZE_UNIT_SIZE);
       info1.pds_tempsize = DIV_ROUND_UP(
-         pdsc_program_temps_used(descriptor_program),
+         desc_temps,
          ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEMPSIZE_UNIT_SIZE);
 
       info2.usc_sharedsize = DIV_ROUND_UP(
@@ -1022,7 +1057,7 @@ powervr_dsa_params(struct powervr_context *ctx,
       params->sop2 = powervr_stencil_op(st->zfail_op);
       params->sop3 = powervr_stencil_op(st->zpass_op);
       params->swmask = st->writemask;
-      params->scmpmask = 0xff;
+      params->scmpmask = st->valuemask;
    } else {
       params->scmpmode = ROGUE_TA_CMPMODE_ALWAYS;
       params->sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP;

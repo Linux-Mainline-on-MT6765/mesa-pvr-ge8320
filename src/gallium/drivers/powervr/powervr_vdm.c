@@ -426,6 +426,7 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
                                         ROGUE_CR_EVENT_PIXEL_PDS_INFO_USC_SR_SIZE_UNIT_SIZE);
       }
       stream_ptr += ROGUE_CR_EVENT_PIXEL_PDS_INFO_length;
+      ralloc_free(pixel_event);
    }
 
    POWERVR_PACK (stream_ptr, KMD_STREAM_VIEW_IDX, value) {

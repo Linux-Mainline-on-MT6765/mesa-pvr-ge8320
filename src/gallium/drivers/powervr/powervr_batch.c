@@ -416,6 +416,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
                                     pdsc_program_data(p),
                                     pdsc_program_data_size(p),
                                     &kick)) {
+         ralloc_free(p);
          ralloc_free(clear_usc.shader);
          return false;
       }
@@ -429,6 +430,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
          .dual_phase = clear_usc.dual_phase,
       };
       pdsc_patch_kick_usc(p, &doutu, patch_addr);
+      ralloc_free(p);
    }
 
    /* Patch the texture uniform program to load the packed color. */
@@ -439,6 +441,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
                                     pdsc_program_data(p),
                                     pdsc_program_data_size(p),
                                     &tex)) {
+         ralloc_free(p);
          ralloc_free(clear_usc.shader);
          return false;
       }
@@ -452,6 +455,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
          .buffer_count = 1,
       };
       pdsc_patch_texture_uniform(p, &args, tex.map);
+      ralloc_free(p);
    }
 
    POWERVR_PACK (&bgnd_words[0], CR_PDS_BGRND0_BASE, value) {
@@ -614,6 +618,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
                                     pdsc_program_data(p),
                                     pdsc_program_data_size(p),
                                     &kick)) {
+         ralloc_free(p);
          ralloc_free(load_usc.shader);
          return false;
       }
@@ -627,6 +632,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
          .dual_phase = load_usc.dual_phase,
       };
       pdsc_patch_kick_usc(p, &doutu, patch_addr);
+      ralloc_free(p);
    }
 
    /* Texture uniform program: copy the image and sampler records into the
@@ -639,6 +645,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
                                     pdsc_program_data(p),
                                     pdsc_program_data_size(p),
                                     &tex)) {
+         ralloc_free(p);
          ralloc_free(load_usc.shader);
          return false;
       }
@@ -649,6 +656,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
          .buffer_count = 28,
       };
       pdsc_patch_texture_uniform(p, &args, tex.map);
+      ralloc_free(p);
    }
 
    POWERVR_PACK (&bgnd_words[0], CR_PDS_BGRND0_BASE, value) {
@@ -715,6 +723,7 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
                                 pdsc_program_data(p),
                                 pdsc_program_data_size(p),
                                 &upl)) {
+      ralloc_free(p);
       ralloc_free(eot.shader);
       return false;
    }
@@ -725,6 +734,7 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
                           0,
                           NULL,
                           upl.map);
+   ralloc_free(p);
 
    *eot_pds_data_offset_out = upl.data_offset;
 

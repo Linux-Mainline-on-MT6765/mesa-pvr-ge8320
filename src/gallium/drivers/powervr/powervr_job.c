@@ -122,6 +122,7 @@ powervr_job_programs_init(struct powervr_screen *screen,
       POWERVR_SR_STATE_SIZE + POWERVR_SR_RESERVE_SIZE;
    pvr_dev_addr_t sr_addr, pt_addr;
    struct powervr_pds_upload pds;
+   pdsc_program *pt_program;
    uint32_t *data;
 
    if (!powervr_bo_vma_create(screen,
@@ -191,42 +192,48 @@ powervr_job_programs_init(struct powervr_screen *screen,
       pds.map);
 
    /* PT store. */
+   pt_program = pdsc_precomp_pt_store_variant(NULL, 0);
    if (!powervr_pool_upload_pds(&screen->pds_pool,
-                           pdsc_precomp_pt_store_variant(NULL, 0),
+                           pt_program,
                            0,
-                           pdsc_program_data(pdsc_precomp_pt_store_variant(NULL, 0)),
-                           pdsc_program_data_size(
-                              pdsc_precomp_pt_store_variant(NULL, 0)),
-                           &pds))
+                           pdsc_program_data(pt_program),
+                           pdsc_program_data_size(pt_program),
+                           &pds)) {
+      ralloc_free(pt_program);
       goto err_sr_load;
+   }
 
    programs->pt_store_pds = pds;
    pdsc_patch_pt_store(
-      pdsc_precomp_pt_store_variant(NULL, 0),
+      pt_program,
       &(struct pdsc_pt_arguments){
          .buffer_addr = pt_addr.addr,
          .buffer_count = POWERVR_PT_STATE_SIZE,
       },
       pds.map);
+   ralloc_free(pt_program);
 
    /* PT load. */
+   pt_program = pdsc_precomp_pt_load_variant(NULL, 0);
    if (!powervr_pool_upload_pds(&screen->pds_pool,
-                           pdsc_precomp_pt_load_variant(NULL, 0),
+                           pt_program,
                            0,
-                           pdsc_program_data(pdsc_precomp_pt_load_variant(NULL, 0)),
-                           pdsc_program_data_size(
-                              pdsc_precomp_pt_load_variant(NULL, 0)),
-                           &pds))
+                           pdsc_program_data(pt_program),
+                           pdsc_program_data_size(pt_program),
+                           &pds)) {
+      ralloc_free(pt_program);
       goto err_pt_store;
+   }
 
    programs->pt_load_pds = pds;
    pdsc_patch_pt_load(
-      pdsc_precomp_pt_load_variant(NULL, 0),
+      pt_program,
       &(struct pdsc_pt_arguments){
          .buffer_addr = pt_addr.addr,
          .buffer_count = POWERVR_PT_STATE_SIZE,
       },
       pds.map);
+   ralloc_free(pt_program);
 
    return true;
 
@@ -326,8 +333,10 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
                            64,
                            NULL,
                            0,
-                           &sr_code))
+                           &sr_code)) {
+      ralloc_free(shared_storing);
       goto err_border;
+   }
 
    sr_code_offset = sr_code.code_offset;
 
@@ -354,18 +363,22 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
       programs = &job->programs[i];
 
       precomp = (const pco_precomp_data *)pco_usclib_common[CS_STORE_SR_1024_COMMON];
+      pdsc_program *sr_program = pdsc_precomp_shared_storing_variant(NULL, 0);
       if (!powervr_job_programs_init(screen,
                                      programs,
-                                     pdsc_precomp_shared_storing_variant(NULL, 0),
-                                     pdsc_precomp_shared_storing_variant(NULL, 0),
+                                     sr_program,
+                                     sr_program,
                                      sr_code_offset,
                                      sr_store_off,
                                      sr_load_off,
                                      precomp->temps,
                                      ((const pco_precomp_data *)
                                          pco_usclib_common[CS_LOAD_SR_256_COMMON])
-                                        ->temps))
+                                        ->temps)) {
+         ralloc_free(sr_program);
          goto err_sr_load_usc;
+      }
+      ralloc_free(sr_program);
 
       params.programs[i].store_pds = (struct pvr_rogue_pds_program_info){
          .data_size = programs->sr_store_pds.data_size,

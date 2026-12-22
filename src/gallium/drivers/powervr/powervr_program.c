@@ -31,6 +31,8 @@
 
 #define ROGUE_USC_COEFFICIENT_SET_SIZE 4
 
+static void powervr_release_desc_sets(pco_data *data);
+
 static void
 powervr_alloc_val(pco_range *list, unsigned *counter, unsigned location,
                   unsigned dwords)
@@ -658,6 +660,8 @@ err_vs_pco:
    ralloc_free(vs_pco);
 
 err_nir:
+   powervr_release_desc_sets(&vs_data);
+   powervr_release_desc_sets(&fs_data);
    ralloc_free(fs_nir);
    ralloc_free(vs_nir);
    return NULL;

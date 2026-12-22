@@ -293,6 +293,14 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->constant_buffer_offset_alignment = 4;
    caps->shader_buffer_offset_alignment = 4;
 
+   /* No native Y-flip/format-converting blits yet; keep the state tracker on
+    * direct transfer paths instead of silently dropping its blits.
+    */
+   caps->texture_transfer_modes = 0;
+
+   /* Mip levels are generated on the CPU with a box filter. */
+   caps->generate_mipmap = true;
+
    /* Fences are sync object waits; fence_fd export is implemented but import
     * is not wired up yet, so don't advertise native fence fds.
     */

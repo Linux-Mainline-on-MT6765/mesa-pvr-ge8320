@@ -19,6 +19,7 @@
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "util/u_inlines.h"
+#include "util/u_math.h"
 #include "util/u_memory.h"
 
 #include "winsys/pvr_drm.h"
@@ -379,6 +380,113 @@ powervr_resource_copy_region(struct pipe_context *pctx,
    pctx->buffer_unmap(pctx, src_trans);
 }
 
+/* Generate the mip chain with a 2x box filter. Texture maps hand back logical
+ * texels for both linear and twiddled layouts, so the filter does not need to
+ * know the storage order. Formats the hardware cannot filter are rejected so
+ * the state tracker can pick another path.
+ */
+static bool
+powervr_generate_mipmap(struct pipe_context *pctx,
+                        struct pipe_resource *pres,
+                        enum pipe_format format,
+                        unsigned base_level,
+                        unsigned last_level,
+                        unsigned first_layer,
+                        unsigned last_layer)
+{
+   const struct util_format_description *desc =
+      util_format_description(format);
+   const unsigned block_bytes = util_format_get_blocksize(format);
+
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       util_format_is_depth_or_stencil(format) ||
+       util_format_is_pure_integer(format) ||
+       pres->target == PIPE_TEXTURE_3D ||
+       pres->target == PIPE_TEXTURE_1D ||
+       pres->target == PIPE_TEXTURE_1D_ARRAY)
+      return false;
+
+   for (unsigned level = base_level + 1; level <= last_level; level++) {
+      const unsigned src_level = level - 1;
+      const unsigned sw = u_minify(pres->width0, src_level);
+      const unsigned sh = u_minify(pres->height0, src_level);
+      const unsigned dw = u_minify(pres->width0, level);
+      const unsigned dh = u_minify(pres->height0, level);
+
+      for (unsigned layer = first_layer; layer <= last_layer; layer++) {
+         const struct pipe_box src_box = {
+            .width = sw,
+            .height = sh,
+            .depth = 1,
+            .z = layer,
+         };
+         const struct pipe_box dst_box = {
+            .width = dw,
+            .height = dh,
+            .depth = 1,
+            .z = layer,
+         };
+         struct pipe_transfer *src_trans = NULL, *dst_trans = NULL;
+         const uint8_t *src_map;
+         uint8_t *dst_map;
+
+         src_map = pctx->texture_map(pctx, pres, src_level, PIPE_MAP_READ,
+                                     &src_box, &src_trans);
+         if (!src_map)
+            return false;
+
+         dst_map = pctx->texture_map(pctx, pres, level, PIPE_MAP_WRITE,
+                                     &dst_box, &dst_trans);
+         if (!dst_map) {
+            pctx->buffer_unmap(pctx, src_trans);
+            return false;
+         }
+
+         for (unsigned y = 0; y < dh; y++) {
+            for (unsigned x = 0; x < dw; x++) {
+               float rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+               unsigned samples = 0;
+
+               for (unsigned dy = 0; dy < 2; dy++) {
+                  const unsigned sy = MIN2(2 * y + dy, sh - 1);
+
+                  for (unsigned dx = 0; dx < 2; dx++) {
+                     const unsigned sx = MIN2(2 * x + dx, sw - 1);
+                     float texel[4];
+
+                     util_format_unpack_rgba(format,
+                                             texel,
+                                             src_map +
+                                                (uint64_t)sy *
+                                                   src_trans->stride +
+                                                (uint64_t)sx * block_bytes,
+                                             1);
+                     for (unsigned c = 0; c < 4; c++)
+                        rgba[c] += texel[c];
+                     samples++;
+                  }
+               }
+
+               for (unsigned c = 0; c < 4; c++)
+                  rgba[c] /= samples;
+
+               util_format_pack_rgba(format,
+                                     dst_map +
+                                        (uint64_t)y * dst_trans->stride +
+                                        (uint64_t)x * block_bytes,
+                                     rgba,
+                                     1);
+            }
+         }
+
+         pctx->buffer_unmap(pctx, dst_trans);
+         pctx->buffer_unmap(pctx, src_trans);
+      }
+   }
+
+   return true;
+}
+
 static void
 powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
@@ -455,5 +563,6 @@ void powervr_transfer_init(struct pipe_context *pctx)
    pctx->texture_subdata = powervr_texture_subdata;
    pctx->resource_copy_region = powervr_resource_copy_region;
    pctx->blit = powervr_blit;
+   pctx->generate_mipmap = powervr_generate_mipmap;
    pctx->flush_resource = powervr_flush_resource;
 }
