@@ -7,6 +7,7 @@ libpowervr_files = files(
   'powervr_draw.c',
   'powervr_fb.c',
   'powervr_fence.c',
+  'powervr_format.c',
   'powervr_job.c',
   'powervr_layout.c',
   'powervr_nir.c',

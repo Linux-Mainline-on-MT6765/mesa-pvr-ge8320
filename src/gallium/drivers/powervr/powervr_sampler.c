@@ -25,6 +25,7 @@
 #include "pco/pco_data.h"
 
 #include "powervr_context.h"
+#include "powervr_format.h"
 #include "powervr_job.h"
 #include "powervr_resource.h"
 #include "powervr_screen.h"
@@ -434,7 +435,7 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
 
    word0.textype = textype;
    word0.texformat = (enum ROGUE_TEXSTATE_FORMAT)
-      pvr_rogue_format_tex_format(format);
+      powervr_rogue_format_tex_format(format);
    word0.smpcnt = 0;
    /* Twiddled sampling keeps the resource extent and the base of mip 0;
     * the view level is expressed by baselevel/mip count. A STRIDE

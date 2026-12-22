@@ -29,6 +29,7 @@
 #include "powervr_context.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
+#include "powervr_format.h"
 #include "powervr_public.h"
 #include "powervr_resource.h"
 #include "powervr_screen.h"
@@ -134,7 +135,7 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (format == PIPE_FORMAT_NONE)
       return false;
 
-   const struct pvr_format *pvr_format = pvr_rogue_format(format);
+   const struct pvr_format *pvr_format = powervr_rogue_format(format);
    if (!pvr_format)
       return false;
 
