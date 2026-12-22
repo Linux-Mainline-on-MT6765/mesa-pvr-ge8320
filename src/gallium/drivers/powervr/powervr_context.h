@@ -1,0 +1,157 @@
+/*
+ * Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef POWERVR_CONTEXT_H
+#define POWERVR_CONTEXT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pipe/p_context.h"
+#include "pipe/p_defines.h"
+#include "pipe/p_state.h"
+
+#include "util/hash_table.h"
+#include "util/list.h"
+
+#include "powervr_compute.h"
+#include "powervr_fb.h"
+#include "powervr_job.h"
+#include "powervr_query.h"
+#include "powervr_xfb.h"
+
+/* Cross-context sync points a submission can wait on. Overflow falls back
+ * to a CPU wait, so this is a latency bound, not a correctness limit.
+ */
+#define POWERVR_MAX_PENDING_WAITS 8
+
+struct powervr_batch;
+struct powervr_blend_state;
+struct powervr_blit;
+struct powervr_dsa_state;
+struct powervr_rasterizer_state;
+struct powervr_screen;
+struct powervr_shader_state;
+struct powervr_vertex_elements_state;
+struct powervr_variant;
+
+struct powervr_stage_state {
+   struct pipe_constant_buffer const_bufs[PIPE_MAX_CONSTANT_BUFFERS];
+
+   struct pipe_shader_buffer shader_buffers[PIPE_MAX_SHADER_BUFFERS];
+   unsigned shader_buffer_writable_mask;
+   unsigned num_shader_buffers;
+
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES];
+   unsigned num_images;
+};
+
+struct powervr_context {
+   struct pipe_context base;
+
+   struct powervr_screen *screen;
+
+   struct powervr_job_ctx job;
+
+   struct powervr_framebuffer_state *fb;
+   struct powervr_batch *recording;
+   struct list_head submitted;
+
+   /* Retired framebuffer states for exact rebinds. */
+   struct powervr_idle_fb idle_fb[POWERVR_FB_IDLE_ENTRIES];
+   uint64_t idle_fb_bytes;
+   uint64_t idle_fb_clock;
+
+   /* Internal GPU blit/mipmap state and shaders. */
+   struct powervr_blit *blit;
+
+   /* Completion fence of the most recent submission. */
+   struct pipe_fence_handle *last_submit;
+
+   /* Fences queued by fence_server_sync. The next submission waits on
+    * their points on the GPU; the references keep the sync objects alive
+    * until it does.
+    */
+   struct pipe_fence_handle *pending_waits[POWERVR_MAX_PENDING_WAITS];
+   unsigned num_pending_waits;
+
+   /* Last point this context signalled on the screen submission timeline. */
+   uint64_t timeline_tail;
+
+   struct powervr_shader_state *vs;
+   struct powervr_shader_state *fs;
+   struct powervr_shader_state *cs;
+   struct powervr_stage_state stage[MESA_SHADER_STAGES];
+
+   /* Compute Data Master context, separate from the render job context. */
+   struct powervr_compute_ctx compute;
+
+   struct powervr_blend_state *blend;
+   struct powervr_dsa_state *dsa;
+   struct powervr_rasterizer_state *rasterizer;
+   struct powervr_vertex_elements_state *velems;
+
+   struct pipe_vertex_buffer vbufs[PIPE_MAX_ATTRIBS];
+   unsigned num_vbufs;
+
+   struct pipe_viewport_state viewport;
+   struct pipe_scissor_state scissor;
+   bool scissor_enabled;
+
+   struct pipe_blend_color blend_color;
+   struct pipe_stencil_ref stencil_ref;
+   uint32_t sample_mask;
+   float sample_coverage;
+   bool sample_coverage_invert;
+
+   void *sampler_states[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
+   struct pipe_sampler_view *
+      sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SAMPLERS];
+
+   /* 1x1 fallback texture for unbound units and the matching sampler. */
+   struct pipe_sampler_view *dummy_view;
+   void *dummy_sampler_state;
+
+   struct hash_table *variants;
+
+   /* Visibility/occlusion query and conditional render state. */
+   struct powervr_query_state query;
+
+   /* Transform feedback targets and stream-out counters. */
+   struct powervr_xfb_state *xfb;
+
+   /* Whether the draw variant compiled without half-z normalization. */
+   bool variant_clip_halfz;
+};
+
+static inline struct powervr_context *
+powervr_context(struct pipe_context *pctx)
+{
+   return (struct powervr_context *)pctx;
+}
+
+struct pipe_context *
+powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags);
+
+/* Flush the recording batch. If fence is non-NULL it receives a reference to
+ * the completion fence (or NULL for an empty batch).
+ */
+bool powervr_context_flush(struct powervr_context *ctx,
+                           struct pipe_fence_handle **fence,
+                           unsigned flags);
+
+/* Wait for every submitted batch touching the given BO. */
+void powervr_context_wait_on_bo(struct powervr_context *ctx,
+                                struct pvr_drm_bo *bo);
+
+/* Wait for all submitted work. */
+void powervr_context_wait_idle(struct powervr_context *ctx);
+
+void powervr_context_render_init(struct pipe_context *pctx);
+void powervr_context_draw_init(struct pipe_context *pctx);
+void powervr_context_state_init(struct pipe_context *pctx);
+void powervr_context_transfer_init(struct pipe_context *pctx);
+
+#endif /* POWERVR_CONTEXT_H */

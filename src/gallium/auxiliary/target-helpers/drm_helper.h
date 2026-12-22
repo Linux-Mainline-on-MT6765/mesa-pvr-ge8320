@@ -50,6 +50,7 @@ const struct drm_driver_descriptor descriptor_name = {         \
 #undef GALLIUM_ETNAVIV
 #undef GALLIUM_PANFROST
 #undef GALLIUM_LIMA
+#undef GALLIUM_POWERVR
 #undef GALLIUM_ASAHI
 #undef GALLIUM_ROCKET
 #undef GALLIUM_ETHOSU
@@ -416,6 +417,23 @@ DRM_DRIVER_DESCRIPTOR(lima, lima_driconf, ARRAY_SIZE(lima_driconf))
 
 #else
 DRM_DRIVER_DESCRIPTOR_STUB(lima)
+#endif
+
+#ifdef GALLIUM_POWERVR
+#include "powervr/drm/powervr_drm_public.h"
+
+static struct pipe_screen *
+pipe_powervr_create_screen(int fd, const struct pipe_screen_config *config)
+{
+   struct pipe_screen *screen;
+
+   screen = powervr_drm_screen_create(fd, config);
+   return screen ? debug_screen_wrap(screen) : NULL;
+}
+DRM_DRIVER_DESCRIPTOR(powervr, NULL, 0)
+
+#else
+DRM_DRIVER_DESCRIPTOR_STUB(powervr)
 #endif
 
 #ifdef GALLIUM_ZINK

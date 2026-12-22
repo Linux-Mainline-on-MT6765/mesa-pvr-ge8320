@@ -31,6 +31,7 @@ libpowervr_compiler_files = files(
   'pco_schedule.c',
   'pco_trans_nir.c',
   'pco_validate.c',
+  'pvr_rogue_usc.c',
 )
 
 pco_pygen_dep_files = files('pco_pygen_common.py', 'pco_isa.py', 'pco_ops.py', 'pco_map.py')
