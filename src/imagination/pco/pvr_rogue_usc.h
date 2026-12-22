@@ -14,6 +14,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "util/format/u_format.h"
+
 typedef struct _pco_ctx pco_ctx;
 typedef struct _pco_shader pco_shader;
 
@@ -42,5 +44,22 @@ bool pvr_rogue_uscgen_eot(pco_ctx *ctx,
  */
 bool pvr_rogue_uscgen_background_clear(pco_ctx *ctx,
                                       struct pvr_rogue_usc_binary *binary_out);
+
+/* Background load program: samples the current render target using the image
+ * record at shared registers 0..3 and the sampler record at 12..15, writing
+ * the result to output register zero. Used to seed the tile buffer with the
+ * previously stored contents before blending or masked writes.
+ */
+bool pvr_rogue_uscgen_background_load(pco_ctx *ctx,
+                                     enum pipe_format format,
+                                     struct pvr_rogue_usc_binary *binary_out);
+
+/* Constant-color fragment program for an explicit masked clear draw. Applies
+ * the requested color mask through the normal blend lowering (replace).
+ */
+bool pvr_rogue_uscgen_color_clear(pco_ctx *ctx,
+                                 const float color[4],
+                                 uint8_t color_mask,
+                                 struct pvr_rogue_usc_binary *binary_out);
 
 #endif /* PVR_ROGUE_USC_H */

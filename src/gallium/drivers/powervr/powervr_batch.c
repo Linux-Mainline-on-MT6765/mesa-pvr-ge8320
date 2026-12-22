@@ -316,6 +316,7 @@ bool powervr_batch_clear(struct powervr_batch *batch,
 
    batch->has_clear = true;
    batch->has_color_writes = true;
+   batch->color_initialized = true;
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
@@ -485,6 +486,198 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
    *temps_out = clear_usc.temps;
 
    ralloc_free(clear_usc.shader);
+   return true;
+}
+
+static bool
+powervr_batch_setup_load(struct powervr_batch *batch,
+                         uint64_t bgnd_words[3],
+                         struct powervr_pds_upload *kick_out,
+                         struct powervr_pds_upload *tex_out,
+                         uint32_t *shareds_out,
+                         uint32_t *temps_out)
+{
+   struct powervr_context *ctx = batch->ctx;
+   struct powervr_screen *screen = ctx->screen;
+   struct powervr_framebuffer_state *fb = batch->fb;
+   const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
+   struct powervr_sampler_view view = { 0 };
+   struct powervr_sampler_state sampler = { 0 };
+   struct powervr_pool_alloc code_alloc, const_alloc;
+   struct pvr_rogue_usc_binary load_usc;
+   struct powervr_pds_upload kick, tex;
+   const struct powervr_attachment *att = &fb->att[0];
+   uint32_t *constants;
+   void *map;
+
+   if (!fb->nr_atts || !fb->base.cbufs[0].texture)
+      return false;
+
+   {
+      const struct pipe_sampler_view templ = {
+         .format = att->format,
+         .target = fb->base.cbufs[0].texture->target,
+         .swizzle_r = PIPE_SWIZZLE_X,
+         .swizzle_g = PIPE_SWIZZLE_Y,
+         .swizzle_b = PIPE_SWIZZLE_Z,
+         .swizzle_a = PIPE_SWIZZLE_W,
+         .u.tex = {
+            .first_level = att->level,
+            .last_level = att->level,
+         },
+      };
+
+      powervr_pack_image_view(&view, fb->base.cbufs[0].texture, &templ,
+                              dev_info);
+
+      /* Select the attached layer by adjusting the base address. */
+      if (att->first_layer) {
+         const uint64_t layer_offset =
+            (uint64_t)att->first_layer * att->layer_size;
+         uint32_t w1[2];
+
+         memcpy(w1, &view.words[1], sizeof(w1));
+         if (att->twiddled) {
+            struct ROGUE_TEXSTATE_IMAGE_WORD1 word1;
+
+            ROGUE_TEXSTATE_IMAGE_WORD1_unpack(w1, &word1);
+            word1.texaddr = PVR_DEV_ADDR_OFFSET(word1.texaddr, layer_offset);
+            ROGUE_TEXSTATE_IMAGE_WORD1_pack(w1, &word1);
+         } else {
+            struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
+
+            ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(w1, &word1);
+            word1.texaddr = PVR_DEV_ADDR_OFFSET(word1.texaddr, layer_offset);
+            ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_pack(w1, &word1);
+         }
+         memcpy(&view.words[1], w1, sizeof(w1));
+      }
+   }
+
+   {
+      const struct pipe_sampler_state templ = {
+         .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+         .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .max_lod = 0.0f,
+      };
+
+      powervr_pack_sampler(&sampler, &templ);
+   }
+
+   /* Image record (12 DW) followed by the sampler record (16 DW). */
+   map = powervr_batch_upload(batch,
+                              &screen->general_pool,
+                              28 * sizeof(uint32_t),
+                              16,
+                              &const_alloc);
+   if (!map)
+      return false;
+
+   constants = map;
+   memcpy(&constants[0], &view.words[0], sizeof(uint64_t));
+   memcpy(&constants[2], &view.words[1], sizeof(uint64_t));
+   memcpy(&constants[4], view.meta, sizeof(view.meta));
+   memcpy(&constants[8], &view.face_words[0], sizeof(uint64_t));
+   memcpy(&constants[10], &view.face_words[1], sizeof(uint64_t));
+   memcpy(&constants[12], &sampler.words[0], sizeof(uint64_t));
+   memcpy(&constants[14], &sampler.words[1], sizeof(uint64_t));
+   memcpy(&constants[16], sampler.meta, sizeof(sampler.meta));
+   memcpy(&constants[20], &sampler.gather_words[0], sizeof(uint64_t));
+   memcpy(&constants[22], &sampler.gather_words[1], sizeof(uint64_t));
+   memcpy(&constants[24], &sampler.min_words[0], sizeof(uint64_t));
+   memcpy(&constants[26], &sampler.min_words[1], sizeof(uint64_t));
+
+   if (!pvr_rogue_uscgen_background_load(screen->pco, att->format, &load_usc))
+      return false;
+
+   map = powervr_batch_upload(batch,
+                              &screen->usc_pool,
+                              load_usc.code_size_B + 32,
+                              64,
+                              &code_alloc);
+   if (!map) {
+      ralloc_free(load_usc.shader);
+      return false;
+   }
+   memcpy(map, load_usc.code, load_usc.code_size_B);
+   memset((uint8_t *)map + load_usc.code_size_B, 0, 32);
+
+   /* Kick program: run the load USC. */
+   {
+      pdsc_program *p = pdsc_precomp_kick_usc_variant(NULL, 0);
+
+      if (!powervr_batch_pds_upload(batch, p, 32,
+                                    pdsc_program_data(p),
+                                    pdsc_program_data_size(p),
+                                    &kick)) {
+         ralloc_free(load_usc.shader);
+         return false;
+      }
+
+      void *patch_addr = pdsc_program_write_linked(p, kick.map, 32);
+
+      struct pdsc_doutu_src0 doutu = {
+         .exe_off = code_alloc.dev_addr.addr + load_usc.entry_offset,
+         .temps = load_usc.temps,
+         .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+         .dual_phase = load_usc.dual_phase,
+      };
+      pdsc_patch_kick_usc(p, &doutu, patch_addr);
+   }
+
+   /* Texture uniform program: copy the image and sampler records into the
+    * USC common registers.
+    */
+   {
+      pdsc_program *p = pdsc_precomp_texture_uniform_variant(NULL, 0);
+
+      if (!powervr_batch_pds_upload(batch, p, 0,
+                                    pdsc_program_data(p),
+                                    pdsc_program_data_size(p),
+                                    &tex)) {
+         ralloc_free(load_usc.shader);
+         return false;
+      }
+
+      struct pdsc_texture_uniform_arguments args = {
+         .buffer_addr = const_alloc.dev_addr.addr,
+         .buffer_start = 0,
+         .buffer_count = 28,
+      };
+      pdsc_patch_texture_uniform(p, &args, tex.map);
+   }
+
+   POWERVR_PACK (&bgnd_words[0], CR_PDS_BGRND0_BASE, value) {
+      value.shader_addr = PVR_DEV_ADDR(kick.data_offset);
+      value.texunicode_addr = PVR_DEV_ADDR(tex.code_offset);
+   }
+
+   POWERVR_PACK (&bgnd_words[1], CR_PDS_BGRND1_BASE, value) {
+      value.texturedata_addr = PVR_DEV_ADDR(tex.data_offset);
+   }
+
+   POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
+      value.usc_sharedsize =
+         DIV_ROUND_UP(MAX2(load_usc.shareds, 28),
+                      ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
+      value.pds_texturestatesize = DIV_ROUND_UP(
+         tex.data_size,
+         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE);
+      value.pds_tempsize = DIV_ROUND_UP(
+         MAX2(load_usc.temps, 1),
+         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
+   }
+
+   *kick_out = kick;
+   *tex_out = tex;
+   *shareds_out = MAX2(load_usc.shareds, 28);
+   *temps_out = load_usc.temps;
+
+   ralloc_free(load_usc.shader);
    return true;
 }
 
@@ -659,6 +852,13 @@ powervr_batch_submit(struct powervr_batch *batch,
    if (batch->has_clear) {
       if (!powervr_batch_setup_clear(batch, bgnd_words, &kick, &tex,
                                      &shareds, &temps))
+         return false;
+
+      frag.enable_bg_tag = true;
+      frag.process_empty_tiles = true;
+   } else if (batch->needs_color_load) {
+      if (!powervr_batch_setup_load(batch, bgnd_words, &kick, &tex,
+                                    &shareds, &temps))
          return false;
 
       frag.enable_bg_tag = true;

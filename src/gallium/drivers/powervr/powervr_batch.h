@@ -60,6 +60,10 @@ struct powervr_batch {
     * draw. Controls the PBE z-only render bit independently of draws.
     */
    bool has_color_writes;
+   /* RT0 tile contents must be loaded from memory before shading. */
+   bool needs_color_load;
+   /* RT0 tile contents are known to be fully defined (a full clear). */
+   bool color_initialized;
    uint32_t clear_color[4];
    uint32_t clear_depth;
    uint32_t clear_stencil;

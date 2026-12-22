@@ -48,6 +48,20 @@ struct powervr_variant_key {
    uint8_t fs_ubo_inline;
    uint8_t fs_meta;
 
+   /* RT0 blend state. The blend constants are dynamic and uploaded per draw,
+    * so they are not part of the key.
+    */
+   uint8_t blend_enable;
+   uint8_t blend_colormask;
+   uint8_t logicop_enable;
+   uint8_t logicop_func;
+   uint16_t blend_rgb_func;
+   uint16_t blend_alpha_func;
+   uint16_t blend_rgb_src;
+   uint16_t blend_rgb_dst;
+   uint16_t blend_alpha_src;
+   uint16_t blend_alpha_dst;
+
    uint32_t vs_ubo_size;
    uint32_t fs_ubo_size;
 

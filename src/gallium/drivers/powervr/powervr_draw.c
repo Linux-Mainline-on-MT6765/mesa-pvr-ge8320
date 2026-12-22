@@ -853,6 +853,33 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                                        &args, &buffer))
          return false;
 
+      /* Blend constants: pack only the components the lowered shader reads,
+       * in the canonical ascending order used by PCO's offset computation.
+       */
+      if (fs_data->fs.blend_consts.count) {
+         struct powervr_pool_alloc blend_alloc;
+         const unsigned count = fs_data->fs.blend_consts.count;
+         float *packed = powervr_batch_upload(batch,
+                                              &screen->general_pool,
+                                              count * sizeof(float),
+                                              4,
+                                              &blend_alloc);
+         unsigned idx = 0;
+
+         if (!packed)
+            return false;
+
+         for (unsigned i = 0; i < 4; i++) {
+            if (fs_data->fs.blend_consts_needed & BITFIELD_BIT(i))
+               packed[idx++] = ctx->blend_color.color[i];
+         }
+
+         args.buffer[buffer].start = fs_data->fs.blend_consts.start;
+         args.buffer[buffer].count = count;
+         args.buffer[buffer].addr = blend_alloc.dev_addr.addr;
+         buffer++;
+      }
+
       /* Front-facing shared op: PCO lowers gl_FrontFacing to a select on
        * this value, so it must be uploaded whenever the sysval is read.
        */
@@ -1374,6 +1401,14 @@ powervr_draw_vbo(struct pipe_context *pctx,
        */
       powervr_batch_add_variant(ctx->recording, variant);
 
+      /* The tile buffer starts undefined; preserving previously stored
+       * contents requires a background load before the first draw. */
+      if (ctx->fb->nr_atts) {
+         if (!ctx->recording->color_initialized)
+            ctx->recording->needs_color_load = true;
+         ctx->recording->color_initialized = true;
+      }
+
       params.variant = variant;
       params.prim = info->mode;
       params.base_instance = info->start_instance;
@@ -1431,6 +1466,86 @@ next:
    }
 }
 
+struct powervr_clear_fs_pds {
+   bool has_fs;
+   uint32_t shader_base;
+   uint32_t texunicode_base;
+   uint32_t varying_base;
+   uint32_t uniform_base;
+   uint32_t sizeinfo1;
+   uint32_t sizeinfo2;
+};
+
+/* Build the constant-color fragment program of a masked color clear and its
+ * PDS state. */
+static bool
+powervr_clear_prepare_fs(struct powervr_batch *batch,
+                         const union pipe_color_union *color,
+                         uint8_t color_mask,
+                         struct powervr_clear_fs_pds *out)
+{
+   struct powervr_context *ctx = batch->ctx;
+   struct powervr_screen *screen = ctx->screen;
+   struct pvr_rogue_usc_binary clear_usc;
+   struct powervr_pool_alloc code_alloc;
+   struct powervr_variant clear_variant = { 0 };
+   struct powervr_fs_pds fs = { 0 };
+   uint32_t fs_meta;
+   void *map;
+
+   if (!pvr_rogue_uscgen_color_clear(screen->pco, color->f, color_mask,
+                                    &clear_usc))
+      return false;
+
+   map = powervr_batch_upload(batch,
+                              &screen->usc_pool,
+                              clear_usc.code_size_B + 32,
+                              64,
+                              &code_alloc);
+   if (!map) {
+      ralloc_free(clear_usc.shader);
+      return false;
+   }
+   memcpy(map, clear_usc.code, clear_usc.code_size_B);
+   memset((uint8_t *)map + clear_usc.code_size_B, 0, 32);
+
+   clear_variant.fs_data = *pco_shader_data(clear_usc.shader);
+   /* Ordinary variants reserve the FS meta register in setup_fs_data. */
+   clear_variant.fs_data.fs.meta = (pco_range){
+      .start = clear_variant.fs_data.common.shareds++,
+      .count = 1,
+   };
+   clear_variant.fs_usc = code_alloc;
+   clear_variant.fs_entry = clear_usc.entry_offset;
+
+   fs_meta = (1u << PVR_FS_META_SAMPLE_MASK_OFFSET) |
+             (1u << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET);
+
+   if (!powervr_emit_fs_pds(batch,
+                            &clear_variant,
+                            fs_meta,
+                            PCO_FRONT_FACE_OP_TRUE,
+                            PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2,
+                            &fs)) {
+      ralloc_free(clear_usc.shader);
+      return false;
+   }
+
+   ralloc_free(clear_usc.shader);
+
+   *out = (struct powervr_clear_fs_pds){
+      .has_fs = true,
+      .shader_base = fs.kick_data,
+      .texunicode_base = fs.desc_code,
+      .varying_base = fs.coeff_data,
+      .uniform_base = fs.desc_data,
+      .sizeinfo1 = fs.sizeinfo1,
+      .sizeinfo2 = fs.sizeinfo2,
+   };
+
+   return true;
+}
+
 /* Explicit clipped clear draw. Uses a pretransformed screen-space triangle
  * strip: a passthrough vertex shader for the rectangle and, for color clears,
  * a constant-color fragment program with replace blending and the requested
@@ -1455,6 +1570,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    struct powervr_pool_alloc valloc, usc_alloc, ppp_alloc;
    struct powervr_pds_raw raw;
+   struct powervr_clear_fs_pds fs_pds = { 0 };
    struct powervr_vdm_vs vdm_vs;
    struct powervr_vdm_index index;
    struct powervr_ppp_params params = { 0 };
@@ -1564,6 +1680,11 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
                                   &vdm_vs.cam_size,
                                   &vdm_vs.max_instances);
 
+   if (has_color) {
+      if (!powervr_clear_prepare_fs(batch, color, color_mask, &fs_pds))
+         return false;
+   }
+
    {
       uint32_t *ppp = powervr_batch_upload(batch,
                                           &screen->general_pool,
@@ -1586,6 +1707,13 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
          .swmask = has_stencil ? (stencil_mask & 0xff) : 0,
          .scmpmask = 0xff,
          .tagwrite_disable = !has_color,
+         .has_fs = fs_pds.has_fs,
+         .clear_pds_shader_base = fs_pds.shader_base,
+         .clear_pds_texunicode_base = fs_pds.texunicode_base,
+         .clear_pds_varying_base = fs_pds.varying_base,
+         .clear_pds_uniform_base = fs_pds.uniform_base,
+         .clear_pds_sizeinfo1 = fs_pds.sizeinfo1,
+         .clear_pds_sizeinfo2 = fs_pds.sizeinfo2,
       };
 
       word_count = powervr_ppp_pack_clear(ppp, &params);
@@ -1604,8 +1732,13 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    powervr_vdm_emit_index(&batch->vdm, &index);
 
    batch->has_draws = true;
-   if (has_color && color_mask)
+   if (has_color && color_mask) {
       batch->has_color_writes = true;
+      if (!batch->color_initialized)
+         batch->needs_color_load = true;
+      /* The load program covers every pixel of the target. */
+      batch->color_initialized = true;
+   }
 
    return true;
 }

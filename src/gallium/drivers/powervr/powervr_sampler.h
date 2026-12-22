@@ -38,6 +38,18 @@ struct powervr_sampler_view {
    uint32_t meta[4];
 };
 
+/* Pack an image descriptor for a texture view. Shared with the internal
+ * background load program, which samples the current render target.
+ */
+void powervr_pack_image_view(struct powervr_sampler_view *view,
+                             struct pipe_resource *texture,
+                             const struct pipe_sampler_view *templ,
+                             const struct pvr_device_info *dev_info);
+
+/* Pack the fixed-function sampler words for a sampler state. */
+void powervr_pack_sampler(struct powervr_sampler_state *sampler,
+                          const struct pipe_sampler_state *state);
+
 /* Set up the TPU border colour palette for a render context. */
 void powervr_border_table_init(struct powervr_job_ctx *job,
                                const struct pvr_device_info *dev_info,

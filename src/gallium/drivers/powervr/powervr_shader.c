@@ -101,6 +101,23 @@ powervr_variant_key_init(struct powervr_context *ctx,
    key->clip_halfz = clip_halfz;
    key->perf_options = pco_get_perf_options();
 
+   if (ctx->blend) {
+      const struct pipe_blend_state *blend = &ctx->blend->base;
+
+      key->blend_enable = blend->rt[0].blend_enable;
+      key->blend_colormask = blend->rt[0].colormask;
+      key->logicop_enable = blend->logicop_enable;
+      key->logicop_func = blend->logicop_func;
+      key->blend_rgb_func = blend->rt[0].rgb_func;
+      key->blend_alpha_func = blend->rt[0].alpha_func;
+      key->blend_rgb_src = blend->rt[0].rgb_src_factor;
+      key->blend_rgb_dst = blend->rt[0].rgb_dst_factor;
+      key->blend_alpha_src = blend->rt[0].alpha_src_factor;
+      key->blend_alpha_dst = blend->rt[0].alpha_dst_factor;
+   } else {
+      key->blend_colormask = 0xf;
+   }
+
    if (ctx->velems) {
       for (unsigned i = 0; i < ctx->velems->count; i++) {
          const struct pipe_vertex_element *elem = &ctx->velems->elements[i];

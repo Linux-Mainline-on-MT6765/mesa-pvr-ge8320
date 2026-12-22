@@ -95,7 +95,7 @@ powervr_hw_lod_clamp(float lod)
                               ROGUE_TEXSTATE_CLAMP_FRACTIONAL_BITS);
 }
 
-static void
+void
 powervr_pack_sampler(struct powervr_sampler_state *sampler,
                      const struct pipe_sampler_state *state)
 {
@@ -408,7 +408,7 @@ powervr_tex_format_tex_type(enum pipe_texture_target target,
    }
 }
 
-static void
+void
 powervr_pack_image_view(struct powervr_sampler_view *view,
                         struct pipe_resource *texture,
                         const struct pipe_sampler_view *templ,

@@ -354,6 +354,16 @@ powervr_setup_descriptors(pco_data *data,
       };
       data->common.shareds += ROGUE_NUM_TEXSTATE_DWORDS;
    }
+
+   if (!is_vertex && data->fs.blend_consts_needed) {
+      const unsigned count = util_bitcount(data->fs.blend_consts_needed);
+
+      data->fs.blend_consts = (pco_range){
+         .start = data->common.shareds,
+         .count = count,
+      };
+      data->common.shareds += count;
+   }
 }
 
 static void
@@ -491,18 +501,25 @@ powervr_program_compile(struct powervr_context *ctx,
       fs_data.fs.z_replicate = ~0u;
       fs_data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
          .format = key->fs_output_format,
-         .colormask = 0xf,
+         .colormask = key->blend_colormask,
          .rgb = {
-            .func = PIPE_BLEND_ADD,
-            .src_factor = PIPE_BLENDFACTOR_ONE,
-            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+            .func = key->blend_enable ? key->blend_rgb_func : PIPE_BLEND_ADD,
+            .src_factor = key->blend_enable ? key->blend_rgb_src
+                                           : PIPE_BLENDFACTOR_ONE,
+            .dst_factor = key->blend_enable ? key->blend_rgb_dst
+                                           : PIPE_BLENDFACTOR_ZERO,
          },
          .alpha = {
-            .func = PIPE_BLEND_ADD,
-            .src_factor = PIPE_BLENDFACTOR_ONE,
-            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+            .func = key->blend_enable ? key->blend_alpha_func
+                                     : PIPE_BLEND_ADD,
+            .src_factor = key->blend_enable ? key->blend_alpha_src
+                                           : PIPE_BLENDFACTOR_ONE,
+            .dst_factor = key->blend_enable ? key->blend_alpha_dst
+                                           : PIPE_BLENDFACTOR_ZERO,
          },
       };
+      fs_data.fs.blend_opts.logicop_enable = key->logicop_enable;
+      fs_data.fs.blend_opts.logicop_func = key->logicop_func;
 
       if (key->fs_has_ubo)
          powervr_desc_set_init(&fs_data, key->fs_ubo_inline);

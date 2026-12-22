@@ -134,3 +134,140 @@ bool pvr_rogue_uscgen_background_clear(
    pvr_rogue_usc_binary_init(shader, binary_out);
    return true;
 }
+
+bool pvr_rogue_uscgen_background_load(
+   pco_ctx *ctx,
+   enum pipe_format format,
+   struct pvr_rogue_usc_binary *const binary_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "loadop");
+   pco_data data = { 0 };
+   nir_variable *pos;
+   nir_def *coords;
+   nir_def *tex_state, *smp_state;
+   pco_smp_params params = { 0 };
+   nir_intrinsic_instr *smp;
+   pco_shader *shader;
+
+   data.fs.output_formats[FRAG_RESULT_DATA0] = format;
+   data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
+      .start = 0,
+      .count = 1,
+   };
+
+   nir_create_variable_with_location(b.shader,
+                                     nir_var_shader_out,
+                                     FRAG_RESULT_DATA0,
+                                     glsl_vec4_type());
+
+   /* The x/y fragment position comes from the ISP special registers, so the
+    * background program needs no varying coefficients.
+    */
+   pos = nir_get_variable_with_location(b.shader,
+                                        nir_var_shader_in,
+                                        VARYING_SLOT_POS,
+                                        glsl_vec4_type());
+   pos->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+   coords = nir_channels(&b, nir_load_var(&b, pos), 0x3);
+
+   /* Image record (state at 0, metadata at 4) and sampler record (state at
+    * 12) as laid out by the texture uniform program.
+    */
+   tex_state = nir_load_preamble(&b, 4, 32, .base = 0);
+   smp_state = nir_load_preamble(&b, 4, 32, .base = 12);
+
+   params = (pco_smp_params){
+      .tex_state = tex_state,
+      .smp_state = smp_state,
+      .dest_type = nir_type_float32,
+      .sampler_dim = GLSL_SAMPLER_DIM_2D,
+      .nncoords = true,
+      .coords = coords,
+   };
+   smp = pco_emit_nir_smp(&b, &params);
+
+   nir_store_output(&b,
+                    nir_channels(&b, &smp->def, 0xf),
+                    nir_imm_int(&b, 0),
+                    .base = 0,
+                    .component = 0,
+                    .src_type = nir_type_float32,
+                    .write_mask = 0xf,
+                    .io_semantics.location = FRAG_RESULT_DATA0,
+                    .io_semantics.num_slots = 1);
+
+   nir_jump(&b, nir_jump_return);
+
+   shader = pvr_rogue_build_shader(ctx, b.shader, &data);
+   if (!shader)
+      return false;
+
+   pvr_rogue_usc_binary_init(shader, binary_out);
+   return true;
+}
+
+bool pvr_rogue_uscgen_color_clear(
+   pco_ctx *ctx,
+   const float color[4],
+   uint8_t color_mask,
+   struct pvr_rogue_usc_binary *const binary_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "clear");
+   pco_data data = { 0 };
+   nir_def *value;
+   pco_shader *shader;
+
+   data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+   data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
+      .start = 0,
+      .count = 1,
+   };
+   data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .colormask = color_mask,
+      .rgb = {
+         .func = PIPE_BLEND_ADD,
+         .src_factor = PIPE_BLENDFACTOR_ONE,
+         .dst_factor = PIPE_BLENDFACTOR_ZERO,
+      },
+      .alpha = {
+         .func = PIPE_BLEND_ADD,
+         .src_factor = PIPE_BLENDFACTOR_ONE,
+         .dst_factor = PIPE_BLENDFACTOR_ZERO,
+      },
+   };
+
+   nir_create_variable_with_location(b.shader,
+                                     nir_var_shader_out,
+                                     FRAG_RESULT_DATA0,
+                                     glsl_vec4_type());
+
+   value = nir_vec4(&b,
+                    nir_imm_float(&b, color[0]),
+                    nir_imm_float(&b, color[1]),
+                    nir_imm_float(&b, color[2]),
+                    nir_imm_float(&b, color[3]));
+
+   nir_store_output(&b,
+                    value,
+                    nir_imm_int(&b, 0),
+                    .base = 0,
+                    .component = 0,
+                    .src_type = nir_type_float32,
+                    .write_mask = 0xf,
+                    .io_semantics.location = FRAG_RESULT_DATA0,
+                    .io_semantics.num_slots = 1);
+
+   nir_jump(&b, nir_jump_return);
+
+   shader = pvr_rogue_build_shader(ctx, b.shader, &data);
+   if (!shader)
+      return false;
+
+   pvr_rogue_usc_binary_init(shader, binary_out);
+   return true;
+}
