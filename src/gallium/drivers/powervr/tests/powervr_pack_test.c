@@ -34,6 +34,7 @@
 #include "powervr_format.h"
 #include "powervr_layout.h"
 #include "powervr_ppp.h"
+#include "powervr_sampler.h"
 #include "powervr_vdm.h"
 
 static unsigned failures;
@@ -616,6 +617,23 @@ test_layout(void)
    CHECK_EQ(layout.total_size, 4 * 2 * 8);
 }
 
+/* The point sampler must be normalized clamp-to-border with a zero LOD bias
+ * and point filtering; the previous literal set the non-normalized bit.
+ */
+static void
+test_point_sampler(void)
+{
+   uint32_t words[4] = { 0 };
+
+   powervr_pack_point_sampler(words);
+
+   /* TEXSTATE_SAMPLER_WORD0 = 0x04004801df800fff, SAMPLER_WORD1 = 0. */
+   CHECK_EQ(words[0], 0xdf800fff);
+   CHECK_EQ(words[1], 0x04004801);
+   CHECK_EQ(words[2], 0);
+   CHECK_EQ(words[3], 0);
+}
+
 /* The X8 RGBX/BGRX/XRGB/XBGR scanout formats have no shared-table entry, so
  * the Gallium lookup must alias the matching A8 format. wlroots picks
  * DRM_FORMAT_XRGB8888 for its primary output buffer.
@@ -663,6 +681,7 @@ int main(void)
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
+   test_point_sampler();
    test_x8_formats();
 
    if (failures) {
