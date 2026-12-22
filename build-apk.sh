@@ -106,9 +106,12 @@ run_native_abuild() (
 
 	if [[ -n "$ABUILD_KEY" ]]; then
 		local abuild_cfg_dir="$HOME/.config/abuild"
+		local abuild_key_name
+		abuild_key_name="$(basename "$ABUILD_KEY")"
 		mkdir -p "$abuild_cfg_dir" "$HOME/.abuild"
-		cp "$ABUILD_KEY" "$abuild_cfg_dir/key.rsa"
-		echo "PACKAGER_PRIVKEY=\"$abuild_cfg_dir/key.rsa\"" > "$abuild_cfg_dir/abuild.conf"
+		cp "$ABUILD_KEY" "$abuild_cfg_dir/$abuild_key_name"
+		chmod 600 "$abuild_cfg_dir/$abuild_key_name"
+		echo "PACKAGER_PRIVKEY=\"$abuild_cfg_dir/$abuild_key_name\"" > "$abuild_cfg_dir/abuild.conf"
 		cp "$abuild_cfg_dir/abuild.conf" "$HOME/.abuild/abuild.conf"
 	elif ! ls "$HOME/.config/abuild/"*.rsa "$HOME/.abuild/"*.rsa >/dev/null 2>&1; then
 		abuild-keygen -a -n -i
@@ -135,9 +138,10 @@ else
 	DOCKER_KEY_MOUNT=()
 	DOCKER_KEY_ENV=()
 	if [[ -n "$ABUILD_KEY" ]]; then
-		ABUILD_KEY_ABS="$(cd "$(dirname "$ABUILD_KEY")" && pwd)/$(basename "$ABUILD_KEY")"
-		DOCKER_KEY_MOUNT=(-v "$ABUILD_KEY_ABS:/tmp/abuild-key.rsa:ro")
-		DOCKER_KEY_ENV=(-e "ABUILD_KEY_PATH=/tmp/abuild-key.rsa")
+		ABUILD_KEY_NAME="$(basename "$ABUILD_KEY")"
+		ABUILD_KEY_ABS="$(cd "$(dirname "$ABUILD_KEY")" && pwd)/$ABUILD_KEY_NAME"
+		DOCKER_KEY_MOUNT=(-v "$ABUILD_KEY_ABS:/tmp/$ABUILD_KEY_NAME:ro")
+		DOCKER_KEY_ENV=(-e "ABUILD_KEY_PATH=/tmp/$ABUILD_KEY_NAME" -e "ABUILD_KEY_NAME=$ABUILD_KEY_NAME")
 	fi
 
 	DOCKER_CCACHE_MOUNT=()
@@ -240,10 +244,11 @@ EOF
 			echo "==> Cross-compiling Mesa for aarch64 and packaging .apk..."
 			su - builder -c "
 				set -eu
-				if [ -n \"\${ABUILD_KEY_PATH:-}\" ] && [ -f \"\$ABUILD_KEY_PATH\" ]; then
+				if [ -n \"${ABUILD_KEY_PATH:-}\" ] && [ -f \"${ABUILD_KEY_PATH:-}\" ]; then
 					mkdir -p ~/.config/abuild ~/.abuild
-					cp \"\$ABUILD_KEY_PATH\" ~/.config/abuild/key.rsa
-					echo \"PACKAGER_PRIVKEY=\\\"\$HOME/.config/abuild/key.rsa\\\"\" > ~/.config/abuild/abuild.conf
+					cp \"${ABUILD_KEY_PATH}\" ~/.config/abuild/\"${ABUILD_KEY_NAME}\"
+					chmod 600 ~/.config/abuild/\"${ABUILD_KEY_NAME}\"
+					echo \"PACKAGER_PRIVKEY=\\\"\$HOME/.config/abuild/${ABUILD_KEY_NAME}\\\"\" > ~/.config/abuild/abuild.conf
 					cp ~/.config/abuild/abuild.conf ~/.abuild/abuild.conf
 				else
 					abuild-keygen -a -n -i
@@ -272,4 +277,4 @@ fi
 
 echo ""
 echo "==> Done! ARM64 APK packages available in: $OUT_DIR"
-ls -lh "$OUT_DIR"/mesa-pvr-ge8320-*.apk
+ls -lh "$OUT_DIR"/mesa-pvr-ge8320-*.apk*
