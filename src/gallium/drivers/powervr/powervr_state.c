@@ -238,6 +238,113 @@ powervr_set_sample_coverage(struct pipe_context *pctx, float value, bool invert)
    ctx->sample_coverage_invert = invert;
 }
 
+static void
+powervr_set_shader_buffers(struct pipe_context *pctx,
+                           mesa_shader_stage shader,
+                           unsigned start_slot,
+                           unsigned num_buffers,
+                           const struct pipe_shader_buffer *buffers,
+                           unsigned writable_bitmask)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_stage_state *stage = &ctx->stage[shader];
+
+   if (start_slot >= PIPE_MAX_SHADER_BUFFERS)
+      return;
+
+   num_buffers = MIN2(num_buffers, PIPE_MAX_SHADER_BUFFERS - start_slot);
+
+   for (unsigned i = 0; i < num_buffers; i++) {
+      struct pipe_shader_buffer *dst = &stage->shader_buffers[start_slot + i];
+      const struct pipe_shader_buffer *src = buffers ? &buffers[i] : NULL;
+
+      pipe_resource_reference(&dst->buffer, src ? src->buffer : NULL);
+      if (src) {
+         dst->buffer_offset = src->buffer_offset;
+         dst->buffer_size = src->buffer_size;
+      } else {
+         dst->buffer_offset = 0;
+         dst->buffer_size = 0;
+      }
+
+      if (src && (writable_bitmask & BITFIELD_BIT(i)))
+         stage->shader_buffer_writable_mask |= BITFIELD_BIT(start_slot + i);
+      else
+         stage->shader_buffer_writable_mask &= ~BITFIELD_BIT(start_slot + i);
+   }
+
+   stage->num_shader_buffers =
+      MAX2(stage->num_shader_buffers, start_slot + num_buffers);
+}
+
+static void
+powervr_set_shader_images(struct pipe_context *pctx,
+                          mesa_shader_stage shader,
+                          unsigned start_slot,
+                          unsigned num_images,
+                          unsigned unbind_num_trailing_slots,
+                          const struct pipe_image_view *images)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_stage_state *stage = &ctx->stage[shader];
+
+   if (start_slot >= PIPE_MAX_SHADER_IMAGES)
+      return;
+
+   num_images = MIN2(num_images, PIPE_MAX_SHADER_IMAGES - start_slot);
+
+   for (unsigned i = 0; i < num_images; i++) {
+      struct pipe_image_view *dst = &stage->images[start_slot + i];
+      const struct pipe_image_view *src = images ? &images[i] : NULL;
+      struct pipe_resource *old = dst->resource;
+
+      if (src)
+         *dst = *src;
+      else
+         memset(dst, 0, sizeof(*dst));
+
+      /* Restore the owned reference before taking the new one: assigning the
+       * caller's pointer first would leak the previous reference.
+       */
+      dst->resource = old;
+      pipe_resource_reference(&dst->resource, src ? src->resource : NULL);
+   }
+
+   if (unbind_num_trailing_slots) {
+      unsigned end = MIN2(start_slot + num_images + unbind_num_trailing_slots,
+                          PIPE_MAX_SHADER_IMAGES);
+
+      for (unsigned i = start_slot + num_images; i < end; i++)
+         pipe_resource_reference(&stage->images[i].resource, NULL);
+   }
+
+   stage->num_images =
+      MAX2(stage->num_images, start_slot + num_images);
+}
+
+static void
+powervr_memory_barrier(struct pipe_context *pctx, unsigned flags)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   /* Shader writes must be visible to later GPU work. Submissions of this
+    * context are ordered on one timeline, so ending the recording batch and
+    * waiting for it orders every producer before the next consumer. A
+    * full wait also covers a following CPU map of the same buffer.
+    */
+   if (ctx->recording) {
+      struct pipe_fence_handle *fence = NULL;
+
+      if (powervr_context_flush(ctx, &fence, 0) && fence) {
+         ctx->base.screen->fence_finish(ctx->base.screen,
+                                       NULL,
+                                       fence,
+                                       OS_TIMEOUT_INFINITE);
+         ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
+      }
+   }
+}
+
 void powervr_state_init(struct pipe_context *pctx)
 {
    pctx->create_blend_state = powervr_create_blend_state;
@@ -268,4 +375,8 @@ void powervr_state_init(struct pipe_context *pctx)
    pctx->set_stencil_ref = powervr_set_stencil_ref;
    pctx->set_sample_mask = powervr_set_sample_mask;
    pctx->set_sample_coverage = powervr_set_sample_coverage;
+
+   pctx->set_shader_buffers = powervr_set_shader_buffers;
+   pctx->set_shader_images = powervr_set_shader_images;
+   pctx->memory_barrier = powervr_memory_barrier;
 }

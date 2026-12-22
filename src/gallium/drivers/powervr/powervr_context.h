@@ -33,6 +33,13 @@ struct powervr_variant;
 
 struct powervr_stage_state {
    struct pipe_constant_buffer const_bufs[PIPE_MAX_CONSTANT_BUFFERS];
+
+   struct pipe_shader_buffer shader_buffers[PIPE_MAX_SHADER_BUFFERS];
+   unsigned shader_buffer_writable_mask;
+   unsigned num_shader_buffers;
+
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES];
+   unsigned num_images;
 };
 
 struct powervr_context {
@@ -57,6 +64,7 @@ struct powervr_context {
 
    struct powervr_shader_state *vs;
    struct powervr_shader_state *fs;
+   struct powervr_shader_state *cs;
    struct powervr_stage_state stage[MESA_SHADER_STAGES];
 
    struct powervr_blend_state *blend;

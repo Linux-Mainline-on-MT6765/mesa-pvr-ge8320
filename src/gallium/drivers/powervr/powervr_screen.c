@@ -125,13 +125,6 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (sample_count > 1 && target != PIPE_TEXTURE_2D)
       return false;
 
-   /* No shader image support yet (set_shader_images is not implemented).
-    * Claiming it makes the state tracker download readpixels through the PBO
-    * path, whose image stores would be silently dropped.
-    */
-   if (bind & PIPE_BIND_SHADER_IMAGE)
-      return false;
-
    if (target == PIPE_BUFFER) {
       if (bind & PIPE_BIND_DEPTH_STENCIL)
          return false;
@@ -164,6 +157,26 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
 
    if (bind & PIPE_BIND_SAMPLER_VIEW) {
       if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW))
+         return false;
+
+      switch (target) {
+      case PIPE_TEXTURE_2D:
+      case PIPE_TEXTURE_2D_ARRAY:
+      case PIPE_TEXTURE_CUBE:
+      case PIPE_TEXTURE_CUBE_ARRAY:
+      case PIPE_TEXTURE_3D:
+         break;
+      default:
+         return false;
+      }
+   }
+
+   if (bind & PIPE_BIND_SHADER_IMAGE) {
+      /* Storage images are read and written through the TPU, so the format
+       * only needs a texture descriptor. Multisampled storage images are not
+       * part of GLES 3.1.
+       */
+      if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW) || sample_count > 1)
          return false;
 
       switch (target) {
@@ -264,6 +277,13 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_const_buffer0_size = 4096;
    /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
    caps->max_const_buffers = 13;
+   /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
+    * bank when the driver has no hardware atomic banks), and four images.
+    */
+   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
+   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
+   caps->max_hw_atomic_counters = 0;
+   caps->max_hw_atomic_counter_buffers = 0;
    /* PCO carries a dynamic UBO index in descriptor lane 1. */
    caps->indirect_const_addr = true;
    caps->max_temps = 64;
@@ -288,12 +308,39 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_const_buffer0_size = 4096;
    /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
    caps->max_const_buffers = 13;
+   /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
+    * bank when the driver has no hardware atomic banks), and four images.
+    */
+   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
+   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
+   caps->max_hw_atomic_counters = 0;
+   caps->max_hw_atomic_counter_buffers = 0;
    /* PCO carries a dynamic UBO index in descriptor lane 1. */
    caps->indirect_const_addr = true;
    caps->max_temps = 64;
 
    caps->max_texture_samplers = 16;
    caps->max_sampler_views = 16;
+
+   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_COMPUTE];
+   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   caps->integers = true;
+   caps->max_instructions = 16384;
+   caps->max_alu_instructions = 16384;
+   caps->max_tex_instructions = 1024;
+   caps->max_control_flow_depth = 8;
+   caps->max_const_buffer0_size = 4096;
+   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
+   caps->max_const_buffers = 13;
+   caps->indirect_const_addr = true;
+   caps->max_temps = 64;
+   caps->max_texture_samplers = 16;
+   caps->max_sampler_views = 16;
+   /* Four SSBOs plus four atomic-counter buffers, and four images. */
+   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
+   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
+   caps->max_hw_atomic_counters = 0;
+   caps->max_hw_atomic_counter_buffers = 0;
 }
 
 static void
@@ -306,6 +353,30 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
    caps->vendor_id = 0x1010; /* Imagination Technologies */
    caps->device_id = dev_info->ident.device_id;
+
+   /* Compute Data Master: three-dimensional grids with 16 KiB of local
+    * memory and 128 invocations per workgroup on this BVNC.
+    */
+   caps->compute = true;
+   {
+      struct pipe_compute_caps *ccaps =
+         (struct pipe_compute_caps *)&screen->base.compute_caps;
+
+      ccaps->address_bits = 64;
+      ccaps->grid_dimension = 3;
+      ccaps->max_grid_size[0] = 65535;
+      ccaps->max_grid_size[1] = 65535;
+      ccaps->max_grid_size[2] = 65535;
+      ccaps->max_block_size[0] = 128;
+      ccaps->max_block_size[1] = 128;
+      ccaps->max_block_size[2] = 64;
+      ccaps->max_threads_per_block = 128;
+      ccaps->max_local_size = 16384;
+      ccaps->max_compute_units = 1;
+      /* One hardware subgroup is ROGUE_MAX_INSTANCES_PER_TASK (32). */
+      ccaps->subgroup_sizes = 32;
+      ccaps->max_subgroups = DIV_ROUND_UP(128, 32);
+   }
 
    /* Up to four color attachments; one viewport. */
    caps->max_render_targets = 4;

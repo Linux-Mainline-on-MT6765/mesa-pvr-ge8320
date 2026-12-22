@@ -51,6 +51,13 @@ powervr_context_destroy(struct pipe_context *pctx)
       for (unsigned j = 0; j < ARRAY_SIZE(ctx->stage[i].const_bufs); j++) {
          pipe_resource_reference(&ctx->stage[i].const_bufs[j].buffer, NULL);
       }
+
+      for (unsigned j = 0; j < ARRAY_SIZE(ctx->stage[i].shader_buffers); j++)
+         pipe_resource_reference(&ctx->stage[i].shader_buffers[j].buffer,
+                                 NULL);
+
+      for (unsigned j = 0; j < ARRAY_SIZE(ctx->stage[i].images); j++)
+         pipe_resource_reference(&ctx->stage[i].images[j].resource, NULL);
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->vbufs); i++)
@@ -295,6 +302,7 @@ err_destroy_const_uploader:
 err_destroy_stream_uploader:
    u_upload_destroy(ctx->base.stream_uploader);
 
+err_compute:
 err_job:
    powervr_job_ctx_fini(&ctx->job);
 

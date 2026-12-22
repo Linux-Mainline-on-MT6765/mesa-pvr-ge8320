@@ -19,6 +19,14 @@ struct powervr_lower_data {
    unsigned binding_count;
    unsigned used_mask;
 
+   /* Descriptor set 1: SSBO and atomic-counter buffer records. */
+   unsigned ssbo_binding_count;
+   unsigned ssbo_used_mask;
+
+   /* Descriptor set 3: storage-image records. */
+   unsigned image_binding_count;
+   unsigned image_used_mask;
+
    /* Texture units reached by the shader, split into the image and sampler
     * banks of descriptor set 2.
     */

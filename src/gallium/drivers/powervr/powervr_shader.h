@@ -35,6 +35,15 @@ struct powervr_screen;
 #define POWERVR_UBO_BINDING_COUNT 2
 #define POWERVR_EXPLICIT_UBO_COUNT 12
 
+/* Set-1/3 descriptor layout: one binding each, holding 4-dword buffer
+ * records (SSBO and atomic counters share the bank) and 12-dword image
+ * records. The counts match the per-stage Gallium shader caps.
+ */
+#define POWERVR_SSBO_BINDING_COUNT 1
+#define POWERVR_IMAGE_BINDING_COUNT 1
+#define POWERVR_MAX_SHADER_BUFFERS 8
+#define POWERVR_MAX_SHADER_IMAGES 8
+
 struct powervr_shader_state {
    struct pipe_shader_state base;
 
@@ -57,6 +66,7 @@ struct powervr_blend_rt_key {
 struct powervr_variant_key {
    uint64_t vs_serial;
    uint64_t fs_serial;
+   uint64_t cs_serial;
 
    uint16_t attrib_format[VERT_ATTRIB_MAX];
    uint32_t attrib_location_mask;
@@ -66,8 +76,10 @@ struct powervr_variant_key {
    uint8_t clip_halfz;
    uint8_t vs_has_ubo;
    uint8_t fs_has_ubo;
+   uint8_t cs_has_ubo;
    uint8_t vs_ubo_inline;
    uint8_t fs_ubo_inline;
+   uint8_t cs_ubo_inline;
    uint8_t fs_meta;
    uint8_t logicop_enable;
    uint8_t logicop_func;
@@ -80,6 +92,7 @@ struct powervr_variant_key {
 
    uint32_t vs_ubo_size;
    uint32_t fs_ubo_size;
+   uint32_t cs_ubo_size;
 
    uint32_t perf_options;
 };
@@ -91,6 +104,7 @@ struct powervr_variant {
 
    pco_data vs_data;
    pco_data fs_data;
+   pco_data cs_data;
 
    /* Gallium color buffer slots the FS writes to. */
    uint32_t fs_rt_mask;
@@ -100,9 +114,11 @@ struct powervr_variant {
 
    struct powervr_pool_alloc vs_usc;
    struct powervr_pool_alloc fs_usc;
+   struct powervr_pool_alloc cs_usc;
 
    uint32_t vs_entry;
    uint32_t fs_entry;
+   uint32_t cs_entry;
 };
 
 void powervr_shader_context_init(struct pipe_context *pctx);
@@ -113,6 +129,10 @@ powervr_variant_get(struct powervr_context *ctx,
                     struct powervr_shader_state *fs,
                     bool clip_halfz);
 
+struct powervr_variant *
+powervr_compute_variant_get(struct powervr_context *ctx,
+                            struct powervr_shader_state *cs);
+
 void powervr_variant_ref(struct powervr_variant *variant);
 
 void powervr_variant_unref(struct powervr_context *ctx,
@@ -122,6 +142,7 @@ struct powervr_variant *
 powervr_program_compile(struct powervr_context *ctx,
                         struct powervr_shader_state *vs,
                         struct powervr_shader_state *fs,
+                        struct powervr_shader_state *cs,
                         struct powervr_variant_key *key);
 void powervr_program_destroy(struct powervr_variant *variant);
 

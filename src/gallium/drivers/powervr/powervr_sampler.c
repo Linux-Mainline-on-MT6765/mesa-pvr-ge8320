@@ -581,6 +581,96 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
 /* Gallium callbacks                                                       */
 /* ---------------------------------------------------------------------- */
 
+void
+powervr_fill_image_record(uint32_t *dst, const struct powervr_sampler_view *view)
+{
+   memcpy(&dst[0], &view->words[0], sizeof(uint64_t));
+   memcpy(&dst[2], &view->words[1], sizeof(uint64_t));
+   memcpy(&dst[4], view->meta, sizeof(view->meta));
+   memcpy(&dst[8], &view->face_words[0], sizeof(uint64_t));
+   memcpy(&dst[10], &view->face_words[1], sizeof(uint64_t));
+}
+
+/* Rebase a packed view on the first layer of a layered image binding. The
+ * TPU addresses layers from the descriptor base, so a non-zero base layer is
+ * folded into the texel address and the layer count into the depth field.
+ */
+static void
+powervr_image_view_rebase(struct powervr_sampler_view *view,
+                          unsigned first_layer,
+                          unsigned layers)
+{
+   const uint32_t layer_stride = view->meta[PCO_IMAGE_META_LAYER_SIZE];
+   uint32_t word0_dw[2], word1_dw[2];
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 word0;
+   uint64_t texaddr;
+
+   if (!first_layer && layers <= 1)
+      return;
+
+   memcpy(word0_dw, view->words, sizeof(word0_dw));
+   memcpy(word1_dw, &view->words[1], sizeof(word1_dw));
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(word0_dw, &word0);
+
+   if (word0.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE) {
+      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
+
+      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(word1_dw, &word1);
+      texaddr = word1.texaddr.addr;
+      texaddr += (uint64_t)first_layer * layer_stride;
+      word1.texaddr = PVR_DEV_ADDR(texaddr);
+      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_pack(word1_dw, &word1);
+   } else {
+      struct ROGUE_TEXSTATE_IMAGE_WORD1 word1;
+
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(word1_dw, &word1);
+      texaddr = word1.texaddr.addr;
+      texaddr += (uint64_t)first_layer * layer_stride;
+      word1.texaddr = PVR_DEV_ADDR(texaddr);
+      if (layers > 1)
+         word1.depth = layers - 1;
+      ROGUE_TEXSTATE_IMAGE_WORD1_pack(word1_dw, &word1);
+   }
+
+   memcpy(&view->words[1], word1_dw, sizeof(word1_dw));
+}
+
+bool
+powervr_pack_image_record(uint32_t *dst,
+                          const struct pipe_image_view *iv,
+                          const struct pvr_device_info *dev_info)
+{
+   struct powervr_sampler_view view = { 0 };
+   struct pipe_sampler_view templ = {
+      .format = iv->format,
+      .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z,
+      .swizzle_a = PIPE_SWIZZLE_W,
+   };
+
+   memset(dst, 0, 12 * sizeof(uint32_t));
+
+   if (!iv->resource || iv->resource->target == PIPE_BUFFER)
+      return false;
+
+   templ.u.tex.first_level = iv->u.tex.level;
+   templ.u.tex.last_level = iv->u.tex.level;
+
+   powervr_pack_image_view(&view, iv->resource, &templ, dev_info);
+
+   if (iv->resource->target == PIPE_TEXTURE_2D_ARRAY ||
+       iv->resource->target == PIPE_TEXTURE_CUBE ||
+       iv->resource->target == PIPE_TEXTURE_CUBE_ARRAY) {
+      const unsigned layers = iv->u.tex.last_layer - iv->u.tex.first_layer + 1;
+
+      powervr_image_view_rebase(&view, iv->u.tex.first_layer, layers);
+   }
+
+   powervr_fill_image_record(dst, &view);
+   return true;
+}
+
 static void *
 powervr_create_sampler_state(struct pipe_context *pctx,
                              const struct pipe_sampler_state *state)

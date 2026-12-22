@@ -8,25 +8,39 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include <xf86drm.h>
 
 #include "drm-uapi/pvr_drm.h"
 
+#include "util/log.h"
 #include "util/macros.h"
+#include "util/u_dynarray.h"
 #include "util/u_math.h"
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_fw.h"
+#include "hwdef/rogue_hw_defs.h"
+#include "hwdef/rogue_hw_utils.h"
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
 #include "pdsc/pdsc_isa.h"
 #include "pdsc/pdsc_isa_pack.h"
 #include "pdsc/pdsc_precomp_programs.h"
+#include "pdsc/programs/pdsc_compute.h"
+#include "pdsc/programs/pdsc_descriptor.h"
 
 #define __pvr_address_type pvr_dev_addr_t
 #define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
 #define __pvr_make_address(addr_u64) PVR_DEV_ADDR(addr_u64)
 #include "csbgen/rogue/vdm.h"
+#include "csbgen/rogue/cdm.h"
+#include "csbgen/rogue/cr.h"
+#include "csbgen/rogue/kmd_stream.h"
+#include "csbgen/rogue/lls.h"
 #include "pdsc/programs/pdsc_fence.h"
 #include "pdsc/programs/pdsc_pt.h"
 #include "pco/pco_data.h"
@@ -34,8 +48,13 @@
 #include "pds/pvr_pds.h"
 #include "winsys/pvr_drm.h"
 
+#include "powervr_batch.h"
+#include "powervr_context.h"
+#include "powervr_draw.h"
+#include "powervr_resource.h"
 #include "powervr_sampler.h"
 #include "powervr_screen.h"
+#include "powervr_shader.h"
 
 #define POWERVR_VDM_CALLSTACK_SIZE 8
 #define POWERVR_VDM_STATE_SIZE 92

@@ -53,9 +53,10 @@ powervr_transfer(struct pipe_transfer *ptrans)
 static void
 powervr_transfer_dma_sync(struct powervr_transfer *trans, bool start)
 {
+   const bool write = trans->base.usage & PIPE_MAP_WRITE;
    struct dma_buf_sync sync = {
-      .flags = start ? (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)
-                     : (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ),
+      .flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) |
+               (write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ),
    };
 
    if (!trans->dma_sync || trans->dma_fd < 0)
@@ -108,7 +109,12 @@ powervr_transfer_create(struct pipe_context *pctx,
    }
 
    trans->dma_fd = -1;
-   if (res->is_imported && pvr_drm_bo_export(res->bo, &trans->dma_fd) == 0)
+   /* CPU mappings must be cache-synchronized against GPU writes even for
+    * driver-owned buffers: the mapping is cached and a completed GPU job does
+    * not evict the CPU's stale lines. The exporter may not implement the
+    * ioctl, in which case the GPU wait above still ordered the data.
+    */
+   if (pvr_drm_bo_export(res->bo, &trans->dma_fd) == 0)
       trans->dma_sync = true;
 
    powervr_transfer_dma_sync(trans, true);

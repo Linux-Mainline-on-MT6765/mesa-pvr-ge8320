@@ -63,6 +63,21 @@ powervr_create_fs_state(struct pipe_context *pctx,
    return powervr_create_shader_state(pctx, state, MESA_SHADER_FRAGMENT);
 }
 
+static void *
+powervr_create_cs_state(struct pipe_context *pctx,
+                        const struct pipe_compute_state *state)
+{
+   /* GL compute shaders arrive through the generic compute-state entry
+    * point with NIR payload.
+    */
+   struct pipe_shader_state shader = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = (nir_shader *)state->prog,
+   };
+
+   return powervr_create_shader_state(pctx, &shader, MESA_SHADER_COMPUTE);
+}
+
 static void
 powervr_bind_vs_state(struct pipe_context *pctx, void *state)
 {
@@ -73,6 +88,12 @@ static void
 powervr_bind_fs_state(struct pipe_context *pctx, void *state)
 {
    powervr_context(pctx)->fs = state;
+}
+
+static void
+powervr_bind_cs_state(struct pipe_context *pctx, void *state)
+{
+   powervr_context(pctx)->cs = state;
 }
 
 static void
@@ -200,21 +221,19 @@ powervr_variant_cache_trim(struct powervr_screen *screen)
    }
 }
 
-struct powervr_variant *
-powervr_variant_get(struct powervr_context *ctx,
-                    struct powervr_shader_state *vs,
-                    struct powervr_shader_state *fs,
-                    bool clip_halfz)
+static struct powervr_variant *
+powervr_variant_lookup(struct powervr_context *ctx,
+                       struct powervr_shader_state *vs,
+                       struct powervr_shader_state *fs,
+                       struct powervr_shader_state *cs,
+                       struct powervr_variant_key *key)
 {
    struct powervr_screen *screen = ctx->screen;
-   struct powervr_variant_key key;
    struct hash_entry *entry;
    struct powervr_variant *variant;
 
-   powervr_variant_key_init(ctx, vs, fs, clip_halfz, &key);
-
    simple_mtx_lock(&screen->program_lock);
-   entry = _mesa_hash_table_search(screen->programs, &key);
+   entry = _mesa_hash_table_search(screen->programs, key);
    if (entry) {
       variant = entry->data;
       variant->refcount++;
@@ -223,12 +242,12 @@ powervr_variant_get(struct powervr_context *ctx,
    }
    simple_mtx_unlock(&screen->program_lock);
 
-   variant = powervr_program_compile(ctx, vs, fs, &key);
+   variant = powervr_program_compile(ctx, vs, fs, cs, key);
    if (!variant)
       return NULL;
 
    simple_mtx_lock(&screen->program_lock);
-   entry = _mesa_hash_table_search(screen->programs, &key);
+   entry = _mesa_hash_table_search(screen->programs, key);
    if (entry) {
       /* Lost the race: use the existing entry. */
       struct powervr_variant *existing = entry->data;
@@ -240,7 +259,7 @@ powervr_variant_get(struct powervr_context *ctx,
    }
 
    _mesa_hash_table_insert(screen->programs,
-                           mem_dup(&key, sizeof(key)),
+                           mem_dup(key, sizeof(*key)),
                            variant);
    /* Pin the new variant across trimming: the cache owns one reference and
     * the caller receives another, so the entry just inserted can never be
@@ -251,6 +270,41 @@ powervr_variant_get(struct powervr_context *ctx,
    simple_mtx_unlock(&screen->program_lock);
 
    return variant;
+}
+
+struct powervr_variant *
+powervr_variant_get(struct powervr_context *ctx,
+                    struct powervr_shader_state *vs,
+                    struct powervr_shader_state *fs,
+                    bool clip_halfz)
+{
+   struct powervr_variant_key key;
+
+   powervr_variant_key_init(ctx, vs, fs, clip_halfz, &key);
+
+   return powervr_variant_lookup(ctx, vs, fs, NULL, &key);
+}
+
+struct powervr_variant *
+powervr_compute_variant_get(struct powervr_context *ctx,
+                            struct powervr_shader_state *cs)
+{
+   struct powervr_variant_key key;
+
+   memset(&key, 0, sizeof(key));
+   key.cs_serial = cs ? cs->serial : 0;
+   key.perf_options = pco_get_perf_options();
+
+   if (cs) {
+      struct pipe_constant_buffer *cb =
+         &ctx->stage[MESA_SHADER_COMPUTE].const_bufs[0];
+
+      key.cs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
+      key.cs_ubo_size = cb->buffer_size;
+      key.cs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+   }
+
+   return powervr_variant_lookup(ctx, NULL, NULL, cs, &key);
 }
 
 void powervr_variant_ref(struct powervr_variant *variant)
@@ -279,8 +333,11 @@ void powervr_shader_context_init(struct pipe_context *pctx)
 {
    pctx->create_vs_state = powervr_create_vs_state;
    pctx->create_fs_state = powervr_create_fs_state;
+   pctx->create_compute_state = powervr_create_cs_state;
    pctx->bind_vs_state = powervr_bind_vs_state;
    pctx->bind_fs_state = powervr_bind_fs_state;
+   pctx->bind_compute_state = powervr_bind_cs_state;
    pctx->delete_vs_state = powervr_delete_shader_state;
    pctx->delete_fs_state = powervr_delete_shader_state;
+   pctx->delete_compute_state = powervr_delete_shader_state;
 }

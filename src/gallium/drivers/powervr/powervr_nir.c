@@ -17,7 +17,9 @@
 #include "powervr_shader.h"
 
 #define POWERVR_DESC_SET_UBO 0
+#define POWERVR_DESC_SET_SSBO 1
 #define POWERVR_DESC_SET_TEX 2
+#define POWERVR_DESC_SET_IMAGE 3
 #define POWERVR_MAX_TEXTURE_UNITS 16
 
 /* Same packing as PCO's pco_pack_desc(): descriptor set in the low 16 bits and
@@ -110,6 +112,167 @@ powervr_lower_load_ubo(nir_builder *b,
    nir_src_rewrite(&intr->src[0], desc);
 
    lower->used_mask |= 1u << binding;
+
+   return true;
+}
+
+/* Rewrite the buffer source of an SSBO/atomic-counter access to the PCO
+ * descriptor form {packed descriptor, element}. The element is the Gallium
+ * shader-buffer slot; the bank is one binding of set 1 with a 4-dword stride.
+ */
+static bool
+powervr_lower_ssbo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   struct powervr_lower_data *lower = cb_data;
+   unsigned desc_src;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      desc_src = 0;
+      break;
+
+   case nir_intrinsic_store_ssbo:
+      desc_src = 1;
+      break;
+
+   default:
+      return false;
+   }
+
+   if (lower->ssbo_binding_count == 0)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *elem;
+   if (nir_src_is_const(intr->src[desc_src])) {
+      unsigned slot = nir_src_as_uint(intr->src[desc_src]);
+
+      if (slot >= lower->ssbo_binding_count)
+         return false;
+
+      elem = nir_imm_int(b, slot);
+      lower->ssbo_used_mask |= 1u << slot;
+   } else {
+      elem = intr->src[desc_src].ssa;
+      /* A dynamic index can reach any slot of the bank. */
+      lower->ssbo_used_mask = (1u << lower->ssbo_binding_count) - 1;
+   }
+
+   nir_src_rewrite(&intr->src[desc_src],
+                   nir_vec2(b,
+                            nir_imm_int(
+                               b,
+                               powervr_pack_desc(POWERVR_DESC_SET_SSBO, 0)),
+                            elem));
+
+   return true;
+}
+
+/* Flatten a deref chain to an image-unit index: the array indices in
+ * row-major order plus the variable's driver location.
+ */
+static nir_def *
+powervr_image_unit(nir_builder *b, nir_deref_instr *deref, nir_variable *var)
+{
+   nir_def *offset = nir_imm_int(b, var->data.driver_location);
+   unsigned stride = 1;
+
+   while (deref && deref->deref_type != nir_deref_type_var) {
+      if (deref->deref_type == nir_deref_type_array) {
+         offset = nir_iadd(b,
+                           offset,
+                           nir_imul_imm(b, deref->arr.index.ssa, stride));
+         stride *= glsl_get_length(nir_deref_instr_parent(deref)->type);
+      }
+
+      deref = nir_deref_instr_parent(deref);
+   }
+
+   return offset;
+}
+
+/* Turn image derefs into the PCO image reference {set, binding, element}.
+ * The image bank is one binding of set 3 with a 12-dword stride.
+ */
+static bool
+powervr_lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   struct powervr_lower_data *lower = cb_data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+      break;
+
+   default:
+      return false;
+   }
+
+   if (lower->image_binding_count == 0)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref)
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var)
+      return false;
+
+   if (nir_intrinsic_format(intr) == PIPE_FORMAT_NONE)
+      nir_intrinsic_set_format(intr, var->data.image.format);
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *elem = powervr_image_unit(b, deref, var);
+
+   /* Reserve only the reachable slots: a constant unit is known here, a
+    * dynamic index can reach the whole bank.
+    */
+   {
+      bool const_unit = true;
+      unsigned unit = var->data.driver_location;
+      unsigned stride = 1;
+
+      for (nir_deref_instr *d = deref;
+           d && d->deref_type != nir_deref_type_var;
+           d = nir_deref_instr_parent(d)) {
+         if (d->deref_type != nir_deref_type_array)
+            continue;
+
+         if (!nir_src_is_const(d->arr.index)) {
+            const_unit = false;
+            break;
+         }
+
+         unit += nir_src_as_uint(d->arr.index) * stride;
+         stride *= glsl_get_length(nir_deref_instr_parent(d)->type);
+      }
+
+      if (!const_unit)
+         lower->image_used_mask = (1u << lower->image_binding_count) - 1;
+      else if (unit < lower->image_binding_count)
+         lower->image_used_mask |= 1u << unit;
+   }
+
+   nir_src_rewrite(&intr->src[0],
+                   nir_vec3(b,
+                            nir_imm_int(
+                               b,
+                               powervr_pack_desc(POWERVR_DESC_SET_IMAGE, 0)),
+                            nir_imm_int(b, 0),
+                            elem));
+
+   if (intr->intrinsic == nir_intrinsic_image_deref_load ||
+       intr->intrinsic == nir_intrinsic_image_deref_store)
+      lower->uses_point_sampler = true;
 
    return true;
 }
@@ -234,6 +397,16 @@ bool powervr_lower_nir_resources(nir_shader *nir,
                                         nir_metadata_control_flow,
                                         lower);
 
+   progress |= nir_shader_intrinsics_pass(nir,
+                                          powervr_lower_ssbo,
+                                          nir_metadata_control_flow,
+                                          lower);
+
+   progress |= nir_shader_intrinsics_pass(nir,
+                                          powervr_lower_image,
+                                          nir_metadata_control_flow,
+                                          lower);
+
    progress |= powervr_lower_texes(nir, lower);
    (void)progress;
 
@@ -245,6 +418,25 @@ bool powervr_lower_nir_resources(nir_shader *nir,
          if (lower->used_mask & (1u << i))
             set->bindings[i].used = true;
       }
+   }
+
+   if (lower->ssbo_used_mask) {
+      pco_descriptor_set_data *set =
+         &data->common.desc_sets[POWERVR_DESC_SET_SSBO];
+
+      set->used = true;
+      for (unsigned i = 0; i < lower->ssbo_binding_count; i++) {
+         if (lower->ssbo_used_mask & (1u << i))
+            set->bindings[0].used = true;
+      }
+   }
+
+   if (lower->image_used_mask) {
+      pco_descriptor_set_data *set =
+         &data->common.desc_sets[POWERVR_DESC_SET_IMAGE];
+
+      set->used = true;
+      set->bindings[0].used = true;
    }
 
    if (lower->uses_point_sampler)

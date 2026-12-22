@@ -46,6 +46,18 @@ void powervr_pack_image_view(struct powervr_sampler_view *view,
                              const struct pipe_sampler_view *templ,
                              const struct pvr_device_info *dev_info);
 
+/* Copy the 12-dword descriptor record of a packed image view.
+ */
+void powervr_fill_image_record(uint32_t *dst,
+                               const struct powervr_sampler_view *view);
+
+/* Pack the 12-dword storage-image descriptor record of a Gallium image view.
+ * Returns false when the view has no representable texture target.
+ */
+bool powervr_pack_image_record(uint32_t *dst,
+                               const struct pipe_image_view *iv,
+                               const struct pvr_device_info *dev_info);
+
 /* Pack the fixed-function sampler words for a sampler state. */
 void powervr_pack_sampler(struct powervr_sampler_state *sampler,
                           const struct pipe_sampler_state *state);
