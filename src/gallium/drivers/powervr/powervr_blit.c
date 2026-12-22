@@ -679,6 +679,10 @@ powervr_blit_render(struct pipe_context *pctx,
 
    pctx->bind_depth_stencil_alpha_state(pctx, blit->dsa);
    pctx->bind_rasterizer_state(pctx, blit->rasterizer);
+   /* The internal rasterizer is unscissored; the blit's own scissor request
+    * is applied below and restored with the saved application state.
+    */
+   ctx->scissor_enabled = scissor_enable && scissor != NULL;
    pctx->bind_vertex_elements_state(pctx, blit->velems);
    pctx->set_vertex_buffers(pctx, 1, &vb);
 

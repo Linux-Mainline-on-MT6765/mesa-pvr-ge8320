@@ -89,7 +89,13 @@ powervr_create_rasterizer_state(struct pipe_context *pctx,
 static void
 powervr_bind_rasterizer_state(struct pipe_context *pctx, void *state)
 {
-   powervr_context(pctx)->rasterizer = state;
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   ctx->rasterizer = state;
+   /* Scissor enable is rasterizer state, not the presence of a box: the
+    * state tracker may keep sending the same stale box after a disable.
+    */
+   ctx->scissor_enabled = ctx->rasterizer && ctx->rasterizer->base.scissor;
 }
 
 static void
@@ -196,10 +202,11 @@ powervr_set_scissor_states(struct pipe_context *pctx,
 {
    struct powervr_context *ctx = powervr_context(pctx);
 
+   /* Keep only the box: enabling is owned by the rasterizer state and the
+    * cached box must survive a disable so a re-enable reuses it.
+    */
    if (start_slot == 0 && num_scissors)
       ctx->scissor = scissors[0];
-
-   ctx->scissor_enabled = num_scissors != 0;
 }
 
 static void

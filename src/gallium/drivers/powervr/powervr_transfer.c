@@ -668,6 +668,103 @@ out:
    return ok;
 }
 
+/* R32/RG32 integer surfaces read back into RGBA32 of the same signedness:
+ * the GPU blit rejects integer formats and the generic path below silently
+ * returns for a format mismatch, leaving the staging buffer unwritten. */
+static bool
+powervr_integer_rgba_pair(enum pipe_format src, enum pipe_format dst)
+{
+   switch (src) {
+   case PIPE_FORMAT_R32_UINT:
+      return dst == PIPE_FORMAT_R32G32B32A32_UINT;
+   case PIPE_FORMAT_R32_SINT:
+      return dst == PIPE_FORMAT_R32G32B32A32_SINT;
+   case PIPE_FORMAT_R32G32_UINT:
+      return dst == PIPE_FORMAT_R32G32B32A32_UINT;
+   case PIPE_FORMAT_R32G32_SINT:
+      return dst == PIPE_FORMAT_R32G32B32A32_SINT;
+   default:
+      return false;
+   }
+}
+
+static bool
+powervr_blit_integer_convert(struct pipe_context *pctx,
+                             const struct pipe_blit_info *info)
+{
+   struct pipe_resource *src = info->src.resource;
+   struct pipe_resource *dst = info->dst.resource;
+
+   if (!src || !dst || src == dst)
+      return false;
+
+   if (!powervr_integer_rgba_pair(info->src.format, info->dst.format))
+      return false;
+
+   /* Only the plain 1:1, single-layer, single-sample, nearest copy. */
+   if (src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
+       MAX2(src->nr_samples, 1) != 1 || MAX2(dst->nr_samples, 1) != 1 ||
+       info->filter != PIPE_TEX_FILTER_NEAREST ||
+       info->mask != PIPE_MASK_RGBA || info->scissor_enable ||
+       info->swizzle_enable || info->alpha_blend)
+      return false;
+
+   const struct pipe_box *sbox = &info->src.box;
+   const struct pipe_box *dbox = &info->dst.box;
+
+   if (sbox->width != dbox->width || sbox->height != dbox->height ||
+       sbox->width <= 0 || sbox->height <= 0 || sbox->depth != 1 ||
+       dbox->depth != 1 || sbox->z != 0 || dbox->z != 0)
+      return false;
+
+   struct pipe_transfer *src_trans = NULL, *dst_trans = NULL;
+   const uint8_t *src_map;
+   uint8_t *dst_map;
+   bool ok = false;
+
+   /* Synchronized maps: they flush recording work and wait for the BO. */
+   src_map = powervr_texture_map(pctx, src, info->src.level, PIPE_MAP_READ,
+                                sbox, &src_trans);
+   if (!src_map)
+      return false;
+
+   dst_map = powervr_texture_map(pctx, dst, info->dst.level, PIPE_MAP_WRITE,
+                                dbox, &dst_trans);
+   if (!dst_map) {
+      pctx->buffer_unmap(pctx, src_trans);
+      return false;
+   }
+
+   /* Raw integer words, never through floats. Alpha is integer 1. The
+    * mapped pointers are relative to each box origin.
+    */
+   const unsigned src_dwords = util_format_get_blocksize(info->src.format) / 4;
+   const unsigned dst_dwords = util_format_get_blocksize(info->dst.format) / 4;
+
+   for (unsigned y = 0; y < (unsigned)sbox->height; y++) {
+      const uint32_t *src_row =
+         (const uint32_t *)(src_map + (uint64_t)y * src_trans->stride);
+      uint32_t *dst_row = (uint32_t *)(dst_map + (uint64_t)y * dst_trans->stride);
+
+      for (unsigned x = 0; x < (unsigned)sbox->width; x++) {
+         const uint32_t *s = src_row + (uint64_t)x * src_dwords;
+         uint32_t *d = dst_row + (uint64_t)x * dst_dwords;
+
+         d[0] = s[0];
+         d[1] = src_dwords > 1 ? s[1] : 0;
+         d[2] = 0;
+         d[3] = 1;
+      }
+   }
+
+   ok = true;
+
+   pctx->buffer_unmap(pctx, dst_trans);
+   pctx->buffer_unmap(pctx, src_trans);
+
+   return ok;
+}
+
 static void
 powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
@@ -677,6 +774,9 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
       return;
 
    if (powervr_blit_gpu(pctx, info))
+      return;
+
+   if (powervr_blit_integer_convert(pctx, info))
       return;
 
    if (info->src.format != info->dst.format ||
