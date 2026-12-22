@@ -430,7 +430,8 @@ powervr_framebuffer_matches(const struct pipe_framebuffer_state *a,
 {
    if (a->width != b->width || a->height != b->height ||
        a->samples != b->samples || a->layers != b->layers ||
-       a->nr_cbufs != b->nr_cbufs)
+       a->nr_cbufs != b->nr_cbufs || a->viewmask != b->viewmask ||
+       a->pls_enabled != b->pls_enabled || a->resolve != b->resolve)
       return false;
 
    for (unsigned i = 0; i < a->nr_cbufs; i++) {
@@ -449,6 +450,131 @@ powervr_framebuffer_matches(const struct pipe_framebuffer_state *a,
    return za->texture == zb->texture && za->format == zb->format &&
           za->level == zb->level && za->first_layer == zb->first_layer &&
           za->last_layer == zb->last_layer;
+}
+
+/* Cap on attachment bytes retained by the idle list. */
+#define POWERVR_FB_IDLE_MAX_BYTES (64ULL * 1024 * 1024)
+
+static uint64_t
+powervr_framebuffer_bytes(const struct powervr_framebuffer_state *state)
+{
+   uint64_t bytes = 0;
+
+   for (unsigned i = 0; i < state->nr_atts; i++) {
+      if (state->base.cbufs[i].texture)
+         bytes += powervr_resource(state->base.cbufs[i].texture)->size;
+   }
+
+   if (state->base.zsbuf.texture)
+      bytes += powervr_resource(state->base.zsbuf.texture)->size;
+
+   return bytes;
+}
+
+void
+powervr_framebuffer_idle_insert(struct powervr_context *ctx,
+                                struct powervr_framebuffer_state *state)
+{
+   const uint64_t bytes = powervr_framebuffer_bytes(state);
+   unsigned slot = ARRAY_SIZE(ctx->idle_fb);
+
+   if (bytes > POWERVR_FB_IDLE_MAX_BYTES) {
+      powervr_framebuffer_state_unref(state);
+      return;
+   }
+
+   /* Trim until the new entry fits both the byte cap and the slot count.
+    * Only idle entries are evicted; a busy entry just loses our reference
+    * and stays alive through its batches.
+    */
+   while (ctx->idle_fb_bytes + bytes > POWERVR_FB_IDLE_MAX_BYTES) {
+      unsigned lru = ARRAY_SIZE(ctx->idle_fb);
+      uint64_t oldest = UINT64_MAX;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
+         if (ctx->idle_fb[i].fb && ctx->idle_fb[i].last_used < oldest) {
+            oldest = ctx->idle_fb[i].last_used;
+            lru = i;
+         }
+      }
+
+      if (lru == ARRAY_SIZE(ctx->idle_fb))
+         break;
+
+      ctx->idle_fb_bytes -= ctx->idle_fb[lru].bytes;
+      powervr_framebuffer_state_unref(ctx->idle_fb[lru].fb);
+      memset(&ctx->idle_fb[lru], 0, sizeof(ctx->idle_fb[lru]));
+   }
+
+   /* An empty slot first, otherwise the least recently used entry. */
+   {
+      uint64_t oldest = UINT64_MAX;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
+         if (!ctx->idle_fb[i].fb) {
+            slot = i;
+            break;
+         }
+
+         if (ctx->idle_fb[i].last_used < oldest) {
+            oldest = ctx->idle_fb[i].last_used;
+            slot = i;
+         }
+      }
+   }
+
+   if (ctx->idle_fb[slot].fb) {
+      ctx->idle_fb_bytes -= ctx->idle_fb[slot].bytes;
+      powervr_framebuffer_state_unref(ctx->idle_fb[slot].fb);
+   }
+
+   ctx->idle_fb[slot] = (struct powervr_idle_fb){
+      .fb = state,
+      .bytes = bytes,
+      .last_used = ++ctx->idle_fb_clock,
+   };
+   ctx->idle_fb_bytes += bytes;
+}
+
+struct powervr_framebuffer_state *
+powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
+                                const struct pipe_framebuffer_state *fb)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
+      struct powervr_idle_fb *idle = &ctx->idle_fb[i];
+      struct powervr_framebuffer_state *hit;
+
+      if (!idle->fb || !powervr_framebuffer_matches(&idle->fb->base, fb))
+         continue;
+
+      /* Only an entry whose sole remaining reference is ours may be reused:
+       * a batch still running on the dataset may write its rotating slots.
+       */
+      if (idle->fb->refcount != 1 ||
+          (idle->fb->rt && idle->fb->rt->refcount != 1))
+         continue;
+
+      hit = idle->fb;
+      ctx->idle_fb_bytes -= idle->bytes;
+      memset(idle, 0, sizeof(*idle));
+      return hit;
+   }
+
+   return NULL;
+}
+
+void
+powervr_framebuffer_idle_fini(struct powervr_context *ctx)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
+      if (!ctx->idle_fb[i].fb)
+         continue;
+
+      powervr_framebuffer_state_unref(ctx->idle_fb[i].fb);
+      memset(&ctx->idle_fb[i], 0, sizeof(ctx->idle_fb[i]));
+   }
+
+   ctx->idle_fb_bytes = 0;
 }
 
 static void
@@ -586,11 +712,19 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
    powervr_context_flush(ctx, NULL, 0);
 
    if (fb->nr_cbufs || fb->zsbuf.texture || fb->width || fb->height) {
-      state = powervr_framebuffer_state_create(ctx->screen, fb);
+      /* Exact rebinds (A/B/A, multipass rotation) reuse the complete retired
+       * state, including its dataset index, once no batch uses it. */
+      state = powervr_framebuffer_idle_lookup(ctx, fb);
+      if (!state)
+         state = powervr_framebuffer_state_create(ctx->screen, fb);
       if (!state)
          return;
    }
 
-   powervr_framebuffer_state_unref(ctx->fb);
+   if (ctx->fb) {
+      powervr_framebuffer_idle_insert(ctx, ctx->fb);
+      ctx->fb = NULL;
+   }
+
    ctx->fb = state;
 }

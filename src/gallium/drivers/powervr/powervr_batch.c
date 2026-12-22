@@ -73,6 +73,22 @@
            _loop_terminate = NULL;                                   \
         }))
 
+struct powervr_bg_info {
+   struct powervr_pool_alloc code;
+   uint32_t temps;
+   uint32_t shareds;
+   uint32_t entry_offset;
+   bool dual_phase;
+};
+
+static bool powervr_bg_cache_get(struct powervr_batch *batch,
+                                 uint64_t key,
+                                 struct powervr_bg_info *info);
+static bool powervr_bg_cache_use(struct powervr_batch *batch,
+                                 uint64_t key,
+                                 const struct pvr_rogue_usc_binary *usc,
+                                 struct powervr_bg_info *info);
+
 void powervr_get_hw_clear_color(enum pipe_format format,
                                const union pipe_color_union *color,
                                uint32_t packed_out[4])
@@ -176,6 +192,11 @@ bool powervr_batch_add_upload(struct powervr_batch *batch,
    return true;
 }
 
+/* Deduplication stays a small linear scan: past the cap a repeated entry is
+ * merely an extra reference, never a correctness problem.
+ */
+#define POWERVR_BATCH_DEDUP_LIMIT 64
+
 bool powervr_batch_add_resource(struct powervr_batch *batch,
                                 struct pipe_resource *res)
 {
@@ -183,6 +204,13 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
 
    if (!res)
       return false;
+
+   if (batch->resources.size / sizeof(res) <= POWERVR_BATCH_DEDUP_LIMIT) {
+      util_dynarray_foreach (&batch->resources, struct pipe_resource *, it) {
+         if (*it == res)
+            return true;
+      }
+   }
 
    pipe_resource_reference(&ref, res);
    util_dynarray_append(&batch->resources, ref);
@@ -209,6 +237,16 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
                           struct pvr_drm_bo *bo,
                           bool write)
 {
+   if (batch->bos.size / sizeof(struct powervr_batch_bo_ref) <=
+       POWERVR_BATCH_DEDUP_LIMIT) {
+      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, it) {
+         if (it->bo == bo) {
+            it->write |= write;
+            return true;
+         }
+      }
+   }
+
    pvr_drm_bo_ref(bo);
    util_dynarray_append(&batch->bos,
                         ((struct powervr_batch_bo_ref){ .bo = bo,
@@ -357,6 +395,18 @@ void powervr_batch_destroy(struct powervr_batch *batch)
          cache->entries[slot].pins--;
       }
       batch->eot_cache_slots = 0;
+      simple_mtx_unlock(&cache->lock);
+   }
+
+   if (batch->bg_cache_slots) {
+      struct powervr_bg_cache *cache = &batch->ctx->screen->bg_cache;
+
+      simple_mtx_lock(&cache->lock);
+      u_foreach_bit (slot, batch->bg_cache_slots) {
+         assert(cache->entries[slot].pins);
+         cache->entries[slot].pins--;
+      }
+      batch->bg_cache_slots = 0;
       simple_mtx_unlock(&cache->lock);
    }
 
@@ -556,9 +606,9 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
                           uint32_t *temps_out)
 {
    struct powervr_screen *screen = batch->ctx->screen;
-   struct pvr_rogue_usc_binary clear_usc;
-   struct powervr_pool_alloc clear_code, color_alloc;
+   struct powervr_pool_alloc color_alloc;
    struct powervr_pds_upload kick, tex;
+   struct powervr_bg_info bg;
    uint32_t *color;
    void *map;
 
@@ -579,22 +629,22 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
                               : PIPE_FORMAT_R8G8B8A8_UNORM),
                         4),
            1);
+   /* Bit 63 separates clear programs from load programs. */
+   const uint64_t bg_key = BITFIELD_BIT(63) | clear_dwords;
 
-   if (!pvr_rogue_uscgen_background_clear(screen->pco, clear_dwords,
-                                          &clear_usc))
-      return false;
+   if (!powervr_bg_cache_get(batch, bg_key, &bg)) {
+      struct pvr_rogue_usc_binary clear_usc;
+      bool ok;
 
-   map = powervr_batch_upload(batch,
-                              &screen->usc_pool,
-                              clear_usc.code_size_B + 32,
-                              64,
-                              &clear_code);
-   if (!map) {
+      if (!pvr_rogue_uscgen_background_clear(screen->pco, clear_dwords,
+                                             &clear_usc))
+         return false;
+
+      ok = powervr_bg_cache_use(batch, bg_key, &clear_usc, &bg);
       ralloc_free(clear_usc.shader);
-      return false;
+      if (!ok)
+         return false;
    }
-   memcpy(map, clear_usc.code, clear_usc.code_size_B);
-   memset((uint8_t *)map + clear_usc.code_size_B, 0, 32);
 
    /* Patch the kick program to run the clear USC. */
    {
@@ -605,17 +655,16 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
                                     pdsc_program_data_size(p),
                                     &kick)) {
          ralloc_free(p);
-         ralloc_free(clear_usc.shader);
          return false;
       }
 
       void *patch_addr = pdsc_program_write_linked(p, kick.map, 32);
 
       struct pdsc_doutu_src0 doutu = {
-         .exe_off = clear_code.dev_addr.addr,
-         .temps = clear_usc.temps,
+         .exe_off = bg.code.dev_addr.addr,
+         .temps = bg.temps,
          .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
-         .dual_phase = clear_usc.dual_phase,
+         .dual_phase = bg.dual_phase,
       };
       pdsc_patch_kick_usc(p, &doutu, patch_addr);
       ralloc_free(p);
@@ -630,7 +679,6 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
                                     pdsc_program_data_size(p),
                                     &tex)) {
          ralloc_free(p);
-         ralloc_free(clear_usc.shader);
          return false;
       }
 
@@ -658,7 +706,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
    /* The clear program reads one dword from common register 0, but PCO does
     * not account for the preamble load in common.shareds.
     */
-   const uint32_t clear_shareds = MAX2(clear_usc.shareds, clear_dwords);
+   const uint32_t clear_shareds = MAX2(bg.shareds, clear_dwords);
 
    POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
       value.usc_sharedsize =
@@ -668,16 +716,15 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
          tex.data_size,
          ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE);
       value.pds_tempsize = DIV_ROUND_UP(
-         MAX2(clear_usc.temps, 1),
+         MAX2(bg.temps, 1),
          ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
    }
 
    *kick_out = kick;
    *tex_out = tex;
    *shareds_out = clear_shareds;
-   *temps_out = clear_usc.temps;
+   *temps_out = bg.temps;
 
-   ralloc_free(clear_usc.shader);
    return true;
 }
 
@@ -695,8 +742,8 @@ powervr_batch_setup_load(struct powervr_batch *batch,
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    struct powervr_sampler_view view = { 0 };
    struct powervr_sampler_state sampler = { 0 };
-   struct powervr_pool_alloc code_alloc, const_alloc;
-   struct pvr_rogue_usc_binary load_usc;
+   struct powervr_pool_alloc const_alloc;
+   struct powervr_bg_info bg;
    struct powervr_pds_upload kick, tex;
    const struct powervr_attachment *att = NULL;
    struct pipe_resource *texture = NULL;
@@ -795,22 +842,26 @@ powervr_batch_setup_load(struct powervr_batch *batch,
    memcpy(&constants[24], &sampler.min_words[0], sizeof(uint64_t));
    memcpy(&constants[26], &sampler.min_words[1], sizeof(uint64_t));
 
-   if (!pvr_rogue_uscgen_background_load(
-          screen->pco, att->format,
-          MAX2(powervr_pbe_accum_dwords(att->format), 1), &load_usc))
-      return false;
+   /* Bit 63 is clear for load programs; the format and output dwords make
+    * the program identity.
+    */
+   const unsigned load_dwords =
+      MAX2(powervr_pbe_accum_dwords(att->format), 1);
+   const uint64_t bg_key = ((uint64_t)att->format << 32) | load_dwords;
 
-   map = powervr_batch_upload(batch,
-                              &screen->usc_pool,
-                              load_usc.code_size_B + 32,
-                              64,
-                              &code_alloc);
-   if (!map) {
+   if (!powervr_bg_cache_get(batch, bg_key, &bg)) {
+      struct pvr_rogue_usc_binary load_usc;
+      bool ok;
+
+      if (!pvr_rogue_uscgen_background_load(screen->pco, att->format,
+                                            load_dwords, &load_usc))
+         return false;
+
+      ok = powervr_bg_cache_use(batch, bg_key, &load_usc, &bg);
       ralloc_free(load_usc.shader);
-      return false;
+      if (!ok)
+         return false;
    }
-   memcpy(map, load_usc.code, load_usc.code_size_B);
-   memset((uint8_t *)map + load_usc.code_size_B, 0, 32);
 
    /* Kick program: run the load USC. */
    {
@@ -821,17 +872,16 @@ powervr_batch_setup_load(struct powervr_batch *batch,
                                     pdsc_program_data_size(p),
                                     &kick)) {
          ralloc_free(p);
-         ralloc_free(load_usc.shader);
          return false;
       }
 
       void *patch_addr = pdsc_program_write_linked(p, kick.map, 32);
 
       struct pdsc_doutu_src0 doutu = {
-         .exe_off = code_alloc.dev_addr.addr + load_usc.entry_offset,
-         .temps = load_usc.temps,
+         .exe_off = bg.code.dev_addr.addr + bg.entry_offset,
+         .temps = bg.temps,
          .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
-         .dual_phase = load_usc.dual_phase,
+         .dual_phase = bg.dual_phase,
       };
       pdsc_patch_kick_usc(p, &doutu, patch_addr);
       ralloc_free(p);
@@ -848,7 +898,6 @@ powervr_batch_setup_load(struct powervr_batch *batch,
                                     pdsc_program_data_size(p),
                                     &tex)) {
          ralloc_free(p);
-         ralloc_free(load_usc.shader);
          return false;
       }
 
@@ -872,22 +921,21 @@ powervr_batch_setup_load(struct powervr_batch *batch,
 
    POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
       value.usc_sharedsize =
-         DIV_ROUND_UP(MAX2(load_usc.shareds, 28),
+         DIV_ROUND_UP(MAX2(bg.shareds, 28),
                       ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
       value.pds_texturestatesize = DIV_ROUND_UP(
          tex.data_size,
          ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE);
       value.pds_tempsize = DIV_ROUND_UP(
-         MAX2(load_usc.temps, 1),
+         MAX2(bg.temps, 1),
          ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
    }
 
    *kick_out = kick;
    *tex_out = tex;
-   *shareds_out = MAX2(load_usc.shareds, 28);
-   *temps_out = load_usc.temps;
+   *shareds_out = MAX2(bg.shareds, 28);
+   *temps_out = bg.temps;
 
-   ralloc_free(load_usc.shader);
    return true;
 }
 
@@ -1075,6 +1123,219 @@ unlock:
       powervr_pool_alloc_unref(&evicted);
 
    return stored;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Background clear/load USC cache                                        */
+/* ---------------------------------------------------------------------- */
+
+void
+powervr_bg_cache_init(struct powervr_screen *screen)
+{
+   struct powervr_bg_cache *cache = &screen->bg_cache;
+
+   simple_mtx_init(&cache->lock, mtx_plain);
+   cache->enabled = debug_get_bool_option("POWERVR_BG_CACHE", true);
+   cache->clock = 0;
+   memset(cache->entries, 0, sizeof(cache->entries));
+}
+
+void
+powervr_bg_cache_fini(struct powervr_screen *screen)
+{
+   struct powervr_bg_cache *cache = &screen->bg_cache;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); i++) {
+      struct powervr_bg_cache_entry *entry = &cache->entries[i];
+
+      if (!entry->valid)
+         continue;
+
+      powervr_pool_alloc_unref(&entry->code);
+      entry->valid = false;
+   }
+
+   simple_mtx_destroy(&cache->lock);
+}
+
+static unsigned
+powervr_bg_cache_find(const struct powervr_bg_cache *cache, uint64_t key)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); i++) {
+      if (cache->entries[i].valid && cache->entries[i].key == key)
+         return i;
+   }
+
+   return POWERVR_BG_CACHE_SLOTS;
+}
+
+static unsigned
+powervr_bg_cache_victim(const struct powervr_bg_cache *cache)
+{
+   unsigned victim = POWERVR_BG_CACHE_SLOTS;
+   uint64_t oldest = UINT64_MAX;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); i++) {
+      const struct powervr_bg_cache_entry *entry = &cache->entries[i];
+
+      if (entry->pins)
+         continue;
+
+      if (!entry->valid)
+         return i;
+
+      if (entry->last_used < oldest) {
+         oldest = entry->last_used;
+         victim = i;
+      }
+   }
+
+   return victim;
+}
+
+/* One pin per batch and slot: the batch's PDS may execute the program until
+ * the batch completes. The appended upload reference keeps the code alive.
+ */
+static void
+powervr_bg_cache_pin(struct powervr_batch *batch,
+                     struct powervr_bg_cache_entry *entry,
+                     unsigned slot,
+                     struct powervr_bg_info *info)
+{
+   if (!(batch->bg_cache_slots & BITFIELD_BIT(slot))) {
+      batch->bg_cache_slots |= BITFIELD_BIT(slot);
+      entry->pins++;
+   }
+
+   powervr_pool_alloc_ref(&entry->code);
+   util_dynarray_append(&batch->uploads, entry->code);
+
+   info->code = entry->code;
+   info->temps = entry->temps;
+   info->shareds = entry->shareds;
+   info->entry_offset = entry->entry_offset;
+   info->dual_phase = entry->dual_phase;
+}
+
+static bool
+powervr_bg_cache_get(struct powervr_batch *batch,
+                     uint64_t key,
+                     struct powervr_bg_info *info)
+{
+   struct powervr_bg_cache *cache = &batch->ctx->screen->bg_cache;
+   bool hit = false;
+
+   if (!cache->enabled)
+      return false;
+
+   simple_mtx_lock(&cache->lock);
+
+   unsigned slot = powervr_bg_cache_find(cache, key);
+   if (slot < POWERVR_BG_CACHE_SLOTS) {
+      struct powervr_bg_cache_entry *entry = &cache->entries[slot];
+
+      entry->last_used = ++cache->clock;
+      powervr_bg_cache_pin(batch, entry, slot, info);
+      hit = true;
+   }
+
+   simple_mtx_unlock(&cache->lock);
+
+   return hit;
+}
+
+static bool
+powervr_bg_cache_add(struct powervr_batch *batch,
+                     uint64_t key,
+                     const struct pvr_rogue_usc_binary *usc,
+                     struct powervr_bg_info *info)
+{
+   struct powervr_screen *screen = batch->ctx->screen;
+   struct powervr_bg_cache *cache = &screen->bg_cache;
+   struct powervr_pool_alloc evicted = { 0 };
+   bool stored = false;
+
+   if (!cache->enabled)
+      return false;
+
+   simple_mtx_lock(&cache->lock);
+
+   unsigned slot = powervr_bg_cache_find(cache, key);
+   if (slot < POWERVR_BG_CACHE_SLOTS) {
+      struct powervr_bg_cache_entry *entry = &cache->entries[slot];
+
+      entry->last_used = ++cache->clock;
+      powervr_bg_cache_pin(batch, entry, slot, info);
+      stored = true;
+      goto unlock;
+   }
+
+   slot = powervr_bg_cache_victim(cache);
+   if (slot == POWERVR_BG_CACHE_SLOTS)
+      goto unlock;
+
+   struct powervr_bg_cache_entry *entry = &cache->entries[slot];
+
+   if (entry->valid) {
+      evicted = entry->code;
+      entry->valid = false;
+   }
+
+   if (powervr_pool_upload_usc(&screen->usc_pool,
+                               usc->code,
+                               usc->code_size_B,
+                               &entry->code)) {
+      entry->key = key;
+      entry->temps = usc->temps;
+      entry->shareds = usc->shareds;
+      entry->entry_offset = usc->entry_offset;
+      entry->dual_phase = usc->dual_phase;
+      entry->valid = true;
+      entry->last_used = ++cache->clock;
+      powervr_bg_cache_pin(batch, entry, slot, info);
+      stored = true;
+   }
+
+unlock:
+   simple_mtx_unlock(&cache->lock);
+
+   if (evicted.block)
+      powervr_pool_alloc_unref(&evicted);
+
+   return stored;
+}
+
+/* Cache hit, publish, or private fallback under pool pressure. */
+static bool
+powervr_bg_cache_use(struct powervr_batch *batch,
+                     uint64_t key,
+                     const struct pvr_rogue_usc_binary *usc,
+                     struct powervr_bg_info *info)
+{
+   if (powervr_bg_cache_add(batch, key, usc, info))
+      return true;
+
+   struct powervr_pool_alloc alloc;
+   void *map = powervr_batch_upload(batch,
+                                   &batch->ctx->screen->usc_pool,
+                                   usc->code_size_B + 32,
+                                   64,
+                                   &alloc);
+   if (!map)
+      return false;
+
+   memcpy(map, usc->code, usc->code_size_B);
+   memset((uint8_t *)map + usc->code_size_B, 0, 32);
+
+   *info = (struct powervr_bg_info){
+      .code = alloc,
+      .temps = usc->temps,
+      .shareds = usc->shareds,
+      .entry_offset = usc->entry_offset,
+      .dual_phase = usc->dual_phase,
+   };
+
+   return true;
 }
 
 static bool

@@ -59,6 +59,11 @@ struct powervr_context {
    struct powervr_batch *recording;
    struct list_head submitted;
 
+   /* Retired framebuffer states for exact rebinds. */
+   struct powervr_idle_fb idle_fb[POWERVR_FB_IDLE_ENTRIES];
+   uint64_t idle_fb_bytes;
+   uint64_t idle_fb_clock;
+
    /* Internal GPU blit/mipmap state and shaders. */
    struct powervr_blit *blit;
 

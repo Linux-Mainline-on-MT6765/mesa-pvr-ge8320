@@ -93,6 +93,10 @@ struct powervr_batch {
     * until the batch completes.
     */
    uint32_t eot_cache_slots;
+   /* Background USC cache slots referenced by this batch, pinned until the
+    * batch completes.
+    */
+   uint32_t bg_cache_slots;
 
    /* Visibility counter slot used by this batch, UINT32_MAX when no
     * occlusion query is active. The slot is owned by vis_query until the
@@ -174,5 +178,8 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
 
 void powervr_eot_cache_init(struct powervr_screen *screen);
 void powervr_eot_cache_fini(struct powervr_screen *screen);
+
+void powervr_bg_cache_init(struct powervr_screen *screen);
+void powervr_bg_cache_fini(struct powervr_screen *screen);
 
 #endif /* POWERVR_BATCH_H */

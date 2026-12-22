@@ -45,6 +45,7 @@ powervr_context_destroy(struct pipe_context *pctx)
    powervr_query_fini(pctx);
    powervr_xfb_fini(pctx);
 
+   powervr_framebuffer_idle_fini(ctx);
    powervr_framebuffer_state_unref(ctx->fb);
 
    if (ctx->last_submit) {

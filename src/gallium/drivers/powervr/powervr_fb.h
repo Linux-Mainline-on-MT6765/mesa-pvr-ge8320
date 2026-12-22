@@ -17,6 +17,7 @@ struct pvr_drm_bo;
 struct pvr_drm_fl;
 struct pvr_drm_hwrt;
 struct pvr_drm_vma;
+struct powervr_context;
 struct powervr_screen;
 
 /* One hardware render target dataset. GE8320 datasets are GPU metadata, not
@@ -90,6 +91,17 @@ struct powervr_attachment {
    uint32_t emit_index;
 };
 
+/* Retired framebuffer states kept for exact rebinds (A/B/A and multipass
+ * rotation). An entry is only reusable once no in-flight batch references it.
+ */
+#define POWERVR_FB_IDLE_ENTRIES 4
+
+struct powervr_idle_fb {
+   struct powervr_framebuffer_state *fb;
+   uint64_t bytes;
+   uint64_t last_used;
+};
+
 struct powervr_framebuffer_state {
    struct pipe_framebuffer_state base;
    unsigned refcount;
@@ -122,6 +134,16 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
                                  const struct pipe_framebuffer_state *fb);
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
+
+/* Context-local idle list of complete framebuffer states, keyed by exact
+ * immutable attachment identity. Insert takes over one reference.
+ */
+void powervr_framebuffer_idle_insert(struct powervr_context *ctx,
+                                     struct powervr_framebuffer_state *fb);
+struct powervr_framebuffer_state *
+powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
+                                const struct pipe_framebuffer_state *fb);
+void powervr_framebuffer_idle_fini(struct powervr_context *ctx);
 
 
 static inline struct powervr_framebuffer_state *

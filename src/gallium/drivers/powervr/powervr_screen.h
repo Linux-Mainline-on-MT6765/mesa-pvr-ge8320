@@ -49,6 +49,31 @@ struct powervr_eot_cache {
    struct powervr_eot_cache_entry entries[POWERVR_EOT_CACHE_SLOTS];
 };
 
+/* Canonical background clear/load USC uploads. The program is a pure function
+ * of the operation, the source format and the output dwords, so warmed
+ * targets stop recompiling it on every submit.
+ */
+#define POWERVR_BG_CACHE_SLOTS 16
+
+struct powervr_bg_cache_entry {
+   uint64_t key;
+   struct powervr_pool_alloc code;
+   uint32_t temps;
+   uint32_t shareds;
+   uint32_t entry_offset;
+   bool dual_phase;
+   unsigned pins;
+   uint64_t last_used;
+   bool valid;
+};
+
+struct powervr_bg_cache {
+   simple_mtx_t lock;
+   bool enabled;
+   uint64_t clock;
+   struct powervr_bg_cache_entry entries[POWERVR_BG_CACHE_SLOTS];
+};
+
 struct powervr_screen {
    struct pipe_screen base;
 
@@ -84,6 +109,9 @@ struct powervr_screen {
 
    /* Shared EOT USC programs, pinned while a batch can still execute them. */
    struct powervr_eot_cache eot_cache;
+
+   /* Shared background clear/load USC programs, pinned the same way. */
+   struct powervr_bg_cache bg_cache;
 
    /* Submission timeline. One sync object carries every render submit as a
     * monotonic point, so consecutive submissions chain on the GPU instead of
