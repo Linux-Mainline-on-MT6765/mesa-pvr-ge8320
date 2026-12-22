@@ -18,6 +18,8 @@
 
 struct pipe_context;
 struct pipe_grid_info;
+struct powervr_context;
+struct powervr_compute_pending;
 struct powervr_screen;
 
 /* One shared-register A/B context state: the PDS store and resume programs
@@ -56,11 +58,17 @@ struct powervr_compute_ctx {
     * to size the context preserve area.
     */
    uint32_t max_shared_regs;
+
+   /* Submissions whose completion wait failed: their storage may still be in
+    * use by the GPU, so it is retained until teardown proves completion.
+    */
+   struct powervr_compute_pending *pending;
 };
 
 bool powervr_compute_ctx_init(struct powervr_screen *screen,
                               struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_fini(struct powervr_compute_ctx *compute);
+void powervr_compute_ctx_drain(struct powervr_context *ctx);
 
 void powervr_compute_init(struct pipe_context *pctx);
 void powervr_launch_grid(struct pipe_context *pctx,

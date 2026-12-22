@@ -91,6 +91,7 @@ struct powervr_draw_params {
 
 static pvr_dev_addr_t
 powervr_vertex_buffer_addr(struct powervr_context *ctx,
+                           struct powervr_batch *batch,
                            const struct pipe_vertex_buffer *vbuf,
                            unsigned max_vertex,
                            struct pipe_resource **upload_out);
@@ -113,6 +114,7 @@ powervr_write_qword(uint32_t *buf, uint64_t value, unsigned offset,
 
 static bool
 powervr_upload_user_data(struct powervr_context *ctx,
+                         struct powervr_batch *batch,
                          const void *data,
                          unsigned size,
                          unsigned alignment,
@@ -140,9 +142,9 @@ powervr_upload_user_data(struct powervr_context *ctx,
    *addr_out = PVR_DEV_ADDR_OFFSET(powervr_resource(buf)->dev_addr, offset);
 
    /* releasebuf is the previous upload buffer: keep it (and the current one)
-    * alive until the batch completes.
+    * alive until the batch that references the address completes. Use the
+    * supplied batch, not ctx->recording: compute builds a separate one.
     */
-   struct powervr_batch *batch = ctx->recording;
    if (batch) {
       if (releasebuf)
          powervr_batch_add_resource(batch, releasebuf);
@@ -306,6 +308,7 @@ powervr_constant_buffer_addr(struct powervr_context *ctx,
       pvr_dev_addr_t addr;
 
       if (!powervr_upload_user_data(ctx,
+                                    batch,
                                     (const uint8_t *)cb->user_buffer +
                                        cb->buffer_offset,
                                     cb->buffer_size,
@@ -319,7 +322,11 @@ powervr_constant_buffer_addr(struct powervr_context *ctx,
       return true;
    }
 
-   (void)batch;
+   /* The shader reads this buffer and a rebind can drop the application
+    * reference before the batch runs: hold the resource (and its BO) until
+    * completion before publishing the address.
+    */
+   powervr_batch_add_resource(batch, cb->buffer);
    *addr_out = PVR_DEV_ADDR_OFFSET(powervr_resource(cb->buffer)->dev_addr,
                                    cb->buffer_offset);
    return true;
@@ -486,9 +493,20 @@ powervr_emit_desc_set1(struct powervr_batch *batch,
 
    memset(map, 0, set->range.count * 4);
 
-   base = set->bindings[0].range.start - set->range.start;
+   /* Only the bank the program actually allocated may be written: visiting
+    * every bound slot would run past the compact range into other live pool
+    * data. One SSBO record is four dwords.
+    */
+   if (set->bindings[0].range.start < set->range.start)
+      return false;
 
-   for (unsigned i = 0; i < POWERVR_MAX_SHADER_BUFFERS; i++) {
+   base = set->bindings[0].range.start - set->range.start;
+   if (base > set->range.count)
+      return false;
+
+   const unsigned bank_slots = (set->range.count - base) / 4;
+
+   for (unsigned i = 0; i < MIN2(POWERVR_MAX_SHADER_BUFFERS, bank_slots); i++) {
       const struct pipe_shader_buffer *sb = &st->shader_buffers[i];
       struct powervr_resource *res;
       pvr_dev_addr_t va;
@@ -545,9 +563,17 @@ powervr_emit_desc_set3(struct powervr_batch *batch,
 
    memset(map, 0, set->range.count * 4);
 
-   base = set->bindings[0].range.start - set->range.start;
+   /* Bound the walk to the allocated image bank; one record is 12 dwords. */
+   if (set->bindings[0].range.start < set->range.start)
+      return false;
 
-   for (unsigned i = 0; i < POWERVR_MAX_SHADER_IMAGES; i++) {
+   base = set->bindings[0].range.start - set->range.start;
+   if (base > set->range.count)
+      return false;
+
+   const unsigned bank_slots = (set->range.count - base) / 12;
+
+   for (unsigned i = 0; i < MIN2(POWERVR_MAX_SHADER_IMAGES, bank_slots); i++) {
       const struct pipe_image_view *iv = &st->images[i];
       struct powervr_resource *res;
 
@@ -1531,7 +1557,11 @@ powervr_emit_ppp(struct powervr_batch *batch,
 
    powervr_vdm_emit_ppp(&batch->vdm, ppp_alloc.dev_addr, word_count);
 
-   batch->max_shared_regs = MAX2(batch->max_shared_regs,
+   /* Geometry context-resume restores the shared-register file used by every
+    * stage, so size it from the largest of the running maximum, VS and FS.
+    */
+   batch->max_shared_regs = MAX3(batch->max_shared_regs,
+                                 variant->vs_data.common.shareds,
                                  variant->fs_data.common.shareds);
 
    return true;
@@ -1695,6 +1725,7 @@ powervr_emit_draw(struct powervr_batch *batch,
 
    for (unsigned i = 0; i < ctx->num_vbufs; i++) {
       vb_addrs[i] = powervr_vertex_buffer_addr(ctx,
+                                                batch,
                                                 &ctx->vbufs[i],
                                                 params->max_vertex,
                                                 &vb_uploads[i]);
@@ -1803,6 +1834,7 @@ powervr_vertex_stride(struct powervr_context *ctx)
 
 static pvr_dev_addr_t
 powervr_vertex_buffer_addr(struct powervr_context *ctx,
+                           struct powervr_batch *batch,
                            const struct pipe_vertex_buffer *vbuf,
                            unsigned max_vertex,
                            struct pipe_resource **upload_out)
@@ -1819,6 +1851,7 @@ powervr_vertex_buffer_addr(struct powervr_context *ctx,
       unsigned size = MAX2(stride, 4) * MAX2(max_vertex, 1) + 16;
 
       if (!powervr_upload_user_data(ctx,
+                                    batch,
                                     (const uint8_t *)vbuf->buffer.user +
                                        vbuf->buffer_offset,
                                     size,
@@ -1924,6 +1957,7 @@ powervr_draw_vbo(struct pipe_context *pctx,
             unsigned size = draw->count * info->index_size;
 
             if (!powervr_upload_user_data(ctx,
+                                          ctx->recording,
                                           (const uint8_t *)info->index.user +
                                              draw->start * info->index_size,
                                           size,

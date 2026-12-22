@@ -1218,12 +1218,14 @@ powervr_compute_fw_stream(struct powervr_context *ctx,
 }
 
 /* One PDS DMA kernel carrying the set-0/1/2/3 descriptor banks into the
- * shared register file.
+ * shared register file. shmem_addr, when valid, is a two-dword buffer holding
+ * the base address of the spilled shared-memory backing allocation.
  */
 static bool
 powervr_compute_desc_kernel(struct powervr_context *ctx,
                             struct powervr_batch *batch,
                             struct powervr_variant *variant,
+                            pvr_dev_addr_t shmem_addr,
                             uint32_t **dw)
 {
    const struct pvr_device_info *dev_info = pvr_drm_info(ctx->screen->drm);
@@ -1254,6 +1256,21 @@ powervr_compute_desc_kernel(struct powervr_context *ctx,
                                 &buffer)) {
       ralloc_free(p);
       return false;
+   }
+
+   /* Spilled shared memory: publish the backing allocation's base address in
+    * the two common registers reserved by powervr_setup_cs_shmem().
+    */
+   if (shmem_addr.addr) {
+      if (buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS) {
+         ralloc_free(p);
+         return false;
+      }
+
+      args.buffer[buffer].start = cs_data->cs.shmem.start;
+      args.buffer[buffer].count = sizeof(uint64_t) / sizeof(uint32_t);
+      args.buffer[buffer].addr = shmem_addr.addr;
+      buffer++;
    }
 
    args.sec_shader_addr = 0;
@@ -1287,6 +1304,72 @@ powervr_compute_desc_kernel(struct powervr_context *ctx,
 
    ralloc_free(p);
    return true;
+}
+
+/* A compute submission whose completion wait failed: the GPU may still read
+ * the control stream, descriptor data and shader, so nothing is freed until a
+ * later wait proves completion.
+ */
+struct powervr_compute_pending {
+   struct powervr_compute_pending *next;
+   struct powervr_batch batch;
+   struct powervr_variant *variant;
+   uint32_t syncobj;
+};
+
+static bool
+powervr_compute_retain(struct powervr_compute_ctx *compute,
+                       struct powervr_batch *batch,
+                       struct powervr_variant *variant,
+                       uint32_t syncobj)
+{
+   struct powervr_compute_pending *pending = malloc(sizeof(*pending));
+
+   if (!pending)
+      return false;
+
+   pending->batch = *batch;
+   pending->variant = variant;
+   pending->syncobj = syncobj;
+   pending->next = compute->pending;
+   compute->pending = pending;
+
+   /* Ownership moved: the caller's cleanup must not release it. */
+   memset(batch, 0, sizeof(*batch));
+
+   return true;
+}
+
+void
+powervr_compute_ctx_drain(struct powervr_context *ctx)
+{
+   struct powervr_compute_ctx *compute = &ctx->compute;
+   const int fd = pvr_drm_fd(ctx->screen->drm);
+
+   while (compute->pending) {
+      struct powervr_compute_pending *pending = compute->pending;
+      int ret;
+
+      do {
+         ret = drmSyncobjWait(fd, &pending->syncobj, 1, INT64_MAX, 0, NULL);
+      } while (ret == -EINTR);
+
+      compute->pending = pending->next;
+
+      if (ret) {
+         /* Still cannot prove completion: leak rather than free storage the
+          * GPU may still access.
+          */
+         mesa_loge("powervr: retained compute sync object %u unready (%d)",
+                   pending->syncobj, ret);
+         continue;
+      }
+
+      drmSyncobjDestroy(fd, pending->syncobj);
+      powervr_compute_batch_fini(&pending->batch);
+      powervr_variant_unref(ctx, pending->variant);
+      free(pending);
+   }
 }
 
 void
@@ -1406,6 +1489,7 @@ powervr_launch_grid(struct pipe_context *pctx,
    /* Control stream. */
    {
       struct powervr_pool_alloc cdm_alloc;
+      pvr_dev_addr_t shmem_addr = PVR_DEV_ADDR_INVALID;
 
       cdm_map = powervr_batch_upload(&batch,
                                      &screen->general_pool,
@@ -1417,7 +1501,56 @@ powervr_launch_grid(struct pipe_context *pctx,
 
       dw = cdm_map;
 
-      if (!powervr_compute_desc_kernel(ctx, &batch, variant, &dw))
+      /* PCO may lower shared accesses to global memory. Allocate the backing
+       * buffer (per slot or per cluster, as in the Vulkan path), zero it when
+       * required and hand the descriptor program the address of a two-dword
+       * buffer holding its base address.
+       */
+      {
+         pco_data *cs_data = &variant->cs_data;
+
+         if (cs_data->cs.global_shmem) {
+            const unsigned usc_slots =
+               PVR_GET_FEATURE_VALUE(dev_info, usc_slots, 0U);
+            const unsigned num_clusters =
+               PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 0U);
+            const unsigned local_workitems =
+               cs_data->cs.workgroup_size[0] *
+               cs_data->cs.workgroup_size[1] *
+               cs_data->cs.workgroup_size[2];
+            uint64_t shmem_size =
+               (uint64_t)cs_data->cs.shmem.count * MAX2(num_clusters, 1U);
+            struct powervr_pool_alloc shmem_alloc, addr_alloc;
+            void *shmem_map, *addr_map;
+
+            if (local_workitems <= ROGUE_MAX_INSTANCES_PER_TASK)
+               shmem_size *= MAX2(usc_slots, 1U);
+
+            shmem_map = powervr_batch_upload(&batch,
+                                             &screen->general_pool,
+                                             MAX2(shmem_size, 1),
+                                             64,
+                                             &shmem_alloc);
+            if (!shmem_map)
+               goto err_cs_pds;
+
+            if (cs_data->cs.zero_shmem)
+               memset(shmem_map, 0, shmem_size);
+
+            addr_map = powervr_batch_upload(&batch,
+                                            &screen->general_pool,
+                                            sizeof(uint64_t),
+                                            8,
+                                            &addr_alloc);
+            if (!addr_map)
+               goto err_cs_pds;
+
+            memcpy(addr_map, &shmem_alloc.dev_addr, sizeof(uint64_t));
+            shmem_addr = addr_alloc.dev_addr;
+         }
+      }
+
+      if (!powervr_compute_desc_kernel(ctx, &batch, variant, shmem_addr, &dw))
          goto err_cs_pds;
 
       {
@@ -1478,8 +1611,15 @@ powervr_launch_grid(struct pipe_context *pctx,
       POWERVR_CDM_PACK(dw, STREAM_TERMINATE) {}
 
       cdm_bytes = (uint8_t *)dw - (uint8_t *)cdm_map;
-      /* Keep the terminate block out of the last guard bytes of the page. */
-      assert(ALIGN_POT(cdm_bytes, 4096) - cdm_bytes >= POWERVR_CDM_GUARD_SIZE);
+      /* Keep the terminate block out of the guard tail of the reserved
+       * stream. A checked error, not an assert: the guard rule is a hardware
+       * requirement and release builds must enforce it too.
+       */
+      if (cdm_bytes > POWERVR_CDM_STREAM_SIZE - POWERVR_CDM_GUARD_SIZE) {
+         mesa_loge("powervr: CDM stream uses %u bytes, past the guard",
+                   cdm_bytes);
+         goto err_cs_pds;
+      }
 
       compute->max_shared_regs = MAX2(compute->max_shared_regs, coeff_regs);
 
@@ -1537,7 +1677,31 @@ powervr_launch_grid(struct pipe_context *pctx,
          goto err_cs_pds;
       }
 
-      drmSyncobjWait(fd, &syncobj, 1, -1, 0, NULL);
+      /* The UAPI takes an absolute CLOCK_MONOTONIC deadline: -1 is already
+       * in the past and returns immediately, freeing the batch while the GPU
+       * still runs. INT64_MAX is a real future deadline ("infinite").
+       */
+      int wait_ret;
+
+      do {
+         wait_ret = drmSyncobjWait(fd, &syncobj, 1, INT64_MAX, 0, NULL);
+      } while (wait_ret == -EINTR);
+
+      if (wait_ret) {
+         mesa_loge("powervr: compute completion wait failed (%d)", wait_ret);
+
+         if (!powervr_compute_retain(compute, &batch, variant, syncobj)) {
+            /* Cannot track it: leak rather than free storage the GPU may
+             * still access.
+             */
+            ralloc_free(cs_prog);
+            return;
+         }
+
+         /* Ownership moved to the retained list. */
+         variant = NULL;
+         syncobj = 0;
+      }
    }
 
 err_cs_pds:

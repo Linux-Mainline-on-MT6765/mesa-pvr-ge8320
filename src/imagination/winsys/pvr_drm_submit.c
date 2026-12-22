@@ -65,10 +65,30 @@ pvr_drm_add_sync_ops(struct drm_pvr_sync_op *const ops,
 int pvr_drm_render_submit(struct pvr_drm_ctx *const ctx,
                           const struct pvr_drm_render_submit *const submit)
 {
-   struct drm_pvr_sync_op geom_sync_ops[2], pr_sync_ops[2], frag_sync_ops[3];
+   struct drm_pvr_sync_op geom_sync_ops[PVR_DRM_MAX_SYNC_OPS];
+   struct drm_pvr_sync_op pr_sync_ops[PVR_DRM_MAX_SYNC_OPS];
+   struct drm_pvr_sync_op frag_sync_ops[PVR_DRM_MAX_SYNC_OPS];
    unsigned num_geom_syncs = 0, num_pr_syncs = 0, num_frag_syncs = 0;
    const bool has_fragment_job = submit->frag.size_B != 0;
    uint32_t geom_to_pr_syncobj;
+
+   /* Preflight every sync array before writing: the geometry job can carry
+    * the previous timeline point plus the full pending-wait window and the
+    * implicit geometry->PR signal, which the old two-entry array overran.
+    */
+   const unsigned geom_required =
+      submit->geom_syncs.wait_count + submit->geom_syncs.signal_count +
+      (submit->geom_to_pr.handle ? 0 : 1);
+   const unsigned pr_required =
+      1 /* implicit geometry wait */ + submit->pr_syncs.wait_count +
+      submit->pr_syncs.signal_count;
+   const unsigned frag_required =
+      submit->frag_syncs.wait_count + submit->frag_syncs.signal_count;
+
+   if (geom_required > ARRAY_SIZE(geom_sync_ops) ||
+       pr_required > ARRAY_SIZE(pr_sync_ops) ||
+       (has_fragment_job && frag_required > ARRAY_SIZE(frag_sync_ops)))
+      return -EINVAL;
 
    struct drm_pvr_job jobs_args[3] = {
       [0] = {
@@ -205,7 +225,13 @@ int pvr_drm_submit(struct pvr_drm_ctx *const ctx,
    unsigned num_sync_ops = 0, wait_count, signal_count;
    enum drm_pvr_job_type job_type;
 
-   assert(count > 0 && count <= PVR_DRM_MAX_SUBMIT_JOBS);
+   if (count == 0 || count > PVR_DRM_MAX_SUBMIT_JOBS)
+      return -EINVAL;
+
+   if ((syncs ? syncs->wait_count : 0) +
+          (syncs ? syncs->signal_count : 0) >
+       ARRAY_SIZE(sync_ops))
+      return -EINVAL;
 
    switch (ctx->type) {
    case DRM_PVR_CTX_TYPE_COMPUTE:

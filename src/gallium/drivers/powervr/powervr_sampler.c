@@ -419,7 +419,7 @@ powervr_tex_format_tex_type(enum pipe_texture_target target,
    }
 }
 
-void
+bool
 powervr_pack_image_view(struct powervr_sampler_view *view,
                         struct pipe_resource *texture,
                         const struct pipe_sampler_view *templ,
@@ -435,7 +435,11 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
                         texture->target == PIPE_TEXTURE_CUBE_ARRAY;
    enum ROGUE_TEXSTATE_TEXTYPE textype;
 
-   assert(powervr_tex_format_tex_type(texture->target, twiddled, &textype));
+   /* This initializes textype and must run in every build: with NDEBUG an
+    * assert() would leave the descriptor field indeterminate.
+    */
+   if (!powervr_tex_format_tex_type(texture->target, twiddled, &textype))
+      return false;
 
    struct ROGUE_TEXSTATE_IMAGE_WORD0 word0 = { 0 };
    const unsigned base_level = MIN2(templ->u.tex.first_level,
@@ -585,6 +589,8 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
          memcpy(&view->face_words[1], face_dw, sizeof(face_dw));
       }
    }
+
+   return true;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -667,7 +673,8 @@ powervr_pack_image_record(uint32_t *dst,
    templ.u.tex.first_level = iv->u.tex.level;
    templ.u.tex.last_level = iv->u.tex.level;
 
-   powervr_pack_image_view(&view, iv->resource, &templ, dev_info);
+   if (!powervr_pack_image_view(&view, iv->resource, &templ, dev_info))
+      return false;
 
    if (iv->resource->target == PIPE_TEXTURE_2D_ARRAY ||
        iv->resource->target == PIPE_TEXTURE_CUBE ||
@@ -742,8 +749,13 @@ powervr_create_sampler_view(struct pipe_context *pctx,
    pipe_resource_reference(&view->base.texture, texture);
    view->base.context = pctx;
 
-   powervr_pack_image_view(view, texture, templ,
-                           pvr_drm_info(ctx->screen->drm));
+   if (!powervr_pack_image_view(view, texture, templ,
+                                pvr_drm_info(ctx->screen->drm))) {
+      pipe_resource_reference(&view->base.texture, NULL);
+      FREE(view);
+      return NULL;
+   }
+
    return &view->base;
 }
 

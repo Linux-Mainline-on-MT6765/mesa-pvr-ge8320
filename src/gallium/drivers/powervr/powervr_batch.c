@@ -181,8 +181,19 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
 {
    struct pipe_resource *ref = NULL;
 
+   if (!res)
+      return false;
+
    pipe_resource_reference(&ref, res);
    util_dynarray_append(&batch->resources, ref);
+
+   /* A synchronized CPU map waits on the BOs of in-flight batches. A GPU
+    * use registered only as a resource would leave the CPU free to rewrite
+    * the storage while the GPU still reads it, so record the canonical BO
+    * access as well.
+    */
+   powervr_batch_add_bo(batch, powervr_resource(res)->bo, false);
+
    return true;
 }
 
@@ -720,7 +731,8 @@ powervr_batch_setup_load(struct powervr_batch *batch,
          },
       };
 
-      powervr_pack_image_view(&view, texture, &templ, dev_info);
+      if (!powervr_pack_image_view(&view, texture, &templ, dev_info))
+         return false;
 
       /* Select the attached layer by adjusting the base address. */
       if (att->first_layer) {
@@ -1180,6 +1192,21 @@ powervr_batch_submit(struct powervr_batch *batch,
       return true;
    }
 
+   /* The attachments are written (and possibly loaded) by this batch even
+    * when it only clears: record their BOs so a synchronized CPU map waits
+    * for completion instead of racing the GPU.
+    */
+   for (unsigned i = 0; i < fb->nr_atts; i++) {
+      if (fb->att[i].present && fb->base.cbufs[i].texture)
+         powervr_batch_add_bo(batch,
+                              powervr_resource(fb->base.cbufs[i].texture)->bo,
+                              true);
+   }
+   if (fb->has_zs && fb->base.zsbuf.texture)
+      powervr_batch_add_bo(batch,
+                           powervr_resource(fb->base.zsbuf.texture)->bo,
+                           true);
+
    tx = DIV_ROUND_UP(fb->base.width, 16);
    ty = DIV_ROUND_UP(fb->base.height, 16);
 
@@ -1401,19 +1428,26 @@ powervr_batch_submit(struct powervr_batch *batch,
       powervr_vdm_emit_terminate(&batch->vdm);
    }
 
-   /* Upload the VDM control stream. */
+   /* Upload the VDM control stream. The final STREAM_TERMINATE must not sit
+    * in the last ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT bytes of mapped storage:
+    * reserve and zero a guard tail after the recorded words.
+    */
    {
+      const uint64_t vdm_bytes =
+         batch->vdm.size + ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT;
       uint32_t *map;
 
       map = powervr_batch_upload(batch,
                                   &screen->general_pool,
-                                  batch->vdm.size,
+                                  vdm_bytes,
                                   4,
                                   &vdm_alloc);
       if (!map)
          return false;
 
       memcpy(map, batch->vdm.data, batch->vdm.size);
+      memset((uint8_t *)map + batch->vdm.size, 0,
+             ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT);
    }
 
    pvr_rogue_geom_state_stream_init(dev_info,

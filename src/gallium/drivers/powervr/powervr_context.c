@@ -33,6 +33,10 @@ powervr_context_destroy(struct pipe_context *pctx)
    struct powervr_context *ctx = powervr_context(pctx);
 
    powervr_context_wait_idle(ctx);
+   /* A compute submission whose completion wait failed is only released
+    * once a later wait can prove the GPU is done with it.
+    */
+   powervr_compute_ctx_drain(ctx);
 
    powervr_batch_destroy(ctx->recording);
 

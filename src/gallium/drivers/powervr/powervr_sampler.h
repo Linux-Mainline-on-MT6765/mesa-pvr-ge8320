@@ -39,9 +39,11 @@ struct powervr_sampler_view {
 };
 
 /* Pack an image descriptor for a texture view. Shared with the internal
- * background load program, which samples the current render target.
+ * background load program, which samples the current render target. Returns
+ * false for a target the hardware descriptor cannot represent; the caller
+ * must not emit the record then.
  */
-void powervr_pack_image_view(struct powervr_sampler_view *view,
+bool powervr_pack_image_view(struct powervr_sampler_view *view,
                              struct pipe_resource *texture,
                              const struct pipe_sampler_view *templ,
                              const struct pvr_device_info *dev_info);

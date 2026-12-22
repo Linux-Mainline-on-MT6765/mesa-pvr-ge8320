@@ -101,10 +101,16 @@ powervr_resource_layout(struct pipe_screen *pscreen,
          align(util_format_get_stride(templat->format, templat->width0),
                MAX2(64u, 32u * block_bytes));
       const unsigned height = align(templat->height0, 32);
+      /* Multisample Z/S storage carries one plane per sample: the padded
+       * layer and the total byte size must include the sample multiplier,
+       * matching powervr_layout_init(). The ZLS metadata is sized from this
+       * same validated extent.
+       */
+      const unsigned samples = MAX2(templat->nr_samples, 1);
 
       res->layout.level[0].pitch = pitch;
       res->layout.level[0].height = height;
-      res->layout.layer_stride = (uint64_t)pitch * height;
+      res->layout.layer_stride = (uint64_t)pitch * height * samples;
       res->layout.total_size = res->layout.layer_stride;
    }
 
