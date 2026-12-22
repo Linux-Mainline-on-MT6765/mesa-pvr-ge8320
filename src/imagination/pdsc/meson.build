@@ -95,6 +95,6 @@ libpowervr_pdsc_precomp = static_library(
   link_with : [libpowervr_uscgen],
   c_args : [no_override_init_args],
   gnu_symbol_visibility : 'hidden',
-  dependencies: [idep_mesautil],
+  dependencies: [idep_mesautil, idep_pco_uscgen_programs_headers],
   install : false,
 )

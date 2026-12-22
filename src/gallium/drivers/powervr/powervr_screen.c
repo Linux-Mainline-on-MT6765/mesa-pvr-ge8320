@@ -486,7 +486,7 @@ powervr_screen_programs_fini(struct powervr_screen *screen)
       hash_table_foreach (screen->programs, entry) {
          struct powervr_variant *variant = entry->data;
 
-         free(entry->key);
+         free((void *)entry->key);
          powervr_program_destroy(variant);
       }
 
