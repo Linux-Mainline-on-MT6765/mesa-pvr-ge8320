@@ -664,12 +664,22 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
       state->has_zs = true;
    }
 
-   if (state->nr_atts || state->has_zs) {
+   /* An attachmentless framebuffer (nr_present == 0 && !has_zs) still needs
+    * a HWRT dataset when its default width/height are non-zero: the fragment
+    * job, PBE and EOT streams run against it even though no surface exists.
+    * Its effective layer count comes from the framebuffer parameters, not
+    * from an attachment's array storage.
+    */
+   if (state->nr_atts || state->has_zs ||
+       (fb->width && fb->height)) {
+      const unsigned layers =
+         state->nr_present || state->has_zs ? 1 : MAX2(fb->layers, 1);
+
       state->rt = powervr_dataset_create(screen,
                                          fb->width,
                                          fb->height,
                                          MAX2(fb->samples, 1),
-                                         1);
+                                         layers);
       if (!state->rt) {
          powervr_framebuffer_unref(&state->base);
          FREE(state);

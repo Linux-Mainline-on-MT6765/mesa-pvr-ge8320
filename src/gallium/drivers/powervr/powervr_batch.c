@@ -1444,7 +1444,7 @@ powervr_batch_submit(struct powervr_batch *batch,
    const bool chained = screen->async_chain_enabled;
    int ret;
 
-   assert(fb && (fb->nr_atts || fb->has_zs) && batch->rt);
+   assert(fb && batch->rt);
 
    if (!batch->has_draws && !batch->has_clear && !batch->has_depth_clear &&
        !batch->has_stencil_clear) {

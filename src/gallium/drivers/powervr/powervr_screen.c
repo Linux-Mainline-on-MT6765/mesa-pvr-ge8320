@@ -148,8 +148,18 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
       return true;
    }
 
-   if (format == PIPE_FORMAT_NONE)
-      return false;
+   if (format == PIPE_FORMAT_NONE) {
+      /* st_atom_framebuffer probes an attachmentless framebuffer with a
+       * NONE render target to find the supported sample counts. Accept only
+       * that shape; NONE stays invalid for resources, samplers and images.
+       * The sample count was already checked against 1/2/4 above.
+       */
+      return target == PIPE_TEXTURE_2D &&
+             (bind & PIPE_BIND_RENDER_TARGET) &&
+             !(bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE |
+                       PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_VERTEX_BUFFER |
+                       PIPE_BIND_STREAM_OUTPUT));
+   }
 
    const struct pvr_format *pvr_format = powervr_rogue_format(format);
    if (!pvr_format)
@@ -467,6 +477,11 @@ powervr_init_caps(struct powervr_screen *screen)
     * path. Multi-draw stays off until the GPU argument stream is used.
     */
    caps->draw_indirect = true;
+
+   /* Attachmentless framebuffers get a real HWRT dataset and an empty PBE
+    * emit; the fragment shader still runs for its buffer/image side effects.
+    */
+   caps->framebuffer_no_attachment = true;
 
    /* Transform feedback: four capture buffers, one stream. The PDS
     * stream-out programs carry up to 64 interleaved components.
