@@ -18,6 +18,7 @@
 #include "util/u_upload_mgr.h"
 
 #include "powervr_batch.h"
+#include "powervr_blit.h"
 #include "powervr_draw.h"
 #include "powervr_fence.h"
 #include "powervr_sampler.h"
@@ -34,6 +35,8 @@ powervr_context_destroy(struct pipe_context *pctx)
    powervr_context_wait_idle(ctx);
 
    powervr_batch_destroy(ctx->recording);
+
+   powervr_blit_destroy(pctx);
 
    powervr_framebuffer_state_unref(ctx->fb);
 
@@ -299,6 +302,7 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    powervr_shader_context_init(&ctx->base);
    powervr_draw_init(&ctx->base);
    powervr_transfer_init(&ctx->base);
+   powervr_blit_init(&ctx->base);
 
    powervr_context_init_dummy_texture(ctx);
 

@@ -144,6 +144,7 @@ powervr_lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       tex->sampler_index = powervr_pack_desc(0xffff, 0xffff);
       sampler_elem = nir_imm_int(b, 0);
       lower->tex_image_mask |= 1u << unit;
+      lower->uses_point_sampler = true;
    } else if (uses_sampler) {
       if (smp_unit >= POWERVR_MAX_TEXTURE_UNITS)
          return false;
@@ -218,6 +219,9 @@ bool powervr_lower_nir_resources(nir_shader *nir,
             set->bindings[i].used = true;
       }
    }
+
+   if (lower->uses_point_sampler)
+      data->common.uses.point_sampler = true;
 
    if (lower->tex_image_mask || lower->tex_sampler_mask) {
       pco_descriptor_set_data *set =

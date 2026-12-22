@@ -22,6 +22,9 @@ struct powervr_lower_data {
     */
    unsigned tex_image_mask;
    unsigned tex_sampler_mask;
+
+   /* Texel fetches bind the internal point sampler. */
+   bool uses_point_sampler;
 };
 
 /* GL-specific NIR preparation applied to cloned shaders before PCO. */

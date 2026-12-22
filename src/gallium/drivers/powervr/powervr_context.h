@@ -21,6 +21,7 @@
 
 struct powervr_batch;
 struct powervr_blend_state;
+struct powervr_blit;
 struct powervr_dsa_state;
 struct powervr_rasterizer_state;
 struct powervr_screen;
@@ -42,6 +43,9 @@ struct powervr_context {
    struct powervr_framebuffer_state *fb;
    struct powervr_batch *recording;
    struct list_head submitted;
+
+   /* Internal GPU blit/mipmap state and shaders. */
+   struct powervr_blit *blit;
 
    /* Completion fence of the most recent submission. */
    struct pipe_fence_handle *last_submit;
