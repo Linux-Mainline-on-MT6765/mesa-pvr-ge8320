@@ -84,6 +84,12 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
+   /* The PBE applies the attachment's channel mapping, so the fragment
+    * output must reach it in logical RGBA order.  Without these two the
+    * A8R8G8B8/A8B8G8R8 store is pre-rotated and the PBE rotates it again.
+    */
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_A8B8G8R8_UNORM:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
 
    case PIPE_FORMAT_R8G8B8A8_SRGB:
