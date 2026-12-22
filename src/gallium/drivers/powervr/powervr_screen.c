@@ -396,6 +396,13 @@ powervr_init_caps(struct powervr_screen *screen)
    /* PIPE_TEXTURE_RECT is unsupported. */
    caps->npot_textures = true;
 
+   /* PCO emits raw gather taps and the sampler record carries a separate
+    * gather word pair at DW8, so all four components are available. Explicit
+    * offset arrays stay split by the state tracker: texture_gather_offsets is
+    * left false and PCO asserts they are absent.
+    */
+   caps->max_texture_gather_components = 4;
+
    /* The PPP delivers fragment coordinates with an upper-left origin and
     * half-integer pixel centers.
     */
