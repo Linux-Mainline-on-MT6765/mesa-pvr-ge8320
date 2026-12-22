@@ -350,8 +350,8 @@ powervr_get_pbe_surf_params(const struct powervr_framebuffer_state *fb,
    *surf = (struct pvr_rogue_pbe_surf_params){
       .addr = att->addr.addr,
       .stride = att->pitch / util_format_get_blocksize(att->format),
-      .width = fb->base.width,
-      .height = fb->base.height,
+      .width = att->phys_width,
+      .height = att->phys_height,
       .depth = 1,
       .swizzle = {
          desc->swizzle[0],

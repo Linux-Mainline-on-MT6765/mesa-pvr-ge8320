@@ -72,8 +72,12 @@ struct powervr_attachment {
 
    pvr_dev_addr_t addr;
    uint32_t pitch;
+   /* Logical extent of the surface (clipping). */
    uint32_t width;
    uint32_t height;
+   /* Physical extent of the allocated mip level (twiddle/PBE addressing). */
+   uint32_t phys_width;
+   uint32_t phys_height;
 
    /* Byte size of one layer, used by the ZLS load/store strides. */
    uint64_t layer_size;

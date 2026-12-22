@@ -244,16 +244,52 @@ void powervr_nir_prepare(nir_shader *vs, nir_shader *fs, bool clip_halfz)
    if (vs && !clip_halfz)
       NIR_PASS(_, vs, nir_lower_clip_halfz);
 
-   /* Internal Mesa shaders (clear quads, drawpixels) address vertex inputs
-    * with the legacy attribute locations. PCO expects GENERIC0..15 and the
-    * Gallium vertex element order maps element i to GENERIC i, so shift the
-    * legacy slots up. This keeps POS at GENERIC0, which is the only input the
-    * clear quad shader uses.
+   /* PCO addresses vertex inputs as GENERIC0 + element and the Gallium
+    * vertex element array is compacted to the inputs the shader reads, so
+    * the shader input location must be the compacted driver location, not
+    * the GL attribute number. The linker already assigned driver_location
+    * (nir_assign_io_var_locations) and lowered IO in the same order; only
+    * rewrite the semantics here, never renumber after linking.
+    *
+    * Internal Mesa shaders (clear quads, drawpixels) are hand-built and
+    * address vertex inputs with the legacy attribute locations. Shift those
+    * up so that VERT_ATTRIB_POS stays at GENERIC0, which is the only input
+    * the clear quad shader uses.
     */
    if (vs) {
-      nir_foreach_shader_in_variable (var, vs) {
-         if (var->data.location < VERT_ATTRIB_GENERIC0)
-            var->data.location += VERT_ATTRIB_GENERIC0;
+      if (vs->info.internal) {
+         nir_foreach_shader_in_variable (var, vs) {
+            if (var->data.location < VERT_ATTRIB_GENERIC0)
+               var->data.location += VERT_ATTRIB_GENERIC0;
+         }
+      } else {
+         nir_foreach_shader_in_variable (var, vs)
+            var->data.location = VERT_ATTRIB_GENERIC0 +
+                                 var->data.driver_location;
+
+         /* The link-time IO lowering already turned the variables into
+          * intrinsics. Keep the intrinsic semantics in sync so PCO's
+          * unlower pass recreates the variables with the normalized
+          * location.
+          */
+         nir_foreach_function_impl (impl, vs) {
+            nir_foreach_block (block, impl) {
+               nir_foreach_instr (instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic != nir_intrinsic_load_input &&
+                      intr->intrinsic != nir_intrinsic_load_per_vertex_input)
+                     continue;
+
+                  nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+                  sem.location = VERT_ATTRIB_GENERIC0 +
+                                 nir_intrinsic_base(intr);
+                  nir_intrinsic_set_io_semantics(intr, sem);
+               }
+            }
+         }
       }
    }
 

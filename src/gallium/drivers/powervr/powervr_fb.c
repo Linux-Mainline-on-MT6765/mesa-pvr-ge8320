@@ -587,6 +587,17 @@ powervr_attachment_init(struct powervr_attachment *att,
    att->pitch = res->level[surf->level].pitch;
    att->width = MAX2(surf->texture->width0 >> surf->level, 1);
    att->height = MAX2(surf->texture->height0 >> surf->level, 1);
+   /* The PBE addresses the whole allocated mip level, which can be larger
+    * than the logical image (twiddled storage rounds the extent up to a
+    * power of two). Clipping still uses the logical extent.
+    */
+   if (res->layout.twiddled) {
+      att->phys_width = res->layout.level[surf->level].width;
+      att->phys_height = res->layout.level[surf->level].height;
+   } else {
+      att->phys_width = att->width;
+      att->phys_height = att->height;
+   }
    /* dev_addr already includes any intra-page offset the kernel placed in
     * the VMA; the layout offset starts at zero within the BO, so add only
     * the level and layer offsets, never the imported handle offset again.
