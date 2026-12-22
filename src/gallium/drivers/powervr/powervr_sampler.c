@@ -478,7 +478,10 @@ powervr_pack_image_view(struct powervr_sampler_view *view,
    word0.textype = textype;
    word0.texformat = (enum ROGUE_TEXSTATE_FORMAT)
       powervr_rogue_format_tex_format(format);
-   word0.smpcnt = 0;
+   /* The TPU selects the sample plane with the log2 of the sample count;
+    * zero is single-sample. Multisample fetches must not resolve.
+    */
+   word0.smpcnt = util_logbase2(MAX2(texture->nr_samples, 1));
    /* Twiddled sampling keeps the resource extent and the base of mip 0;
     * the view level is expressed by baselevel/mip count. A STRIDE
     * descriptor has no baselevel field, so it must be rebased on the

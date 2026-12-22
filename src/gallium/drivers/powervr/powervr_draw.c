@@ -15,6 +15,7 @@
 #include "util/macros.h"
 #include "util/u_framebuffer.h"
 #include "util/u_inlines.h"
+#include "util/u_sample_positions.h"
 #include "util/u_math.h"
 #include "util/u_upload_mgr.h"
 
@@ -984,12 +985,11 @@ powervr_fs_meta(struct powervr_context *ctx,
 
       bits = MIN2(bits, samples);
       mask &= bits >= 32 ? ~0u : ((1u << bits) - 1);
-   }
-
-   mask &= (1u << samples) - 1;
-
-   if (!mask)
+      mask &= (1u << samples) - 1;
+   } else {
+      /* The sample mask does not apply to single-sample rendering. */
       mask = 1;
+   }
 
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
       if (fs_data->fs.blend_opts.rt[i].colormask)
@@ -2670,4 +2670,10 @@ void powervr_draw_init(struct pipe_context *pctx)
 {
    pctx->draw_vbo = powervr_draw_vbo;
    pctx->clear = powervr_clear;
+
+   /* GE8320 uses the standard 2x/4x sample pattern: the ISP locations in
+    * pvr_hwrt.c (in sixteenths) are exactly the default table. It is
+    * expressed in GL window coordinates, so no additional Y flip is needed.
+    */
+   pctx->get_sample_position = u_default_get_sample_position;
 }

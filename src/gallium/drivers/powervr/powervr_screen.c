@@ -122,7 +122,8 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (sample_count > 1 && sample_count != 2 && sample_count != 4)
       return false;
 
-   if (sample_count > 1 && target != PIPE_TEXTURE_2D)
+   if (sample_count > 1 &&
+       target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_2D_ARRAY)
       return false;
 
    if (target == PIPE_BUFFER) {
@@ -482,6 +483,11 @@ powervr_init_caps(struct powervr_screen *screen)
     * emit; the fragment shader still runs for its buffer/image side effects.
     */
    caps->framebuffer_no_attachment = true;
+
+   /* Multisampled textures: single-level 2D and 2D-array, fetched per sample
+    * with the TPU sample count, never resolved implicitly.
+    */
+   caps->texture_multisample = true;
 
    /* Transform feedback: four capture buffers, one stream. The PDS
     * stream-out programs carry up to 64 interleaved components.
