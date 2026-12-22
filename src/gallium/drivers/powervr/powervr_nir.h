@@ -14,6 +14,8 @@ typedef struct _pco_data pco_data;
 struct powervr_lower_data {
    bool ubo_inline;
    unsigned ubo_size;
+   /* Highest dword end reached by a constant inline UBO access. */
+   unsigned max_ubo_dword;
    unsigned binding_count;
    unsigned used_mask;
 

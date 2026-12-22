@@ -23,6 +23,10 @@ struct powervr_screen;
 
 /* Keep small default-uniform blocks in shared registers. */
 #define POWERVR_UBO_INLINE_MAX_BYTES 256
+/* Minimum shared-register bank for inline UBO0: indexed/late-folded accesses
+ * can reach past the declared block size.
+ */
+#define POWERVR_UBO_INLINE_MIN_DWORDS 64
 
 /* Set-0 descriptor layout: binding 0 = ordinary default-uniform UBO,
  * binding 1 = 12 explicit UBO address records (GL constant buffer slots

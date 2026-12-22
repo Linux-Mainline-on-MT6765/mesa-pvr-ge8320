@@ -127,7 +127,17 @@ void powervr_get_hw_clear_color(enum pipe_format format,
       break;
 
    case PVR_PBE_ACCUM_FORMAT_U1010102: {
-      const uint32_t *v = color->ui;
+      uint32_t v[4];
+
+      if (util_format_is_pure_integer(format)) {
+         memcpy(v, color->ui, sizeof(v));
+      } else {
+         v[0] = _mesa_float_to_unorm(color->f[0], 10);
+         v[1] = _mesa_float_to_unorm(color->f[1], 10);
+         v[2] = _mesa_float_to_unorm(color->f[2], 10);
+         v[3] = _mesa_float_to_unorm(color->f[3], 2);
+      }
+
       uint32_t p = util_bitpack_uint(v[3] & BITSET_MASK(2), 30, 31);
 
       p |= util_bitpack_uint(v[0] & BITSET_MASK(10), 20, 29);

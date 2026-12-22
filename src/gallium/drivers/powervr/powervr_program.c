@@ -270,10 +270,45 @@ powervr_setup_fs_sysvals(pco_data *data, nir_shader *nir)
    };
 }
 
+/* Highest dword end reached by a constant inline-UBO access in the final NIR.
+ * The state tracker's buffer size should already cover it, but a vec3 tail or
+ * a mis-sized default block must not make PCO index past the allocated bank.
+ */
+static unsigned
+powervr_max_ubo_dword(nir_shader *nir)
+{
+   unsigned max = 0;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            if (intr->intrinsic != nir_intrinsic_load_ubo ||
+                !nir_src_is_const(intr->src[1]))
+               continue;
+
+            const unsigned end =
+               (nir_src_as_uint(intr->src[1]) +
+                intr->num_components * (intr->def.bit_size / 8) + 3) / 4;
+
+            max = MAX2(max, end);
+         }
+      }
+   }
+
+   return max;
+}
+
 static void
 powervr_setup_descriptors(pco_data *data,
+                          nir_shader *nir,
                           struct powervr_variant_key *key,
-                          bool is_vertex)
+                          bool is_vertex,
+                          const struct powervr_lower_data *lower)
 {
    bool has_ubo = is_vertex ? key->vs_has_ubo : key->fs_has_ubo;
    bool inline_ubo = is_vertex ? key->vs_ubo_inline : key->fs_ubo_inline;
@@ -296,7 +331,16 @@ powervr_setup_descriptors(pco_data *data,
 
          if (set->bindings[0].used && has_ubo) {
             unsigned inline_dwords = MAX2(DIV_ROUND_UP(size, 4), 1);
-            unsigned n = inline_ubo ? inline_dwords : 4;
+            /* A vec3 (or the last element of an array) can be read across
+             * its declared size: cover every constant access and pad with a
+             * zeroed vec4 so the shader never addresses past the range.
+             */
+            unsigned n = inline_ubo
+                            ? MAX2(MAX2(MAX2(inline_dwords,
+                                             lower->max_ubo_dword),
+                                        powervr_max_ubo_dword(nir)),
+                                   POWERVR_UBO_INLINE_MIN_DWORDS) + 4
+                            : 4;
 
             set->bindings[0].range = (pco_range){
                .start = base,
@@ -420,7 +464,8 @@ powervr_setup_fs_outputs(pco_data *data)
 static void
 powervr_setup_vs_data(pco_data *data,
                       nir_shader *nir,
-                      struct powervr_variant_key *key)
+                      struct powervr_variant_key *key,
+                      const struct powervr_lower_data *lower)
 {
    if (data->common.uses.preamble) {
       data->common.preamble.start = data->common.shareds;
@@ -430,13 +475,14 @@ powervr_setup_vs_data(pco_data *data,
    powervr_setup_vs_sysvals(data, nir);
    powervr_setup_vs_attribs(data, nir);
    powervr_setup_vs_varyings(data, nir);
-   powervr_setup_descriptors(data, key, true);
+   powervr_setup_descriptors(data, nir, key, true, lower);
 }
 
 static void
 powervr_setup_fs_data(pco_data *data,
                       nir_shader *nir,
-                      struct powervr_variant_key *key)
+                      struct powervr_variant_key *key,
+                      const struct powervr_lower_data *lower)
 {
    if (data->common.uses.preamble) {
       data->common.preamble.start = data->common.shareds;
@@ -445,7 +491,7 @@ powervr_setup_fs_data(pco_data *data,
 
    powervr_setup_fs_sysvals(data, nir);
    powervr_setup_fs_varyings(data, nir);
-   powervr_setup_descriptors(data, key, false);
+   powervr_setup_descriptors(data, nir, key, false, lower);
    powervr_setup_fs_outputs(data);
 }
 
@@ -617,12 +663,12 @@ powervr_program_compile(struct powervr_context *ctx,
 
    if (vs_nir) {
       pco_postprocess_nir(screen->pco, vs_nir, &vs_data);
-      powervr_setup_vs_data(&vs_data, vs_nir, key);
+      powervr_setup_vs_data(&vs_data, vs_nir, key, &vs_lower);
    }
 
    if (fs_nir) {
       pco_postprocess_nir(screen->pco, fs_nir, &fs_data);
-      powervr_setup_fs_data(&fs_data, fs_nir, key);
+      powervr_setup_fs_data(&fs_data, fs_nir, key, &fs_lower);
    }
 
    if (vs_nir) {
