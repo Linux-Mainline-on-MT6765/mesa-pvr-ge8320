@@ -242,15 +242,19 @@ EOF
 			ln -sf /usr/bin/llvm-strip /usr/local/bin/strip
 
 			echo "==> Cross-compiling Mesa for aarch64 and packaging .apk..."
+			if [ -n "${ABUILD_KEY_PATH:-}" ] && [ -f "${ABUILD_KEY_PATH:-}" ]; then
+				mkdir -p /home/builder/.config/abuild /home/builder/.abuild
+				cp "${ABUILD_KEY_PATH}" "/home/builder/.config/abuild/${ABUILD_KEY_NAME}"
+				chown -R builder:abuild /home/builder/.config /home/builder/.abuild
+				chmod 600 "/home/builder/.config/abuild/${ABUILD_KEY_NAME}"
+				echo "PACKAGER_PRIVKEY=\"/home/builder/.config/abuild/${ABUILD_KEY_NAME}\"" > /home/builder/.config/abuild/abuild.conf
+				cp /home/builder/.config/abuild/abuild.conf /home/builder/.abuild/abuild.conf
+				chown builder:abuild /home/builder/.config/abuild/abuild.conf /home/builder/.abuild/abuild.conf
+			fi
+
 			su - builder -c "
 				set -eu
-				if [ -n \"${ABUILD_KEY_PATH:-}\" ] && [ -f \"${ABUILD_KEY_PATH:-}\" ]; then
-					mkdir -p ~/.config/abuild ~/.abuild
-					cp \"${ABUILD_KEY_PATH}\" ~/.config/abuild/\"${ABUILD_KEY_NAME}\"
-					chmod 600 ~/.config/abuild/\"${ABUILD_KEY_NAME}\"
-					echo \"PACKAGER_PRIVKEY=\\\"\$HOME/.config/abuild/${ABUILD_KEY_NAME}\\\"\" > ~/.config/abuild/abuild.conf
-					cp ~/.config/abuild/abuild.conf ~/.abuild/abuild.conf
-				else
+				if [ ! -f ~/.config/abuild/abuild.conf ]; then
 					abuild-keygen -a -n -i
 				fi
 				if [ \"${USE_CCACHE:-0}\" = \"1\" ]; then
