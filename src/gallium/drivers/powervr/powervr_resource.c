@@ -83,6 +83,22 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                        twiddled,
                        page_size);
 
+   /* ZLS works on 32x32 pixel tiles, so depth/stencil storage must cover a
+    * 32-pixel aligned extent even when the surface is smaller.
+    */
+   if (!twiddled && util_format_is_depth_or_stencil(templat->format)) {
+      const unsigned block_bytes = util_format_get_blocksize(templat->format);
+      const unsigned pitch =
+         align(util_format_get_stride(templat->format, templat->width0),
+               MAX2(64u, 32u * block_bytes));
+      const unsigned height = align(templat->height0, 32);
+
+      res->layout.level[0].pitch = pitch;
+      res->layout.level[0].height = height;
+      res->layout.layer_stride = (uint64_t)pitch * height;
+      res->layout.total_size = res->layout.layer_stride;
+   }
+
    *size = MAX2(res->layout.total_size, 1);
 
    for (unsigned level = 0; level <= templat->last_level; level++) {

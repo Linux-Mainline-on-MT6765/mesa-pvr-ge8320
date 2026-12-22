@@ -440,6 +440,7 @@ powervr_attachment_init(struct powervr_attachment *att,
                                              UTIL_FORMAT_COLORSPACE_RGB,
                                              0) == 8 &&
                desc->swizzle[0] == PIPE_SWIZZLE_Z;
+   att->twiddled = res->layout.twiddled;
    (void)plane;
 }
 
@@ -460,7 +461,12 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
    for (unsigned i = 0; i < state->nr_atts; i++)
       powervr_attachment_init(&state->att[i], &fb->cbufs[i]);
 
-   if (state->nr_atts) {
+   if (fb->zsbuf.texture) {
+      powervr_attachment_init(&state->zs, &fb->zsbuf);
+      state->has_zs = true;
+   }
+
+   if (state->nr_atts || state->has_zs) {
       state->rt = powervr_dataset_create(screen,
                                          fb->width,
                                          fb->height,

@@ -918,6 +918,91 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
    return true;
 }
 
+static uint32_t
+powervr_cmpmode(enum pipe_compare_func func)
+{
+   switch (func) {
+   case PIPE_FUNC_NEVER:
+      return ROGUE_TA_CMPMODE_NEVER;
+   case PIPE_FUNC_LESS:
+      return ROGUE_TA_CMPMODE_LESS;
+   case PIPE_FUNC_EQUAL:
+      return ROGUE_TA_CMPMODE_EQUAL;
+   case PIPE_FUNC_LEQUAL:
+      return ROGUE_TA_CMPMODE_LESS_OR_EQUAL;
+   case PIPE_FUNC_GREATER:
+      return ROGUE_TA_CMPMODE_GREATER;
+   case PIPE_FUNC_NOTEQUAL:
+      return ROGUE_TA_CMPMODE_NOT_EQUAL;
+   case PIPE_FUNC_GEQUAL:
+      return ROGUE_TA_CMPMODE_GREATER_OR_EQUAL;
+   case PIPE_FUNC_ALWAYS:
+   default:
+      return ROGUE_TA_CMPMODE_ALWAYS;
+   }
+}
+
+static uint32_t
+powervr_stencil_op(enum pipe_stencil_op op)
+{
+   switch (op) {
+   case PIPE_STENCIL_OP_KEEP:
+      return ROGUE_TA_ISPB_STENCILOP_KEEP;
+   case PIPE_STENCIL_OP_ZERO:
+      return ROGUE_TA_ISPB_STENCILOP_ZERO;
+   case PIPE_STENCIL_OP_REPLACE:
+      return ROGUE_TA_ISPB_STENCILOP_REPLACE;
+   case PIPE_STENCIL_OP_INCR:
+      return ROGUE_TA_ISPB_STENCILOP_INCREMENT_SATURATE;
+   case PIPE_STENCIL_OP_DECR:
+      return ROGUE_TA_ISPB_STENCILOP_DECREMENT_SATURATE;
+   case PIPE_STENCIL_OP_INVERT:
+      return ROGUE_TA_ISPB_STENCILOP_INVERT;
+   case PIPE_STENCIL_OP_INCR_WRAP:
+      return ROGUE_TA_ISPB_STENCILOP_INCREMENT;
+   case PIPE_STENCIL_OP_DECR_WRAP:
+      return ROGUE_TA_ISPB_STENCILOP_DECREMENT;
+   default:
+      return ROGUE_TA_ISPB_STENCILOP_KEEP;
+   }
+}
+
+static void
+powervr_dsa_params(struct powervr_context *ctx,
+                   struct powervr_ppp_params *params)
+{
+   const struct pipe_depth_stencil_alpha_state *dsa =
+      ctx->dsa ? &ctx->dsa->base : NULL;
+   const bool depth_test = dsa && dsa->depth_enabled;
+   const bool depth_write = depth_test && dsa->depth_writemask;
+   const bool stencil_test = dsa && dsa->stencil[0].enabled;
+
+   params->dbenable = depth_test;
+   params->dcmpmode = depth_test ? powervr_cmpmode(dsa->depth_func)
+                                 : ROGUE_TA_CMPMODE_ALWAYS;
+   params->dwritedisable = !depth_write;
+   params->dfbztestenable = depth_test || stencil_test;
+   params->sref = ctx->stencil_ref.ref_value[0];
+
+   if (stencil_test) {
+      const struct pipe_stencil_state *st = &dsa->stencil[0];
+
+      params->scmpmode = powervr_cmpmode(st->func);
+      params->sop1 = powervr_stencil_op(st->fail_op);
+      params->sop2 = powervr_stencil_op(st->zfail_op);
+      params->sop3 = powervr_stencil_op(st->zpass_op);
+      params->swmask = st->writemask;
+      params->scmpmask = 0xff;
+   } else {
+      params->scmpmode = ROGUE_TA_CMPMODE_ALWAYS;
+      params->sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP;
+      params->sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP;
+      params->sop3 = ROGUE_TA_ISPB_STENCILOP_KEEP;
+      params->swmask = 0xff;
+      params->scmpmask = 0xff;
+   }
+}
+
 static bool
 powervr_emit_ppp(struct powervr_batch *batch,
                  struct powervr_variant *variant,
@@ -989,6 +1074,8 @@ powervr_emit_ppp(struct powervr_batch *batch,
       .fs_uses_w = variant->fs_data.fs.uses.w,
       .has_psiz = variant->vs_data.vs.varyings[VARYING_SLOT_PSIZ].count > 0,
    };
+
+   powervr_dsa_params(ctx, &params);
 
    word_count = powervr_ppp_pack_draw(ppp, &params);
 
@@ -1340,15 +1427,42 @@ powervr_clear(struct pipe_context *pctx,
               unsigned stencil)
 {
    struct powervr_context *ctx = powervr_context(pctx);
+   const bool has_color =
+      (buffers & PIPE_CLEAR_COLOR) && ctx->fb && ctx->fb->nr_atts;
+   const bool has_zs =
+      (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) && ctx->fb &&
+      ctx->fb->has_zs;
+   bool partial = false;
+   bool has_scissor = false;
 
-   if (!ctx->fb || !ctx->fb->rt || !(buffers & PIPE_CLEAR_COLOR))
+   if (!has_color && !has_zs)
       return;
 
-   (void)color_clear_mask;
-   (void)stencil_clear_mask;
-   (void)scissor;
-   (void)depth;
-   (void)stencil;
+   /* One nibble per render target holds its RGBA write mask. */
+   if (has_color && (color_clear_mask & 0xf) != 0xf)
+      partial = true;
+   if ((buffers & PIPE_CLEAR_STENCIL) && stencil_clear_mask != 0xff)
+      partial = true;
+
+   /* A scissored clear is clipped by the ISP scissor of its own batch. */
+   if (scissor && ctx->fb &&
+       (scissor->minx != 0 || scissor->miny != 0 ||
+        scissor->maxx < ctx->fb->base.width ||
+        scissor->maxy < ctx->fb->base.height))
+      has_scissor = true;
+
+   /* Masked clears need an explicit clear draw; until that is implemented,
+    * leave the target untouched rather than corrupt it.
+    */
+   if (partial) {
+      static bool warned;
+
+      if (!warned) {
+         mesa_logw("powervr: partial/masked clears are not implemented yet");
+         warned = true;
+      }
+      return;
+   }
 
    if (ctx->recording && ctx->recording->has_draws)
       powervr_context_flush(ctx, NULL, 0);
@@ -1356,11 +1470,22 @@ powervr_clear(struct pipe_context *pctx,
    if (!powervr_batch_ensure(ctx))
       return;
 
-   if (!powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format)) {
-      powervr_context_flush(ctx, NULL, 0);
-      if (!powervr_batch_ensure(ctx))
-         return;
-      powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format);
+   if (has_color) {
+      if (!powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format)) {
+         powervr_context_flush(ctx, NULL, 0);
+         if (!powervr_batch_ensure(ctx))
+            return;
+         powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format);
+      }
+   }
+
+   if (has_zs)
+      powervr_batch_clear_zs(ctx->recording, ctx->fb->zs.format, depth,
+                             stencil, buffers, stencil_clear_mask);
+
+   if (has_scissor) {
+      ctx->recording->clear_scissor = *scissor;
+      ctx->recording->has_clear_scissor = true;
    }
 }
 

@@ -78,6 +78,7 @@ struct powervr_attachment {
    /* Memory channel order is BGRA rather than RGBA. */
    bool bgra;
    bool is_x8;
+   bool twiddled;
 };
 
 struct powervr_framebuffer_state {
@@ -87,6 +88,10 @@ struct powervr_framebuffer_state {
    struct powervr_dataset *rt;
    struct powervr_attachment att[PIPE_MAX_COLOR_BUFS];
    unsigned nr_atts;
+
+   /* Depth/stencil attachment (packed formats use one allocation). */
+   struct powervr_attachment zs;
+   bool has_zs;
 };
 
 struct powervr_dataset *

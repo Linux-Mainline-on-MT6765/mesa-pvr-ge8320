@@ -269,6 +269,24 @@ bool powervr_batch_ensure(struct powervr_context *ctx)
    return ctx->recording != NULL;
 }
 
+static uint32_t
+powervr_zls_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_Z16_UNORM:
+      return ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT;
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+      return ROGUE_CR_ZLS_FORMAT_TYPE_24BITINT;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      return ROGUE_CR_ZLS_FORMAT_TYPE_F64Z;
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_S8_UINT:
+   default:
+      return ROGUE_CR_ZLS_FORMAT_TYPE_F32Z;
+   }
+}
+
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          enum pipe_format format)
@@ -280,6 +298,35 @@ bool powervr_batch_clear(struct powervr_batch *batch,
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
+}
+
+void powervr_batch_clear_zs(struct powervr_batch *batch,
+                            enum pipe_format format,
+                            double depth,
+                            unsigned stencil,
+                            unsigned buffers,
+                            uint8_t stencil_mask)
+{
+   if (buffers & PIPE_CLEAR_DEPTH) {
+      switch (format) {
+      case PIPE_FORMAT_Z16_UNORM:
+         batch->clear_depth = _mesa_float_to_unorm((float)depth, 16);
+         break;
+      case PIPE_FORMAT_Z24X8_UNORM:
+      case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+         batch->clear_depth = _mesa_float_to_unorm((float)depth, 24);
+         break;
+      default:
+         batch->clear_depth = fui((float)depth);
+         break;
+      }
+      batch->has_depth_clear = true;
+   }
+
+   if (buffers & PIPE_CLEAR_STENCIL) {
+      batch->clear_stencil = stencil & stencil_mask & 0xff;
+      batch->has_stencil_clear = true;
+   }
 }
 
 static void
@@ -527,7 +574,8 @@ powervr_batch_submit(struct powervr_batch *batch,
 
    assert(fb && fb->nr_atts && batch->rt);
 
-   if (!batch->has_draws && !batch->has_clear) {
+   if (!batch->has_draws && !batch->has_clear && !batch->has_depth_clear &&
+       !batch->has_stencil_clear) {
       if (fence_out)
          *fence_out = NULL;
       return true;
@@ -537,10 +585,16 @@ powervr_batch_submit(struct powervr_batch *batch,
    ty = DIV_ROUND_UP(fb->base.height, 16);
 
    {
-      struct pvr_rogue_pbe_surf_params surf;
-      struct pvr_rogue_pbe_render_params render;
+      struct pvr_rogue_pbe_surf_params surf = { 0 };
+      struct pvr_rogue_pbe_render_params render = { 0 };
 
-      powervr_get_pbe_surf_params(fb, &surf, &render, PIPE_FORMAT_NONE);
+      if (fb->nr_atts) {
+         powervr_get_pbe_surf_params(fb, &surf, &render, PIPE_FORMAT_NONE);
+         render.z_only_render = !batch->has_clear && !batch->has_draws;
+      } else {
+         render.z_only_render = true;
+      }
+
       pvr_rogue_setup_pbe_state(dev_info,
                                &surf,
                                &render,
@@ -548,16 +602,46 @@ powervr_batch_submit(struct powervr_batch *batch,
                                pbe_reg_words);
    }
 
-   frag.scissor_addr = PVR_DEV_ADDR_INVALID;
+   if (fb->has_zs) {
+      const struct powervr_attachment *zs = &fb->zs;
+      const struct util_format_description *zs_desc =
+         util_format_description(zs->format);
+      const bool has_depth = util_format_has_depth(zs_desc);
+      const bool has_stencil = util_format_has_stencil(zs_desc);
+
+      frag.zls = (struct powervr_zls){
+         .present = true,
+         .has_depth = has_depth,
+         .has_stencil = has_stencil,
+         .x_extent = align(fb->base.width, 32) / 16 - 1,
+         .y_extent = align(fb->base.height, 32) / 16 - 1,
+         .zload_format = powervr_zls_format(zs->format),
+         .zstore_format = powervr_zls_format(zs->format),
+         .load_twiddled = zs->twiddled,
+         .store_twiddled = zs->twiddled,
+         .zload = has_depth,
+         .zstore = has_depth,
+         .sload = has_stencil,
+         .sstore = has_stencil,
+         .zload_addr = zs->addr,
+         .sload_addr = zs->addr,
+         .zls_stride = zs->pitch * align(zs->height, 32),
+         .sls_stride = zs->pitch * align(zs->height, 32),
+      };
+   }
+
    scissor = powervr_batch_upload(batch,
-                                  &screen->general_pool,
-                                  8,
-                                  64,
-                                  &scissor_alloc);
+                                   &screen->general_pool,
+                                   8,
+                                   64,
+                                   &scissor_alloc);
    if (!scissor)
       return false;
 
-   powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
+   if (batch->has_clear_scissor)
+      powervr_vdm_pack_scissor_box(scissor, &batch->clear_scissor);
+   else
+      powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
    frag.scissor_addr = scissor_alloc.dev_addr;
    frag.border_table_addr = PVR_DEV_ADDR(ctx->job.border_addr);
 
@@ -568,6 +652,11 @@ powervr_batch_submit(struct powervr_batch *batch,
                                      &shareds, &temps))
          return false;
 
+      frag.enable_bg_tag = true;
+      frag.process_empty_tiles = true;
+   }
+
+   if (batch->has_depth_clear || batch->has_stencil_clear) {
       frag.enable_bg_tag = true;
       frag.process_empty_tiles = true;
    }
@@ -700,6 +789,7 @@ powervr_batch_submit(struct powervr_batch *batch,
    }
 
    if (ret) {
+      mesa_loge("powervr: render submit failed (%d)", ret);
       drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
       return false;
    }

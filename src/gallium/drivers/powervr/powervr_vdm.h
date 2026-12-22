@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "compiler/shader_enums.h"
+#include "pipe/p_state.h"
 #include "util/u_dynarray.h"
 
 #include "pvr_types.h"
@@ -66,6 +67,37 @@ void powervr_vdm_emit_terminate(struct util_dynarray *vdm);
 
 #define POWERVR_FRAG_STREAM_SIZE 384
 
+/* Depth/stencil load/store state for the fragment job. */
+struct powervr_zls {
+   bool present;
+
+   bool has_depth;
+   bool has_stencil;
+
+   /* ISP tile extents minus one, in 16-pixel units. */
+   uint32_t x_extent;
+   uint32_t y_extent;
+
+   /* ROGUE_CR_ZLS_FORMAT_TYPE values. */
+   uint32_t zload_format;
+   uint32_t zstore_format;
+
+   bool load_twiddled;
+   bool store_twiddled;
+
+   bool zload;
+   bool zstore;
+   bool sload;
+   bool sstore;
+
+   pvr_dev_addr_t zload_addr;
+   pvr_dev_addr_t sload_addr;
+
+   /* Byte layer size for each aspect. */
+   uint32_t zls_stride;
+   uint32_t sls_stride;
+};
+
 struct powervr_frag_params {
    pvr_dev_addr_t scissor_addr;
    pvr_dev_addr_t border_table_addr;
@@ -79,12 +111,21 @@ struct powervr_frag_params {
 
    uint32_t eot_pds_data_offset;
 
+   struct powervr_zls zls;
+
+   uint64_t bgobj_depth;
+   uint32_t bgobj_stencil;
+   bool bgobj_depth_present;
+   bool bgobj_stencil_present;
+
    bool enable_bg_tag;
    bool process_empty_tiles;
 };
 
 /* Pack the two ISP scissor words. Maxima are exclusive pixel coordinates. */
 void powervr_vdm_pack_scissor(uint32_t words[2], uint32_t width, uint32_t height);
+void powervr_vdm_pack_scissor_box(uint32_t words[2],
+                                 const struct pipe_scissor_state *box);
 
 /* Pack the 384-byte GE8320 fragment job stream. Returns the byte length. */
 uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,

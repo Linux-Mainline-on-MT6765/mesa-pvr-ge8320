@@ -29,14 +29,15 @@
         }))
 
 static uint32_t
-powervr_ppp_pack_ispctl(uint32_t *dst)
+powervr_ppp_pack_ispctl(uint32_t *dst,
+                        const struct powervr_ppp_params *params)
 {
    POWERVR_PACK (dst, TA_STATE_ISPCTL, ispctl) {
       ispctl.upass = 0;
       ispctl.tagwritedisable = false;
       ispctl.two_sided = false;
       ispctl.bpres = true;
-      ispctl.dbenable = false;
+      ispctl.dbenable = params->dbenable;
       ispctl.vistest = false;
       ispctl.scenable = true;
    }
@@ -64,21 +65,26 @@ powervr_ppp_pack_ispa(uint32_t *dst,
    POWERVR_PACK (dst, TA_STATE_ISPA, ispa) {
       ispa.objtype = (enum ROGUE_TA_OBJTYPE)params->objtype;
       ispa.passtype = params->fs_passtype;
-      ispa.dcmpmode = ROGUE_TA_CMPMODE_ALWAYS;
-      ispa.dwritedisable = true;
+      ispa.dcmpmode = (enum ROGUE_TA_CMPMODE)params->dcmpmode;
+      ispa.dwritedisable = params->dwritedisable;
+      ispa.dfbztestenable = params->dfbztestenable;
+      ispa.sref = params->sref;
       ispa.pointlinewidth = 15;
    }
    return ROGUE_TA_STATE_ISPA_length;
 }
 
 static uint32_t
-powervr_ppp_pack_ispb(uint32_t *dst)
+powervr_ppp_pack_ispb(uint32_t *dst,
+                      const struct powervr_ppp_params *params)
 {
    POWERVR_PACK (dst, TA_STATE_ISPB, ispb) {
-      ispb.scmpmode = ROGUE_TA_CMPMODE_ALWAYS;
-      ispb.sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP;
-      ispb.sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP;
-      ispb.sop3 = ROGUE_TA_ISPB_STENCILOP_KEEP;
+      ispb.scmpmode = (enum ROGUE_TA_CMPMODE)params->scmpmode;
+      ispb.sop1 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop1;
+      ispb.sop2 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop2;
+      ispb.sop3 = (enum ROGUE_TA_ISPB_STENCILOP)params->sop3;
+      ispb.swmask = params->swmask;
+      ispb.scmpmask = params->scmpmask;
    }
    return ROGUE_TA_STATE_ISPB_length;
 }
@@ -113,9 +119,9 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
    }
    dst += ROGUE_TA_STATE_HEADER_length;
 
-   dst += powervr_ppp_pack_ispctl(dst);
+   dst += powervr_ppp_pack_ispctl(dst, params);
    dst += powervr_ppp_pack_ispa(dst, params);
-   dst += powervr_ppp_pack_ispb(dst);
+   dst += powervr_ppp_pack_ispb(dst, params);
 
    POWERVR_PACK (dst, TA_STATE_ISPDBSC, ispdbsc) {
       ispdbsc.dbindex = 0;

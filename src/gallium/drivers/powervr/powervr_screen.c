@@ -159,13 +159,17 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
       /* Non-2D textures are sampling-only; the bind mask records what the
        * resource could be used for, not what it is used for.
        */
-      if (target == PIPE_TEXTURE_2D && !powervr_format_supported(format))
-         return false;
+      if (target == PIPE_TEXTURE_2D) {
+         if (bind & PIPE_BIND_DEPTH_STENCIL) {
+            if (!(pvr_format->bind & PVR_BIND_DEPTH_STENCIL))
+               return false;
+         } else if (!powervr_format_supported(format)) {
+            return false;
+         }
+      }
    }
 
-   if (bind & (PIPE_BIND_DEPTH_STENCIL |
-               PIPE_BIND_SHADER_IMAGE |
-               PIPE_BIND_STREAM_OUTPUT))
+   if (bind & (PIPE_BIND_SHADER_IMAGE | PIPE_BIND_STREAM_OUTPUT))
       return false;
 
    return true;
@@ -279,6 +283,12 @@ powervr_init_caps(struct powervr_screen *screen)
 
    /* PIPE_TEXTURE_RECT is unsupported. */
    caps->npot_textures = true;
+
+   /* The PPP delivers fragment coordinates with an upper-left origin and
+    * half-integer pixel centers.
+    */
+   caps->fs_coord_origin_upper_left = true;
+   caps->fs_coord_pixel_center_half_integer = true;
 
    caps->constant_buffer_offset_alignment = 4;
    caps->shader_buffer_offset_alignment = 4;

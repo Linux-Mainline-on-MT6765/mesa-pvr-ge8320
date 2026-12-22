@@ -49,8 +49,16 @@ struct powervr_batch {
    struct list_head link;
 
    bool has_clear;
+   bool has_depth_clear;
+   bool has_stencil_clear;
    bool has_draws;
    uint32_t clear_color[4];
+   uint32_t clear_depth;
+   uint32_t clear_stencil;
+
+   /* Scissor of the pending clear, if it is smaller than the target. */
+   struct pipe_scissor_state clear_scissor;
+   bool has_clear_scissor;
 
    uint32_t max_shared_regs;
 };
@@ -72,6 +80,14 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          enum pipe_format format);
+
+/* Record a depth/stencil clear for the attached depth/stencil target. */
+void powervr_batch_clear_zs(struct powervr_batch *batch,
+                            enum pipe_format format,
+                            double depth,
+                            unsigned stencil,
+                            unsigned buffers,
+                            uint8_t stencil_mask);
 
 /* Seal the batch and submit it. On success the batch is moved to the
  * context's submitted list and fence_out (if non-NULL) receives a reference to

@@ -38,6 +38,20 @@ struct powervr_ppp_params {
    uint32_t cullmode;
    uint32_t fs_passtype;
 
+   /* Depth/stencil test state. */
+   bool dbenable;
+   bool dfbztestenable;
+   uint32_t dcmpmode;
+   uint32_t dwritedisable;
+   uint32_t sref;
+
+   uint32_t scmpmode;
+   uint32_t sop1;
+   uint32_t sop2;
+   uint32_t sop3;
+   uint32_t swmask;
+   uint32_t scmpmask;
+
    bool fs_uses_z;
    bool fs_uses_w;
    bool has_psiz;

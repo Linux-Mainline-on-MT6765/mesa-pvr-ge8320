@@ -254,6 +254,25 @@ void powervr_vdm_pack_scissor(uint32_t words[2], uint32_t width, uint32_t height
    ROGUE_IPF_SCISSOR_WORD_1_pack(&words[1], &word1);
 }
 
+void powervr_vdm_pack_scissor_box(uint32_t words[2],
+                                 const struct pipe_scissor_state *box)
+{
+   struct ROGUE_IPF_SCISSOR_WORD_0 word0 = {
+      ROGUE_IPF_SCISSOR_WORD_0_header
+   };
+   struct ROGUE_IPF_SCISSOR_WORD_1 word1 = {
+      ROGUE_IPF_SCISSOR_WORD_1_header
+   };
+
+   word0.scw0_xmin = box->minx;
+   word0.scw0_xmax = box->maxx;
+   word1.scw1_ymin = box->miny;
+   word1.scw1_ymax = box->maxy;
+
+   ROGUE_IPF_SCISSOR_WORD_0_pack(&words[0], &word0);
+   ROGUE_IPF_SCISSOR_WORD_1_pack(&words[1], &word1);
+}
+
 uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
                                       const struct powervr_frag_params *params,
                                       const struct pvr_device_info *dev_info)
@@ -280,19 +299,33 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_ISP_OCLQRY_BASE_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_ZLSCTL, value) {
-      /* No depth or stencil in M1. */
-      value.forcezload = false;
-      value.forcezstore = false;
+      const struct powervr_zls *zls = &params->zls;
+
+      value.zonlyrender = false;
+      value.forcezload = zls->zload || zls->sload;
+      value.forcezstore = zls->zstore || zls->sstore;
+      value.zloaden = zls->zload;
+      value.sloaden = zls->sload;
+      value.zstoreen = zls->zstore;
+      value.sstoreen = zls->sstore;
+      value.loadtwiddled = zls->load_twiddled;
+      value.storetwiddled = zls->store_twiddled;
+      value.zloadformat = (enum ROGUE_CR_ZLS_FORMAT_TYPE)zls->zload_format;
+      value.zstoreformat = (enum ROGUE_CR_ZLS_FORMAT_TYPE)zls->zstore_format;
+      value.zlsextent_x_z = zls->x_extent;
+      value.zlsextent_y_z = zls->y_extent;
    }
    stream_ptr += ROGUE_CR_ISP_ZLSCTL_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_ZLOAD_BASE, value) {
-      value.addr = PVR_DEV_ADDR_INVALID;
+      value.addr = params->zls.present ? params->zls.zload_addr
+                                      : PVR_DEV_ADDR_INVALID;
    }
    stream_ptr += ROGUE_CR_ISP_ZLOAD_BASE_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_STENCIL_LOAD_BASE, value) {
-      value.addr = PVR_DEV_ADDR_INVALID;
+      value.addr = params->zls.has_stencil ? params->zls.sload_addr
+                                          : PVR_DEV_ADDR_INVALID;
    }
    stream_ptr += ROGUE_CR_ISP_STENCIL_LOAD_BASE_length;
 
@@ -330,14 +363,17 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_USC_PIXEL_OUTPUT_CTRL_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_BGOBJDEPTH, value) {
-      value.value = fui(1.0f);
+      value.value = params->bgobj_depth_present ? (uint32_t)params->bgobj_depth
+                                                : fui(1.0f);
    }
    stream_ptr += ROGUE_CR_ISP_BGOBJDEPTH_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_BGOBJVALS, value) {
       value.enablebgtag = params->enable_bg_tag;
       value.mask = true;
-      value.stencil = 0xff;
+      value.stencil = params->bgobj_stencil_present
+                         ? params->bgobj_stencil & 0xff
+                         : 0xff;
    }
    stream_ptr += ROGUE_CR_ISP_BGOBJVALS_length;
 
@@ -379,9 +415,9 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_EVENT_PIXEL_PDS_DATA_length;
 
    /* zls_stride */
-   *stream_ptr++ = 0;
+   *stream_ptr++ = params->zls.present ? params->zls.zls_stride : 0;
    /* sls_stride */
-   *stream_ptr++ = 0;
+   *stream_ptr++ = params->zls.has_stencil ? params->zls.sls_stride : 0;
 
    {
       uint32_t *ext_ptr = (uint32_t *)(dst + 376);
