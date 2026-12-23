@@ -776,8 +776,7 @@ powervr_program_compile(struct powervr_context *ctx,
       for (unsigned i = 0; i < VERT_ATTRIB_MAX; i++)
          vs_data.vs.attrib_formats[i] = key->attrib_format[i];
 
-      if (key->vs_has_ubo)
-         powervr_desc_set_init(&vs_data, key->vs_ubo_inline);
+      powervr_desc_set_init(&vs_data, key->vs_ubo_inline);
       powervr_desc_set_tex_init(&vs_data);
       powervr_desc_set_ssbo_init(&vs_data);
       powervr_desc_set_image_init(&vs_data);
@@ -820,8 +819,7 @@ powervr_program_compile(struct powervr_context *ctx,
       fs_data.fs.blend_opts.logicop_enable = key->logicop_enable;
       fs_data.fs.blend_opts.logicop_func = key->logicop_func;
 
-      if (key->fs_has_ubo)
-         powervr_desc_set_init(&fs_data, key->fs_ubo_inline);
+      powervr_desc_set_init(&fs_data, key->fs_ubo_inline);
       powervr_desc_set_tex_init(&fs_data);
       powervr_desc_set_ssbo_init(&fs_data);
       powervr_desc_set_image_init(&fs_data);
@@ -836,8 +834,7 @@ powervr_program_compile(struct powervr_context *ctx,
    }
 
    if (cs_nir) {
-      if (key->cs_has_ubo)
-         powervr_desc_set_init(&cs_data, key->cs_ubo_inline);
+      powervr_desc_set_init(&cs_data, key->cs_ubo_inline);
       powervr_desc_set_tex_init(&cs_data);
       powervr_desc_set_ssbo_init(&cs_data);
       powervr_desc_set_image_init(&cs_data);
