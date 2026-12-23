@@ -849,14 +849,19 @@ powervr_batch_setup_load(struct powervr_batch *batch,
    const unsigned load_dwords =
       MAX2(powervr_pbe_accum_dwords(att->format), 1);
    const enum pipe_format load_format = powervr_fs_output_format(att->format);
-   const uint64_t bg_key = ((uint64_t)load_format << 32) | load_dwords;
+   const bool msaa = MAX2(fb->base.samples, 1) > 1;
+   /* Bit 63 separates clear from load, bit 31 marks the multisample
+    * variant; the format and output width fill the rest.
+    */
+   const uint64_t bg_key = ((uint64_t)load_format << 32) |
+                           (msaa ? BITFIELD_BIT(31) : 0) | load_dwords;
 
    if (!powervr_bg_cache_get(batch, bg_key, &bg)) {
       struct pvr_rogue_usc_binary load_usc;
       bool ok;
 
       if (!pvr_rogue_uscgen_background_load(screen->pco, load_format,
-                                            load_dwords, &load_usc))
+                                            load_dwords, msaa, &load_usc))
          return false;
 
       ok = powervr_bg_cache_use(batch, bg_key, &load_usc, &bg);
@@ -882,7 +887,8 @@ powervr_batch_setup_load(struct powervr_batch *batch,
       struct pdsc_doutu_src0 doutu = {
          .exe_off = bg.code.dev_addr.addr + bg.entry_offset,
          .temps = bg.temps,
-         .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+         .sample_rate = msaa ? PDSC_DOUTU_SAMPLE_RATE_FULL
+                             : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
          .dual_phase = bg.dual_phase,
       };
       pdsc_patch_kick_usc(p, &doutu, patch_addr);
