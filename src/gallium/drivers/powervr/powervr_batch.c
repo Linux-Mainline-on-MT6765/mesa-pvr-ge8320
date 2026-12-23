@@ -781,6 +781,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
       if (!powervr_pack_image_view(&view, texture, &templ, dev_info))
          return false;
 
+
       /* Select the attached layer by adjusting the base address. */
       if (att->first_layer) {
          const uint64_t layer_offset =
@@ -847,14 +848,20 @@ powervr_batch_setup_load(struct powervr_batch *batch,
     */
    const unsigned load_dwords =
       MAX2(powervr_pbe_accum_dwords(att->format), 1);
-   const uint64_t bg_key = ((uint64_t)att->format << 32) | load_dwords;
+   const enum pipe_format load_format = powervr_fs_output_format(att->format);
+   const bool msaa = MAX2(fb->base.samples, 1) > 1;
+   /* Bit 63 separates clear from load, bit 31 marks the multisample
+    * variant; the format and output width fill the rest.
+    */
+   const uint64_t bg_key = ((uint64_t)load_format << 32) |
+                           (msaa ? BITFIELD_BIT(31) : 0) | load_dwords;
 
    if (!powervr_bg_cache_get(batch, bg_key, &bg)) {
       struct pvr_rogue_usc_binary load_usc;
       bool ok;
 
-      if (!pvr_rogue_uscgen_background_load(screen->pco, att->format,
-                                            load_dwords, &load_usc))
+      if (!pvr_rogue_uscgen_background_load(screen->pco, load_format,
+                                            load_dwords, msaa, &load_usc))
          return false;
 
       ok = powervr_bg_cache_use(batch, bg_key, &load_usc, &bg);
@@ -880,7 +887,8 @@ powervr_batch_setup_load(struct powervr_batch *batch,
       struct pdsc_doutu_src0 doutu = {
          .exe_off = bg.code.dev_addr.addr + bg.entry_offset,
          .temps = bg.temps,
-         .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+         .sample_rate = msaa ? PDSC_DOUTU_SAMPLE_RATE_FULL
+                             : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
          .dual_phase = bg.dual_phase,
       };
       pdsc_patch_kick_usc(p, &doutu, patch_addr);
@@ -1444,7 +1452,7 @@ powervr_batch_submit(struct powervr_batch *batch,
    const bool chained = screen->async_chain_enabled;
    int ret;
 
-   assert(fb && (fb->nr_atts || fb->has_zs) && batch->rt);
+   assert(fb && batch->rt);
 
    if (!batch->has_draws && !batch->has_clear && !batch->has_depth_clear &&
        !batch->has_stencil_clear) {

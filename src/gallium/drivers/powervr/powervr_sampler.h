@@ -64,6 +64,11 @@ bool powervr_pack_image_record(uint32_t *dst,
 void powervr_pack_sampler(struct powervr_sampler_state *sampler,
                           const struct pipe_sampler_state *state);
 
+/* Pack the internal point sampler used for texelFetch and image load/store
+ * into four dwords (SAMPLER_WORD0 followed by SAMPLER_WORD1).
+ */
+void powervr_pack_point_sampler(uint32_t *dst);
+
 /* Set up the TPU border colour palette for a render context. */
 void powervr_border_table_init(struct powervr_job_ctx *job,
                                const struct pvr_device_info *dev_info,

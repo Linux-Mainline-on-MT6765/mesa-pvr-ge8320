@@ -125,12 +125,71 @@ powervr_astc_ldr_format(enum pipe_format format)
    return &powervr_astc_ldr_formats[footprint];
 }
 
+/* X8 RGBX/BGRX/XRGB/XBGR scanout formats. The shared Rogue table has no X8
+ * entries because the Vulkan driver does not expose them, but wlroots and
+ * phoc allocate DRM_FORMAT_XRGB8888 and expect it to be renderable,
+ * sampleable and exportable. The TPU format only encodes component sizes;
+ * the channel order comes from the view swizzle, and the format
+ * description's alpha swizzle is ONE so the unused X byte never becomes
+ * alpha. The PBE path maps these to the matching A8 format through
+ * powervr_fs_output_format().
+ */
+#define X8_FORMAT(tex_fmt)                                    \
+   {                                                          \
+      .tex_format = ROGUE_TEXSTATE_FORMAT_##tex_fmt,          \
+      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,      \
+      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,    \
+      .bind = PVR_BIND_VERTEX_BUFFER | PVR_BIND_SAMPLER_VIEW | \
+              PVR_BIND_RENDER_TARGET,                         \
+   }
+
+static const struct pvr_format powervr_x8_formats[] = {
+   [PIPE_FORMAT_B8G8R8X8_UNORM] = X8_FORMAT(U8U8U8U8),
+   [PIPE_FORMAT_R8G8B8X8_UNORM] = X8_FORMAT(U8U8U8U8),
+   [PIPE_FORMAT_X8R8G8B8_UNORM] = X8_FORMAT(U8U8U8U8),
+   [PIPE_FORMAT_X8B8G8R8_UNORM] = X8_FORMAT(U8U8U8U8),
+};
+
+#undef X8_FORMAT
+
+/* Stencil-aspect sampler views of a packed depth/stencil resource. These are
+ * sampling-only aliases: ST asks for them when GL_DEPTH_STENCIL_TEXTURE_MODE
+ * selects the stencil aspect, and the TPU needs the stencil-only format
+ * instead of the combined one. The matching depth formats are validated in
+ * powervr_pack_image_view().
+ */
+static const struct pvr_format powervr_stencil_formats[] = {
+   [PIPE_FORMAT_X24S8_UINT] = {
+      .tex_format = ROGUE_TEXSTATE_FORMAT_U8X24,
+      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .bind = PVR_BIND_SAMPLER_VIEW,
+   },
+   [PIPE_FORMAT_X32_S8X24_UINT] = {
+      .tex_format = ROGUE_TEXSTATE_FORMAT_X24G8X32,
+      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+      .bind = PVR_BIND_SAMPLER_VIEW,
+   },
+};
+
 const struct pvr_format *
 powervr_rogue_format(enum pipe_format format)
 {
    const struct pvr_format *astc = powervr_astc_ldr_format(format);
 
-   return astc ? astc : pvr_rogue_format(format);
+   if (astc)
+      return astc;
+
+   if (format < ARRAY_SIZE(powervr_x8_formats) &&
+       powervr_x8_formats[format].bind)
+      return &powervr_x8_formats[format];
+
+   if (format < ARRAY_SIZE(powervr_stencil_formats) &&
+       powervr_stencil_formats[format].bind)
+      return &powervr_stencil_formats[format];
+
+   return pvr_rogue_format(format);
 }
 
 enum pipe_format
@@ -294,6 +353,7 @@ powervr_format_is_renderable(enum pipe_format format)
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    /* Integer 32-bit targets: the PBE accumulator has UINT32/SINT32
     * elements and the EOT source format follows the RT format, so these

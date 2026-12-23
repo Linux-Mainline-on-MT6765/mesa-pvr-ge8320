@@ -13,7 +13,9 @@
 
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_framebuffer.h"
 #include "util/u_inlines.h"
+#include "util/u_sample_positions.h"
 #include "util/u_math.h"
 #include "util/u_upload_mgr.h"
 
@@ -28,6 +30,7 @@
 
 #include "csbgen/rogue/pds.h"
 #include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/texstate.h"
 #include "csbgen/rogue/vdm.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pco/pco_data.h"
@@ -243,15 +246,17 @@ powervr_emit_texture_state(struct powervr_batch *batch,
    }
 
    if (data->common.uses.point_sampler) {
-      static const uint64_t point_words[2] = {
-         0x0002240000000fffULL, 0,
-      };
+      uint32_t point_words[ROGUE_NUM_TEXSTATE_DWORDS];
       struct powervr_pool_alloc alloc;
-      void *map = powervr_batch_upload(batch,
-                                        &ctx->screen->general_pool,
-                                        sizeof(point_words),
-                                        16,
-                                        &alloc);
+      void *map;
+
+      powervr_pack_point_sampler(point_words);
+
+      map = powervr_batch_upload(batch,
+                                 &ctx->screen->general_pool,
+                                 sizeof(point_words),
+                                 16,
+                                 &alloc);
       if (!map)
          return false;
 
@@ -959,12 +964,11 @@ powervr_fs_meta(struct powervr_context *ctx,
 
       bits = MIN2(bits, samples);
       mask &= bits >= 32 ? ~0u : ((1u << bits) - 1);
-   }
-
-   mask &= (1u << samples) - 1;
-
-   if (!mask)
+      mask &= (1u << samples) - 1;
+   } else {
+      /* The sample mask does not apply to single-sample rendering. */
       mask = 1;
+   }
 
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
       if (fs_data->fs.blend_opts.rt[i].colormask)
@@ -1867,23 +1871,163 @@ powervr_vertex_buffer_addr(struct powervr_context *ctx,
                               vbuf->buffer_offset);
 }
 
+/* Total PBE source registers the present color targets need. A value above
+ * the hardware window cannot be emitted in one fragment job.
+ */
+static unsigned
+powervr_fb_color_dwords(const struct powervr_framebuffer_state *fb)
+{
+   unsigned dwords = 0;
+
+   for (unsigned i = 0; i < fb->nr_atts; i++) {
+      if (fb->att[i].present)
+         dwords += powervr_pbe_accum_dwords(fb->att[i].format);
+   }
+
+   return dwords;
+}
+
+static bool
+powervr_wide_mrt_replay_needed(const struct powervr_context *ctx)
+{
+   const struct pvr_device_info *dev_info = pvr_drm_info(ctx->screen->drm);
+   const unsigned max_src_regs =
+      PVR_HAS_FEATURE(dev_info, eight_output_registers) ? 8 : 4;
+
+   return ctx->fb && powervr_fb_color_dwords(ctx->fb) > max_src_regs;
+}
+
+/* Replaying a draw once per color target is only valid when no state makes
+ * the duplication observable: depth/stencil writes, occlusion queries,
+ * transform feedback, shader buffer/image writes, or a sampled texture that
+ * aliases a render target.
+ */
+static bool
+powervr_can_replay_wide_mrt(struct powervr_context *ctx)
+{
+   if (ctx->fb->has_zs)
+      return false;
+
+   if (ctx->query.active)
+      return false;
+
+   if (powervr_xfb_active(ctx))
+      return false;
+
+   if (ctx->fs && ctx->fs->nir->info.writes_memory)
+      return false;
+
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
+      for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++) {
+         const struct pipe_sampler_view *view = ctx->sampler_views[stage][i];
+
+         if (!view || !view->texture)
+            continue;
+
+         for (unsigned j = 0; j < ctx->fb->nr_atts; j++) {
+            if (ctx->fb->base.cbufs[j].texture == view->texture)
+               return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+/* Emit the draw once per present color target. Each pass binds a framebuffer
+ * with the same slot index but a single present attachment, so the variant
+ * allocates its output at PIXOUT0 and stores to the other slots are dropped
+ * by the pvfio lowering. The original framebuffer is restored afterwards.
+ */
 static void
-powervr_draw_vbo(struct pipe_context *pctx,
-                 const struct pipe_draw_info *info,
-                 unsigned drawid_offset,
-                 const struct pipe_draw_indirect_info *indirect,
-                 const struct pipe_draw_start_count_bias *draws,
-                 unsigned num_draws)
+powervr_replay_wide_mrt(struct powervr_context *ctx,
+                        struct powervr_draw_params *params,
+                        bool clip_halfz)
+{
+   struct powervr_framebuffer_state *orig = ctx->fb;
+
+   /* The idle list may evict the original while the passes run. */
+   powervr_framebuffer_state_ref(orig);
+
+   for (unsigned slot = 0; slot < orig->nr_atts; slot++) {
+      struct pipe_framebuffer_state narrow = { 0 };
+      struct powervr_variant *variant;
+
+      if (!orig->att[slot].present)
+         continue;
+
+      narrow.width = orig->base.width;
+      narrow.height = orig->base.height;
+      narrow.samples = orig->base.samples;
+      narrow.layers = orig->base.layers;
+      narrow.viewmask = orig->base.viewmask;
+      narrow.nr_cbufs = slot + 1;
+      /* Borrow the surface for the duration of the call: the framebuffer
+       * state setter takes its own reference when it copies the state.
+       */
+      narrow.cbufs[slot] = orig->base.cbufs[slot];
+
+      powervr_framebuffer_state_set(&ctx->base, &narrow);
+
+      if (!ctx->fb || ctx->fb == orig || ctx->fb->nr_present != 1)
+         break;
+
+      variant = powervr_variant_get(ctx, ctx->vs, ctx->fs, clip_halfz);
+      if (!variant)
+         break;
+
+      if (!powervr_batch_ensure(ctx)) {
+         powervr_variant_unref(ctx, variant);
+         break;
+      }
+
+      powervr_batch_add_variant(ctx->recording, variant);
+      ctx->recording->rt_store_mask |= variant->fs_rt_mask;
+
+      if (ctx->fb->nr_present) {
+         const unsigned load_rt = powervr_framebuffer_first_rt(ctx->fb);
+
+         if (!ctx->recording->color_initialized) {
+            ctx->recording->needs_color_load = true;
+            ctx->recording->rt_load_mask |= BITFIELD_BIT(load_rt);
+         }
+         ctx->recording->color_initialized = true;
+      }
+
+      params->variant = variant;
+      powervr_emit_draw(ctx->recording, variant, params);
+      powervr_variant_unref(ctx, variant);
+      powervr_context_flush(ctx, NULL, 0);
+   }
+
+   /* A pass may have been cut short (variant or upload failure). Complete it
+    * so the recording batch always matches ctx->fb.
+    */
+   if (ctx->recording)
+      powervr_context_flush(ctx, NULL, 0);
+
+   if (ctx->fb && ctx->fb != orig) {
+      /* Hand the replay framebuffer to the idle list and make the pinned
+       * original the context's framebuffer again; our reference becomes the
+       * context's.
+       */
+      powervr_framebuffer_idle_insert(ctx, ctx->fb);
+      ctx->fb = orig;
+   } else {
+      powervr_framebuffer_state_unref(orig);
+   }
+}
+
+static void
+powervr_draw_direct(struct pipe_context *pctx,
+                    const struct pipe_draw_info *info,
+                    unsigned drawid_offset,
+                    const struct pipe_draw_start_count_bias *draws,
+                    unsigned num_draws)
 {
    struct powervr_context *ctx = powervr_context(pctx);
    const bool clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
    const uint32_t topology = powervr_vdm_primitive_topology(info->mode);
-
-   if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
-      return;
-
-   if (!powervr_query_render_condition(ctx))
-      return;
 
    if (topology == UINT32_MAX) {
       mesa_logw("powervr: unsupported primitive mode %u", info->mode);
@@ -1904,34 +2048,8 @@ powervr_draw_vbo(struct pipe_context *pctx,
    for (unsigned d = 0; d < num_draws; d++) {
       const struct pipe_draw_start_count_bias *draw = &draws[d];
       struct powervr_draw_params params = { 0 };
-      struct powervr_variant *variant;
+      struct powervr_variant *variant = NULL;
 
-      variant = powervr_variant_get(ctx, ctx->vs, ctx->fs, clip_halfz);
-      if (!variant)
-         continue;
-
-      /* Keep the variant (and its USC code) alive until this batch's GPU
-       * work completes, even if the screen cache evicts it meanwhile.
-       */
-      powervr_batch_add_variant(ctx->recording, variant);
-      ctx->recording->rt_store_mask |= variant->fs_rt_mask;
-
-      /* The tile buffer starts undefined; preserving previously stored
-       * contents requires a background load before the first draw. The
-       * load program covers the first present attachment, which is not
-       * necessarily Gallium slot 0 when RT0 is a hole.
-       */
-      if (ctx->fb->nr_present) {
-         const unsigned load_rt = powervr_framebuffer_first_rt(ctx->fb);
-
-         if (!ctx->recording->color_initialized) {
-            ctx->recording->needs_color_load = true;
-            ctx->recording->rt_load_mask |= BITFIELD_BIT(load_rt);
-         }
-         ctx->recording->color_initialized = true;
-      }
-
-      params.variant = variant;
       params.prim = info->mode;
       params.base_instance = info->start_instance;
       params.base_vertex = info->index_size ? draw->index_bias : 0;
@@ -1987,6 +2105,45 @@ powervr_draw_vbo(struct pipe_context *pctx,
          params.max_vertex = draw->start + draw->count;
       }
 
+      /* Wide MRT: replay one render target at a time when the fragment job
+       * cannot source every target from the PIXOUT window.
+       */
+      if (powervr_wide_mrt_replay_needed(ctx) &&
+          powervr_can_replay_wide_mrt(ctx)) {
+         powervr_replay_wide_mrt(ctx, &params, clip_halfz);
+         powervr_xfb_account_draw(ctx, info->mode, draw->count,
+                                  info->instance_count);
+         if (!powervr_batch_ensure(ctx))
+            return;
+         continue;
+      }
+
+      variant = powervr_variant_get(ctx, ctx->vs, ctx->fs, clip_halfz);
+      if (!variant)
+         continue;
+
+      /* Keep the variant (and its USC code) alive until this batch's GPU
+       * work completes, even if the screen cache evicts it meanwhile.
+       */
+      powervr_batch_add_variant(ctx->recording, variant);
+      ctx->recording->rt_store_mask |= variant->fs_rt_mask;
+
+      /* The tile buffer starts undefined; preserving previously stored
+       * contents requires a background load before the first draw. The
+       * load program covers the first present attachment, which is not
+       * necessarily Gallium slot 0 when RT0 is a hole.
+       */
+      if (ctx->fb->nr_present) {
+         const unsigned load_rt = powervr_framebuffer_first_rt(ctx->fb);
+
+         if (!ctx->recording->color_initialized) {
+            ctx->recording->needs_color_load = true;
+            ctx->recording->rt_load_mask |= BITFIELD_BIT(load_rt);
+         }
+         ctx->recording->color_initialized = true;
+      }
+
+      params.variant = variant;
       powervr_emit_draw(ctx->recording, variant, &params);
 
       powervr_xfb_account_draw(ctx, info->mode, draw->count,
@@ -1995,6 +2152,101 @@ powervr_draw_vbo(struct pipe_context *pctx,
 next:
       powervr_variant_unref(ctx, variant);
    }
+}
+
+/* Decode an indirect draw on the CPU and replay each record through the
+ * direct path. The argument buffer is mapped read-only, which orders the
+ * read after any producer, and is unmapped before GPU work is emitted.
+ * Padded strides and multi-draw share the same walk; a zero count or zero
+ * instance count skips that record.
+ */
+static void
+powervr_draw_indirect(struct pipe_context *pctx,
+                      const struct pipe_draw_info *info,
+                      unsigned drawid_offset,
+                      const struct pipe_draw_indirect_info *indirect)
+{
+   const unsigned cmd_dwords = info->index_size ? 5 : 4;
+   const unsigned cmd_bytes = cmd_dwords * sizeof(uint32_t);
+   const unsigned stride = indirect->stride ? indirect->stride : cmd_bytes;
+   const unsigned draw_count = indirect->draw_count;
+   struct pipe_transfer *transfer = NULL;
+   uint8_t *map;
+   uint64_t size;
+
+   /* Transform-feedback and GPU-side draw counts need the GPU argument path;
+    * no ES 3.1 entry point uses them. */
+   if (!indirect->buffer || !draw_count || indirect->count_from_stream_output ||
+       indirect->indirect_draw_count)
+      return;
+
+   if (stride < cmd_bytes)
+      return;
+
+   /* Map the whole last command even when a short stride overlaps records. */
+   size = (uint64_t)(draw_count - 1) * stride + cmd_bytes;
+   if (size > indirect->buffer->width0 ||
+       indirect->offset > indirect->buffer->width0 - size)
+      return;
+
+   map = pipe_buffer_map_range(pctx,
+                               indirect->buffer,
+                               indirect->offset,
+                               size,
+                               PIPE_MAP_READ,
+                               &transfer);
+   if (!map)
+      return;
+
+   for (unsigned i = 0; i < draw_count; i++) {
+      uint32_t params[5];
+      struct pipe_draw_start_count_bias draw;
+      struct pipe_draw_info local = *info;
+
+      memcpy(params, map + (uint64_t)i * stride, cmd_bytes);
+
+      draw = (struct pipe_draw_start_count_bias){
+         .count = params[0],
+         .start = params[2],
+         .index_bias = info->index_size ? (int32_t)params[3] : 0,
+      };
+      local.instance_count = params[1];
+      local.start_instance = info->index_size ? params[4] : params[3];
+
+      if (!draw.count || !local.instance_count)
+         continue;
+
+      powervr_draw_direct(pctx, &local, drawid_offset + i, &draw, 1);
+   }
+
+   pipe_buffer_unmap(pctx, transfer);
+}
+
+static void
+powervr_draw_vbo(struct pipe_context *pctx,
+                 const struct pipe_draw_info *info,
+                 unsigned drawid_offset,
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws,
+                 unsigned num_draws)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
+      return;
+
+   /* Evaluate the predicate once per GL draw command: replaying several
+    * indirect records is still one command.
+    */
+   if (!powervr_query_render_condition(ctx))
+      return;
+
+   if (indirect) {
+      powervr_draw_indirect(pctx, info, drawid_offset, indirect);
+      return;
+   }
+
+   powervr_draw_direct(pctx, info, drawid_offset, draws, num_draws);
 }
 
 struct powervr_clear_fs_pds {
@@ -2397,4 +2649,10 @@ void powervr_draw_init(struct pipe_context *pctx)
 {
    pctx->draw_vbo = powervr_draw_vbo;
    pctx->clear = powervr_clear;
+
+   /* GE8320 uses the standard 2x/4x sample pattern: the ISP locations in
+    * pvr_hwrt.c (in sixteenths) are exactly the default table. It is
+    * expressed in GL window coordinates, so no additional Y flip is needed.
+    */
+   pctx->get_sample_position = u_default_get_sample_position;
 }

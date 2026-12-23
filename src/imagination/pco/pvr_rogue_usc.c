@@ -165,6 +165,7 @@ bool pvr_rogue_uscgen_background_load(
    pco_ctx *ctx,
    enum pipe_format format,
    unsigned output_dwords,
+   bool msaa,
    struct pvr_rogue_usc_binary *const binary_out)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -213,6 +214,12 @@ bool pvr_rogue_uscgen_background_load(
       .nncoords = true,
       .coords = coords,
    };
+   /* Multisampled attachments need each covered sample's own stored value.
+    * The kick runs at full sample rate, so the sample ID is the current
+    * sample and the TPU selects that plane through the lookup word.
+    */
+   if (msaa)
+      params.ms_index = nir_load_sample_id(&b);
    smp = pco_emit_nir_smp(&b, &params);
 
    nir_store_output(&b,

@@ -122,7 +122,8 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (sample_count > 1 && sample_count != 2 && sample_count != 4)
       return false;
 
-   if (sample_count > 1 && target != PIPE_TEXTURE_2D)
+   if (sample_count > 1 &&
+       target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_2D_ARRAY)
       return false;
 
    if (target == PIPE_BUFFER) {
@@ -148,8 +149,18 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
       return true;
    }
 
-   if (format == PIPE_FORMAT_NONE)
-      return false;
+   if (format == PIPE_FORMAT_NONE) {
+      /* st_atom_framebuffer probes an attachmentless framebuffer with a
+       * NONE render target to find the supported sample counts. Accept only
+       * that shape; NONE stays invalid for resources, samplers and images.
+       * The sample count was already checked against 1/2/4 above.
+       */
+      return target == PIPE_TEXTURE_2D &&
+             (bind & PIPE_BIND_RENDER_TARGET) &&
+             !(bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE |
+                       PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_VERTEX_BUFFER |
+                       PIPE_BIND_STREAM_OUTPUT));
+   }
 
    const struct pvr_format *pvr_format = powervr_rogue_format(format);
    if (!pvr_format)
@@ -172,11 +183,12 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    }
 
    if (bind & PIPE_BIND_SHADER_IMAGE) {
-      /* Storage images are read and written through the TPU, so the format
-       * only needs a texture descriptor. Multisampled storage images are not
-       * part of GLES 3.1.
+      /* Storage images are read and written through the TPU. Require a format
+       * the shared table marks as image-capable: that excludes depth/stencil
+       * and compressed formats, which have no writable image encoding.
+       * Multisampled storage images are not part of GLES 3.1.
        */
-      if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW) || sample_count > 1)
+      if (!(pvr_format->bind & PVR_BIND_STORAGE_IMAGE) || sample_count > 1)
          return false;
 
       switch (target) {
@@ -395,6 +407,13 @@ powervr_init_caps(struct powervr_screen *screen)
    /* PIPE_TEXTURE_RECT is unsupported. */
    caps->npot_textures = true;
 
+   /* PCO emits raw gather taps and the sampler record carries a separate
+    * gather word pair at DW8, so all four components are available. Explicit
+    * offset arrays stay split by the state tracker: texture_gather_offsets is
+    * left false and PCO asserts they are absent.
+    */
+   caps->max_texture_gather_components = 4;
+
    /* The PPP delivers fragment coordinates with an upper-left origin and
     * half-integer pixel centers.
     */
@@ -454,6 +473,21 @@ powervr_init_caps(struct powervr_screen *screen)
 
    /* Visibility counters on the VIS_TEST heap back occlusion queries. */
    caps->occlusion_query = true;
+
+   /* Indirect draws are decoded on the CPU and replayed through the direct
+    * path. Multi-draw stays off until the GPU argument stream is used.
+    */
+   caps->draw_indirect = true;
+
+   /* Attachmentless framebuffers get a real HWRT dataset and an empty PBE
+    * emit; the fragment shader still runs for its buffer/image side effects.
+    */
+   caps->framebuffer_no_attachment = true;
+
+   /* Multisampled textures: single-level 2D and 2D-array, fetched per sample
+    * with the TPU sample count, never resolved implicitly.
+    */
+   caps->texture_multisample = true;
 
    /* Transform feedback: four capture buffers, one stream. The PDS
     * stream-out programs carry up to 64 interleaved components.

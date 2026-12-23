@@ -27,9 +27,14 @@
 #include "csbgen/rogue/ppp.h"
 #include "csbgen/rogue/vdm.h"
 
+#include "common/pvr_rogue_format.h"
+#include "util/format/u_format.h"
+
 #include "powervr_batch.h"
+#include "powervr_format.h"
 #include "powervr_layout.h"
 #include "powervr_ppp.h"
+#include "powervr_sampler.h"
 #include "powervr_vdm.h"
 
 static unsigned failures;
@@ -178,6 +183,25 @@ test_pbe(const struct pvr_device_info *info)
 
       ROGUE_PBESTATE_REG_WORD0_unpack(&regs[0], &reg);
       CHECK_EQ(reg.swiz_chan3, ROGUE_PBESTATE_SWIZ_ONE);
+   }
+
+   /* X8R8G8B8: the constant alpha must land in the unused X lane 0, not
+    * overwrite green (lane 1) or blue (lane 3).
+    */
+   surf.swizzle[0] = 1;
+   surf.swizzle[1] = 2;
+   surf.swizzle[2] = 3;
+   surf.swizzle[3] = PIPE_SWIZZLE_1;
+   pvr_rogue_setup_pbe_state(info, &surf, &render, state, regs);
+
+   {
+      struct ROGUE_PBESTATE_REG_WORD0 reg;
+
+      ROGUE_PBESTATE_REG_WORD0_unpack(&regs[0], &reg);
+      CHECK_EQ(reg.swiz_chan0, ROGUE_PBESTATE_SWIZ_ONE);
+      CHECK_EQ(reg.swiz_chan1, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN0);
+      CHECK_EQ(reg.swiz_chan2, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN1);
+      CHECK_EQ(reg.swiz_chan3, ROGUE_PBESTATE_SWIZ_SOURCE_CHAN2);
    }
 }
 
@@ -612,6 +636,53 @@ test_layout(void)
    CHECK_EQ(layout.total_size, 4 * 2 * 8);
 }
 
+/* The point sampler must be normalized clamp-to-border with a zero LOD bias
+ * and point filtering; the previous literal set the non-normalized bit.
+ */
+static void
+test_point_sampler(void)
+{
+   uint32_t words[4] = { 0 };
+
+   powervr_pack_point_sampler(words);
+
+   /* TEXSTATE_SAMPLER_WORD0 = 0x04004801df800fff, SAMPLER_WORD1 = 0. */
+   CHECK_EQ(words[0], 0xdf800fff);
+   CHECK_EQ(words[1], 0x04004801);
+   CHECK_EQ(words[2], 0);
+   CHECK_EQ(words[3], 0);
+}
+
+/* The X8 RGBX/BGRX/XRGB/XBGR scanout formats have no shared-table entry, so
+ * the Gallium lookup must alias the matching A8 format. wlroots picks
+ * DRM_FORMAT_XRGB8888 for its primary output buffer.
+ */
+static void
+test_x8_formats(void)
+{
+   static const enum pipe_format formats[] = {
+      PIPE_FORMAT_B8G8R8X8_UNORM,
+      PIPE_FORMAT_R8G8B8X8_UNORM,
+      PIPE_FORMAT_X8R8G8B8_UNORM,
+      PIPE_FORMAT_X8B8G8R8_UNORM,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+      const enum pipe_format format = formats[i];
+      const struct pvr_format *pvr_format = powervr_rogue_format(format);
+
+      CHECK(pvr_format != NULL);
+      if (!pvr_format)
+         continue;
+
+      CHECK(pvr_format->bind & PVR_BIND_RENDER_TARGET);
+      CHECK(pvr_format->bind & PVR_BIND_SAMPLER_VIEW);
+      CHECK(powervr_format_is_renderable(format));
+      /* The unused X byte is not alpha: sampling returns ONE. */
+      CHECK(util_format_description(format)->swizzle[3] == PIPE_SWIZZLE_1);
+   }
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -629,6 +700,8 @@ int main(void)
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
+   test_point_sampler();
+   test_x8_formats();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

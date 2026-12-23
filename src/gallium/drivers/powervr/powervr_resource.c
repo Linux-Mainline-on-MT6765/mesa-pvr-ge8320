@@ -55,13 +55,14 @@ powervr_resource_layout(struct pipe_screen *pscreen,
    if (templat->width0 == 0 || templat->height0 == 0)
       return false;
 
-   /* Multisampled storage is a single-level 2D allocation addressed by the
-    * PBE/TPU with the sample count in the descriptor. Mipmapped, layered or
-    * 3D MSAA is not supported yet.
+   /* Multisampled storage is a single-level 2D or 2D-array allocation
+    * addressed by the PBE/TPU with the sample count in the descriptor.
+    * Mipmapped or 3D MSAA is not supported.
     */
    if (templat->nr_samples > 1 &&
-       (templat->target != PIPE_TEXTURE_2D || templat->last_level != 0 ||
-        templat->depth0 != 1 || templat->array_size != 1))
+       ((templat->target != PIPE_TEXTURE_2D &&
+         templat->target != PIPE_TEXTURE_2D_ARRAY) ||
+        templat->last_level != 0 || templat->depth0 != 1))
       return false;
 
    if (templat->target != PIPE_TEXTURE_2D &&
