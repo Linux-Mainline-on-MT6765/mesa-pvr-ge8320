@@ -18,16 +18,40 @@
 #include "winsys/pvr_drm.h"
 
 #include "powervr_pool.h"
+#include "powervr_screen.h"
 
 struct powervr_context;
 struct powervr_dataset;
 struct powervr_query;
 struct powervr_framebuffer_state;
 struct powervr_variant;
+struct hash_table;
 
 struct powervr_batch_bo_ref {
    struct pvr_drm_bo *bo;
    bool write;
+};
+
+#define POWERVR_BATCH_INLINE_REFS 8
+
+/* Fast dedup for the ordered reference lists: last hit, a small inline array,
+ * then a lazily allocated pointer hash table. A miss caused by allocation
+ * failure only means an extra reference is appended, never a dropped hazard.
+ */
+struct powervr_batch_ref_entry {
+   void *key;
+   uintptr_t index;
+};
+
+struct powervr_batch_ref_set {
+   void *last;
+   uintptr_t last_index;
+
+   unsigned num_inline;
+   struct powervr_batch_ref_entry inline_refs[POWERVR_BATCH_INLINE_REFS];
+
+   struct hash_table *table;
+   uintptr_t next_index;
 };
 
 struct powervr_batch {
@@ -50,12 +74,14 @@ struct powervr_batch {
    /* Backing BOs for hazard tracking. */
    struct util_dynarray bos;
 
+   /* Dedup state for resources/bos, indexed like their ordered arrays. */
+   struct powervr_batch_ref_set resource_set;
+   struct powervr_batch_ref_set bo_set;
+
    struct pipe_fence_handle *fence;
    struct list_head link;
 
    bool has_clear;
-   bool has_depth_clear;
-   bool has_stencil_clear;
    bool has_draws;
    /* Geometry that writes color, as opposed to a depth/stencil-only clear
     * draw. Controls the PBE z-only render bit independently of draws.
@@ -75,12 +101,6 @@ struct powervr_batch {
    uint32_t rt_store_mask;
    uint32_t rt_load_mask;
    uint32_t clear_color[4];
-   uint32_t clear_depth;
-   uint32_t clear_stencil;
-
-   /* Scissor of the pending clear, if it is smaller than the target. */
-   struct pipe_scissor_state clear_scissor;
-   bool has_clear_scissor;
 
    /* ISP scissor table rows (two dwords each), indexed by the scindex of
     * the PPP record that references them.
@@ -89,14 +109,10 @@ struct powervr_batch {
 
    uint32_t max_shared_regs;
 
-   /* EOT cache slots referenced by this batch's pixel-event PDS, pinned
-    * until the batch completes.
+   /* USC cache slots referenced by this batch, pinned until the batch
+    * completes. One bit per slot of the shared cache.
     */
-   uint32_t eot_cache_slots;
-   /* Background USC cache slots referenced by this batch, pinned until the
-    * batch completes.
-    */
-   uint32_t bg_cache_slots;
+   uint32_t usc_cache_slots;
 
    /* Visibility counter slot used by this batch, UINT32_MAX when no
     * occlusion query is active. The slot is owned by vis_query until the
@@ -111,6 +127,11 @@ void powervr_batch_destroy(struct powervr_batch *batch);
 
 bool powervr_batch_add_upload(struct powervr_batch *batch,
                               const struct powervr_pool_alloc *alloc);
+/* Init/release the upload, resource and BO reference lists. Shared with the
+ * transient CDM batch so descriptor emitters use the same ownership rules.
+ */
+void powervr_batch_refs_init(struct powervr_batch *batch);
+void powervr_batch_refs_fini(struct powervr_batch *batch);
 bool powervr_batch_add_resource(struct powervr_batch *batch,
                                 struct pipe_resource *res);
 bool powervr_batch_add_variant(struct powervr_batch *batch,
@@ -164,22 +185,68 @@ struct powervr_pds_raw {
    void *map;
 
    uint32_t data_offset;
-   uint32_t data_size;
+   /* Hardware-visible section sizes are dwords. */
+   uint32_t data_dwords;
    uint32_t code_offset;
-   uint32_t code_size;
+   uint32_t code_dwords;
+   /* Total bytes of the underlying pool allocation. */
+   uint32_t total_bytes;
 };
+
+/* Section layout of a raw PDS upload. The inputs are byte sizes; the
+ * hardware fields are derived in dwords.
+ */
+struct powervr_pds_raw_layout {
+   /* Byte offset where the code section starts and total allocation size. */
+   uint32_t code_start;
+   uint32_t total_bytes;
+   /* Dword counts carried in the VDM/PPP records. */
+   uint32_t data_dwords;
+   uint32_t code_dwords;
+};
+
+bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
+                            struct powervr_pds_raw_layout *layout);
+
+/* Dwords of accumulated color stored by the background clear program. */
+uint32_t powervr_clear_color_dwords(enum pipe_format format);
 
 bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
                                   const uint32_t *data,
-                                  uint32_t data_dwords,
+                                  uint32_t data_size,
                                   const uint32_t *code,
-                                  uint32_t code_dwords,
+                                  uint32_t code_size,
                                   struct powervr_pds_raw *raw_out);
 
-void powervr_eot_cache_init(struct powervr_screen *screen);
-void powervr_eot_cache_fini(struct powervr_screen *screen);
+void powervr_usc_cache_init(struct powervr_screen *screen);
+void powervr_usc_cache_fini(struct powervr_screen *screen);
 
-void powervr_bg_cache_init(struct powervr_screen *screen);
-void powervr_bg_cache_fini(struct powervr_screen *screen);
+/* Immutable PDS templates shared by the whole screen; see powervr_screen.h
+ * for the cache shape. A shape is built outside the lock and rechecked
+ * before publishing.
+ */
+pdsc_program *
+powervr_pds_template_get(struct powervr_screen *screen,
+                         enum powervr_pds_template_kind kind,
+                         unsigned shape);
+
+/* Upload a copy of a template's linked data/code into the batch's PDS pool.
+ * The returned program is the immutable template to patch the copy with.
+ */
+bool powervr_batch_pds_template(struct powervr_batch *batch,
+                                enum powervr_pds_template_kind kind,
+                                unsigned shape,
+                                uint32_t code_offset,
+                                struct powervr_pds_upload *upload_out,
+                                pdsc_program **program_out);
+
+/* Cache policy, exported for the host tests: find an exact (space, key) entry
+ * and choose an eviction victim. Both return POWERVR_USC_CACHE_SLOTS when the
+ * lookup misses or every slot is pinned.
+ */
+unsigned powervr_usc_cache_find(const struct powervr_usc_cache *cache,
+                                enum powervr_usc_cache_space space,
+                                uint64_t key);
+unsigned powervr_usc_cache_victim(const struct powervr_usc_cache *cache);
 
 #endif /* POWERVR_BATCH_H */

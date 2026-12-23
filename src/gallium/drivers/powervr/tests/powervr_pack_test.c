@@ -12,7 +12,11 @@
 #include <string.h>
 
 #include "util/macros.h"
+#include "util/os_time.h"
+#include "util/ralloc.h"
 #include "util/u_math.h"
+
+#include "drm-uapi/dma-buf.h"
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
@@ -25,17 +29,31 @@
 #include "csbgen/rogue/kmd_stream.h"
 #include "csbgen/rogue/pbestate.h"
 #include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/texstate.h"
 #include "csbgen/rogue/vdm.h"
 
 #include "common/pvr_rogue_format.h"
 #include "util/format/u_format.h"
 
 #include "powervr_batch.h"
+#include "powervr_context.h"
+#include "powervr_compute.h"
+#include "powervr_fb.h"
+#include "powervr_fence.h"
 #include "powervr_format.h"
 #include "powervr_layout.h"
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
+#include "powervr_transfer.h"
 #include "powervr_vdm.h"
+#include "powervr_vs_pds.h"
+
+#include "pdsc/pdsc.h"
+#include "pdsc/pdsc_internal.h"
+#include "pdsc/pdsc_isa.h"
+#include "pdsc/pdsc_precomp_programs.h"
+#include "pds/pvr_pds.h"
+#include "pdsc/programs/pdsc_kick_usc.h"
 
 static unsigned failures;
 
@@ -595,8 +613,8 @@ test_layout(void)
    /* RGBA8 7x5 with a full mip chain: the twiddled base is 8x8 and each level
     * follows the previous one: 256 + 64 + 16 + 4 = 340 bytes.
     */
-   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 3,
-                       true, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             3, true, 4096, 1));
    CHECK_EQ(layout.levels, 4);
    CHECK_EQ(layout.level[0].offset, 0);
    CHECK_EQ(layout.level[1].offset, 256);
@@ -613,22 +631,22 @@ test_layout(void)
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 0, 2), 16);
 
    /* A cube face holds a full chain and faces are page aligned. */
-   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6, 3,
-                       true, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6,
+                             3, true, 4096, 1));
    CHECK_EQ(layout.total_size, 6 * 4096);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 1, 0, 0, 0), 4096);
 
    /* Linear 2D keeps the logical extent with a 64-byte aligned pitch. */
-   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 0,
-                       false, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, false, 4096, 1));
    CHECK_EQ(layout.levels, 1);
    CHECK_EQ(layout.level[0].pitch, 64);
    CHECK_EQ(layout.total_size, 64 * 5);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 3, 2), 2 * 64 + 12);
 
    /* ETC2 RGB8 is 8 bytes per 4x4 block. */
-   powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 16, 8, 1, 1, 0,
-                       true, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 16, 8, 1, 1, 0,
+                             true, 4096, 1));
    CHECK_EQ(layout.block_w, 4);
    CHECK_EQ(layout.block_h, 4);
    CHECK_EQ(layout.block_bytes, 8);
@@ -683,6 +701,571 @@ test_x8_formats(void)
    }
 }
 
+/* PDS section sizes cross the API in bytes and reach the hardware in
+ * dwords. The sentinel values differ by 4x when the units are mixed up.
+ */
+static void
+test_pds_size_units(void)
+{
+   struct powervr_pds_raw_layout layout;
+
+   CHECK(powervr_pds_raw_layout(20, 12, &layout));
+   /* 20 bytes align to 32 bytes, 8 dwords; 20 dwords would be 80 bytes. */
+   CHECK_EQ(layout.code_start, 32);
+   CHECK_EQ(layout.data_dwords, 8);
+   CHECK_EQ(layout.code_dwords, 3);
+   CHECK_EQ(layout.total_bytes, 32 + 16);
+
+   CHECK(powervr_pds_raw_layout(16, 8, &layout));
+   CHECK_EQ(layout.code_start, 16);
+   CHECK_EQ(layout.data_dwords, 4);
+   CHECK_EQ(layout.code_dwords, 2);
+   CHECK_EQ(layout.total_bytes, 16 + 16);
+
+   CHECK(!powervr_pds_raw_layout(0, 0, &layout));
+}
+
+/* The background clear uploads one dword per four accumulator bytes and
+ * never less than one dword.
+ */
+static void
+test_clear_upload_size(void)
+{
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8G8B8A8_UNORM), 1);
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R16G16B16A16_FLOAT), 2);
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R32G32B32A32_FLOAT), 4);
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8_UNORM), 1);
+}
+
+/* DRM_FORMAT_BGRA8888 maps to A8R8G8B8_UNORM. The shared Rogue table has no
+ * entry for it, so the Gallium driver supplies one; the TPU and PBE only
+ * encode component sizes and the channel order stays in the format swizzle.
+ */
+static void
+test_a8r8g8b8_format(void)
+{
+   const enum pipe_format format = PIPE_FORMAT_A8R8G8B8_UNORM;
+   const struct util_format_description *desc = util_format_description(format);
+   const struct pvr_format *pvr_format = powervr_rogue_format(format);
+
+   CHECK(pvr_format != NULL);
+   if (!pvr_format)
+      return;
+
+   CHECK(pvr_format->bind & PVR_BIND_SAMPLER_VIEW);
+   CHECK(pvr_format->bind & PVR_BIND_RENDER_TARGET);
+   CHECK(powervr_format_is_renderable(format));
+
+   /* U8U8U8U8 TPU. Memory order is [A,R,G,B], so the logical RGBA selectors
+    * are [Y,Z,W,X]; the USC packing already handles that and must not be
+    * rotated again.
+    */
+   CHECK_EQ(powervr_rogue_format_tex_format(format),
+            ROGUE_TEXSTATE_FORMAT_U8U8U8U8);
+   CHECK_EQ(desc->swizzle[0], PIPE_SWIZZLE_Y);
+   CHECK_EQ(desc->swizzle[1], PIPE_SWIZZLE_Z);
+   CHECK_EQ(desc->swizzle[2], PIPE_SWIZZLE_W);
+   CHECK_EQ(desc->swizzle[3], PIPE_SWIZZLE_X);
+
+   /* The PBE packing follows the uniform 8-bit channel layout. */
+   CHECK_EQ(powervr_format_pbe_packmode(format),
+            ROGUE_PBESTATE_PACKMODE_U8U8U8U8);
+   CHECK_EQ(powervr_format_pbe_accum_format(format), PVR_PBE_ACCUM_FORMAT_U8);
+   CHECK_EQ(powervr_pbe_accum_dwords(format), 1);
+}
+
+/* The CDM context store/terminate/resume fields take 16-byte units, while
+ * the PDS data size is tracked in dwords. Dividing dwords by the byte unit
+ * truncates 4 DW to zero; the conversion must go through bytes.
+ */
+static void
+test_cdm_pds_data_units(void)
+{
+   CHECK_EQ(powervr_cdm_pds_data_units(0), 0);
+   CHECK_EQ(powervr_cdm_pds_data_units(1), 1);
+   CHECK_EQ(powervr_cdm_pds_data_units(4), 1);
+   CHECK_EQ(powervr_cdm_pds_data_units(5), 2);
+   CHECK_EQ(powervr_cdm_pds_data_units(8), 2);
+   CHECK_EQ(powervr_cdm_pds_data_units(16), 4);
+}
+
+/* The KMD stream header carries the main stream length (where the extended
+ * header starts), not the total submit size. On GE8320 with BRN49927 that is
+ * 36 main / 44 total bytes.
+ */
+static void
+test_cdm_fw_stream_lengths(const struct pvr_device_info *info)
+{
+   uint32_t main_len = 0, total_len = 0;
+
+   powervr_compute_fw_stream_lengths(info, &main_len, &total_len);
+   CHECK_EQ(main_len, 36);
+   CHECK_EQ(total_len, 44);
+
+   /* Without the extended header both lengths are the main stream. */
+   powervr_compute_fw_stream_lengths(&(struct pvr_device_info){ 0 },
+                                     &main_len, &total_len);
+   CHECK_EQ(main_len, 36);
+   CHECK_EQ(total_len, 36);
+}
+
+/* Finite Gallium timeouts are durations; the syncobj wait takes an absolute
+ * CLOCK_MONOTONIC deadline. Zero is a poll and infinite is the far future.
+ */
+static void
+test_fence_deadline(void)
+{
+   CHECK_EQ(powervr_fence_deadline(1234, 0), 0);
+   CHECK_EQ(powervr_fence_deadline(-5, 0), 0);
+
+   CHECK_EQ(powervr_fence_deadline(1000, 500), 1500);
+   CHECK_EQ(powervr_fence_deadline(0, 1), 1);
+
+   /* Saturation, never a wrap into the past. */
+   CHECK_EQ(powervr_fence_deadline(INT64_MAX - 10, 100), INT64_MAX);
+   CHECK_EQ(powervr_fence_deadline(INT64_MAX, 1), INT64_MAX);
+
+   CHECK_EQ(powervr_fence_deadline(42, OS_TIMEOUT_INFINITE), INT64_MAX);
+
+   /* A negative "now" is not a monotonic timestamp; clamp before adding. */
+   CHECK_EQ(powervr_fence_deadline(-100, 50), 50);
+}
+
+/* glDispatchComputeIndirect hands the CDM a device address of three dwords.
+ * The record must be aligned and fully inside the buffer before its VA is
+ * derived.
+ */
+static void
+test_indirect_args(void)
+{
+   struct pipe_resource buf = {
+      .target = PIPE_BUFFER,
+      .width0 = 32,
+   };
+   struct pipe_resource tex = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 32,
+   };
+
+   CHECK(!powervr_indirect_args_valid(NULL, 0));
+   CHECK(!powervr_indirect_args_valid(&tex, 0));
+
+   CHECK(powervr_indirect_args_valid(&buf, 0));
+   CHECK(powervr_indirect_args_valid(&buf, 20));  /* 20 + 12 == 32 */
+   CHECK(!powervr_indirect_args_valid(&buf, 24)); /* 24 + 12 > 32 */
+   CHECK(!powervr_indirect_args_valid(&buf, 2));  /* unaligned */
+   CHECK(!powervr_indirect_args_valid(&buf, UINT64_MAX));
+
+   buf.width0 = 11;
+   CHECK(!powervr_indirect_args_valid(&buf, 0));
+}
+
+/* Unified USC cache: two key spaces, one LRU, pins are never evicted. */
+static void
+test_usc_cache_policy(void)
+{
+   struct powervr_usc_cache c = { 0 };
+   const enum powervr_usc_cache_space bg = POWERVR_USC_CACHE_BG;
+   const enum powervr_usc_cache_space eot = POWERVR_USC_CACHE_EOT;
+   const uint64_t clear = BITFIELD64_BIT(63) | 2;
+   const uint64_t load = ((uint64_t)PIPE_FORMAT_R8G8B8A8_UNORM << 32) | 2;
+
+   CHECK_EQ(powervr_usc_cache_find(&c, bg, clear), POWERVR_USC_CACHE_SLOTS);
+   c.entries[0] = (struct powervr_usc_cache_entry){
+      .valid = true, .space = bg, .key = clear,
+   };
+   c.entries[1] = (struct powervr_usc_cache_entry){
+      .valid = true, .space = eot, .key = clear,
+   };
+   CHECK_EQ(powervr_usc_cache_find(&c, bg, clear), 0);
+   /* The same numeric key in the other space is a miss. */
+   CHECK_EQ(powervr_usc_cache_find(&c, eot, clear), 1);
+   /* Bit 63 separates clear from load. */
+   CHECK(clear != load);
+   CHECK_EQ(powervr_usc_cache_find(&c, bg, load), POWERVR_USC_CACHE_SLOTS);
+
+   for (unsigned i = 0; i < POWERVR_USC_CACHE_SLOTS; i++) {
+      c.entries[i] = (struct powervr_usc_cache_entry){
+         .valid = true, .key = i, .pins = 1, .last_used = i + 1,
+      };
+   }
+   /* Every slot is pinned: no victim, so the caller uses a private upload. */
+   CHECK_EQ(powervr_usc_cache_victim(&c), POWERVR_USC_CACHE_SLOTS);
+   /* A pinned oldest entry is skipped, not evicted. */
+   c.entries[0].pins = 0;
+   CHECK_EQ(powervr_usc_cache_victim(&c), 0);
+}
+
+/* Patching a copy never mutates the shared template. */
+static void
+test_pds_template_patch_isolation(void)
+{
+   pdsc_program *t = pdsc_precomp_kick_usc_variant(NULL, 0);
+   uint32_t a_map[16] = { 0 }, b_map[16] = { 0 }, again[16] = { 0 };
+   struct pdsc_doutu_src0 a = { .exe_off = 0x1000, .temps = 3 };
+   struct pdsc_doutu_src0 b = {
+      .exe_off = 0x2000, .temps = 5,
+      .sample_rate = PDSC_DOUTU_SAMPLE_RATE_FULL,
+   };
+
+   CHECK(t != NULL);
+   pdsc_patch_kick_usc(t, &a, a_map);
+   pdsc_patch_kick_usc(t, &b, b_map);
+   CHECK(memcmp(a_map, b_map, sizeof(a_map)) != 0);
+   pdsc_patch_kick_usc(t, &a, again);
+   CHECK(memcmp(a_map, again, sizeof(a_map)) == 0);
+   ralloc_free(t);
+}
+
+/* Consecutive identical scissor rows are reused; row 0 stays the default. */
+static void
+test_scissor_row_dedup(void)
+{
+   struct powervr_framebuffer_state fb = {
+      .base = { .width = 800, .height = 600 },
+   };
+   struct powervr_batch batch = { .fb = &fb };
+   const struct pipe_scissor_state full = { .maxx = 800, .maxy = 600 };
+   const struct pipe_scissor_state a = {
+      .minx = 10, .miny = 20, .maxx = 110, .maxy = 120,
+   };
+   const struct pipe_scissor_state b = { .maxx = 50, .maxy = 50 };
+   const size_t row = 2 * sizeof(uint32_t);
+
+   util_dynarray_init(&batch.scissor_rows, NULL);
+
+   /* Row 0 is preserved even when the first box already equals it. */
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &full), 0);
+   CHECK_EQ(batch.scissor_rows.size, row);
+
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &a), 1);
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &a), 1);
+   CHECK_EQ(batch.scissor_rows.size, 2 * row);
+
+   /* A changed row is emitted; going back is a new row. */
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &b), 2);
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &a), 3);
+   CHECK_EQ(batch.scissor_rows.size, 4 * row);
+
+   util_dynarray_fini(&batch.scissor_rows);
+}
+
+
+static struct powervr_vs_pds_key
+vs_pds_key(void)
+{
+   struct powervr_vs_pds_key key = { 0 };
+
+   key.vs_serial = 7;
+   key.dev_info = 0x1234;
+   key.usc_task_control = 0xabcd;
+   key.flags = 3;
+   key.temps = 5;
+   key.shareds = 6;
+   key.vtxins = 2;
+   key.vtxouts = 4;
+   key.dma_count = 2;
+   key.vertex_id_register = 1;
+   key.instance_id_register = 2;
+   key.base_instance_register = 3;
+   key.base_vertex_register = 4;
+   key.dma[0] = (struct powervr_vs_pds_dma){
+      .offset = 8,
+      .stride = 16,
+      .size_in_dwords = 1,
+      .attrib_size_in_bytes = 4,
+      .destination = 10,
+      .binding_index = 0,
+      .divisor = 1,
+   };
+   key.dma[1] = (struct powervr_vs_pds_dma){
+      .offset = 12,
+      .stride = 24,
+      .flags = 1,
+      .size_in_dwords = 2,
+      .attrib_size_in_bytes = 8,
+      .destination = 11,
+      .binding_index = 1,
+      .divisor = 3,
+   };
+
+   return key;
+}
+
+/* One changed generator input must change the key: a false hit would reuse
+ * code built for another layout.
+ */
+static void
+test_vs_pds_key(void)
+{
+   const struct powervr_vs_pds_key base = vs_pds_key();
+   struct powervr_vs_pds_key a = base, b = base;
+
+   CHECK(powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[0].divisor = 2;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[1].offset = 13;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[1].stride = 32;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[1].binding_index = 0;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.usc_task_control++;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma_count = 1;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+}
+
+static void
+test_vs_pds_cache(void)
+{
+   struct powervr_vs_pds_cache cache = { 0 };
+   uint32_t code[2] = { 0x11111111, 0x22222222 };
+   uint32_t data[3] = { 0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc };
+   struct powervr_vs_pds_recipe_entry entry = {
+      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
+      .const_offset = 1,
+      .u.literal = 0x12345678,
+   };
+   struct powervr_vs_pds_key key = vs_pds_key();
+
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) == NULL);
+
+   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
+                                      &entry, 1) != NULL);
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) != NULL);
+
+   /* Too many entries or an empty section is not cached. */
+   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
+                                      &entry,
+                                      POWERVR_VS_PDS_MAX_RECIPE_ENTRIES + 1) ==
+         NULL);
+   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 0, 2, 5, code, data,
+                                      &entry, 1) == NULL);
+
+   /* Fill every slot, then one more: the least recently used key is evicted
+    * and the rest still hit.
+    */
+   for (unsigned i = 0; i < POWERVR_VS_PDS_CACHE_ENTRIES; i++) {
+      key.dma[0].divisor = 100 + i;
+      CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
+                                         &entry, 1) != NULL);
+   }
+
+   /* The original entry was the least recently used one. */
+   key.dma[0].divisor = 0;
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) == NULL);
+   key.dma[0].divisor = 100;
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) != NULL);
+
+   powervr_vs_pds_cache_fini(&cache);
+}
+
+/* Every offset is validated in release builds: a bad recipe must not write
+ * past the uploaded data section.
+ */
+static void
+test_vs_pds_patch(void)
+{
+   uint32_t data[8] = { 0 };
+   pvr_dev_addr_t vb[2] = { PVR_DEV_ADDR(0x1000), PVR_DEV_ADDR(0x2000) };
+   struct powervr_vs_pds_recipe_entry entries[8];
+   unsigned n = 0;
+   uint64_t doutu = 0;
+
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
+      .const_offset = 0,
+      .u.literal = 0xdeadbeef,
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_BASE_INSTANCE,
+      .const_offset = 1,
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS,
+      .const_offset = 2,
+      .u.attrib = { .offset = 4, .binding_index = 1 },
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_STRIDE,
+      .const_offset = 4,
+      .u.stride = 32,
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS,
+      .const_offset = 6,
+      .u.doutu_control = 1,
+   };
+
+   CHECK(powervr_vs_pds_patch(data, 8, entries, n, vb, 2, 9, 0, 0x4000));
+   CHECK_EQ(data[0], 0xdeadbeef);
+   CHECK_EQ(data[1], 9);
+   CHECK_EQ(data[2], 0x2004);
+   CHECK_EQ(data[3], 0);
+   pvr_set_usc_execution_address64(&doutu, 0x4000);
+   CHECK_EQ(data[6], (uint32_t)(doutu | 1));
+   CHECK_EQ(data[7], (uint32_t)((doutu | 1) >> 32));
+
+   /* 32-bit write past the end. */
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
+      .const_offset = 8,
+      .u.literal = 1,
+   };
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   /* 64-bit write that would cross the end. */
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS,
+      .const_offset = 7,
+   };
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   entries[0].const_offset = 6;
+   CHECK(powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   /* 32-bit base vertex at the same offset only touches one dword. */
+   data[7] = 0x55;
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_BASE_VERTEX,
+      .const_offset = 7,
+      .u.literal = 0,
+   };
+   CHECK(powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 1, 0));
+   CHECK_EQ(data[7], 1);
+
+   /* Binding index outside the bound vertex buffer set. */
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS,
+      .const_offset = 0,
+      .u.attrib = { .offset = 0, .binding_index = 2 },
+   };
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+
+   /* Unknown entry kind. */
+   entries[0].kind = 0;
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+}
+
+
+/* Dirty groups are a shadow for the fast draw path: a change invalidates the
+ * pinned variant, a shader change fans out, and only a successful draw
+ * commits the shadow.
+ */
+static void
+test_dirty_groups(void)
+{
+   struct powervr_context ctx = { 0 };
+
+   CHECK_EQ(ctx.dirty, 0);
+
+   powervr_dirty_shader_changed(&ctx);
+   CHECK((POWERVR_DIRTY_SHADER_FANOUT & ~ctx.dirty) == 0);
+   CHECK(ctx.dirty & POWERVR_DIRTY_VS_KEY);
+   CHECK(ctx.dirty & POWERVR_DIRTY_FS_KEY);
+   CHECK(ctx.dirty & POWERVR_DIRTY_FS_META);
+
+   /* Re-binding vertex buffers alone only repatches addresses: the variant
+    * inputs are unchanged.
+    */
+   ctx.dirty = 0;
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VERTEX_FETCH);
+   CHECK((ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK) == 0);
+
+   /* A variant input does invalidate the fast path. */
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VS_KEY);
+   CHECK(ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK);
+
+   /* A complete draw commits every group; a failure rolls all of them back
+    * because a partial emission cannot prove what was consumed.
+    */
+   powervr_dirty_commit(&ctx);
+   CHECK_EQ(ctx.dirty, 0);
+   powervr_dirty_rollback(&ctx);
+   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
+
+   /* A new batch starts from the full mask. */
+   powervr_dirty_commit(&ctx);
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
+   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
+}
+
+/* External backing uses the real row pitch and storage rows; the layout is
+ * the single source of mip/layer geometry.
+ */
+static void
+test_layout_external_pitch(void)
+{
+   struct powervr_layout layout;
+
+   /* RGBA8 7x5 with an externally supplied pitch of 128 bytes. */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, false, 4096, 1));
+   CHECK_EQ(powervr_layout_pitch(&layout, 0), 64);
+   CHECK(powervr_layout_set_linear_2d_pitch(&layout, 128, 5));
+   CHECK_EQ(layout.total_size, 640);
+   /* First row at offset 0x1180, pixel (3,2) at 0x128c: 0x1180 + 2*128 + 12. */
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 3, 2), 268);
+   CHECK_EQ(0x1180 + powervr_layout_element_offset(&layout, 0, 0, 0, 3, 2),
+            0x128c);
+
+   /* Too small for the logical row, no storage rows, and a twiddled layout
+    * cannot be externally strided.
+    */
+   CHECK(!powervr_layout_set_linear_2d_pitch(&layout, 24, 5));
+   CHECK(!powervr_layout_set_linear_2d_pitch(&layout, 128, 0));
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, true, 4096, 1));
+   CHECK(!powervr_layout_set_linear_2d_pitch(&layout, 128, 5));
+
+   /* The twiddled reporting pitch is the packed row width, not a CPU stride. */
+   CHECK_EQ(powervr_layout_pitch(&layout, 0), 8 * 4);
+
+   /* ZLS padding: 32x32 tiles and the sample multiplier are part of the
+    * storage span.
+    */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_Z16_UNORM, 20, 5, 1, 1, 0,
+                             false, 4096, 4));
+   CHECK(powervr_layout_set_linear_2d_pitch(&layout, 64, 32));
+   CHECK_EQ(layout.total_size, 64 * 32 * 4);
+
+   /* Invalid mip count and unrepresentable extents are rejected, never
+    * clamped to the last level.
+    */
+   CHECK(!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                              PIPE_MAX_TEXTURE_LEVELS, true, 4096, 1));
+   CHECK(!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, UINT32_MAX,
+                              5, 1, 1, 0, true, 4096, 1));
+   /* Arrays need a real layer alignment. */
+   CHECK(!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 2,
+                              0, true, 0, 1));
+}
+
+/* READ and WRITE are independent DMA-BUF sync directions. */
+static void
+test_transfer_sync_flags(void)
+{
+   CHECK_EQ(powervr_transfer_sync_flags(0), 0);
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_READ), DMA_BUF_SYNC_READ);
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_WRITE), DMA_BUF_SYNC_WRITE);
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_READ | PIPE_MAP_WRITE),
+            DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE);
+   /* UNSYNCHRONIZED changes ordering, not the requested cache directions. */
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_READ |
+                                       PIPE_MAP_UNSYNCHRONIZED),
+            DMA_BUF_SYNC_READ);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -700,8 +1283,24 @@ int main(void)
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
+   test_layout_external_pitch();
+   test_transfer_sync_flags();
    test_point_sampler();
    test_x8_formats();
+   test_pds_size_units();
+   test_clear_upload_size();
+   test_a8r8g8b8_format();
+   test_cdm_pds_data_units();
+   test_cdm_fw_stream_lengths(&info);
+   test_fence_deadline();
+   test_indirect_args();
+   test_usc_cache_policy();
+   test_pds_template_patch_isolation();
+   test_scissor_row_dedup();
+   test_vs_pds_key();
+   test_vs_pds_cache();
+   test_vs_pds_patch();
+   test_dirty_groups();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

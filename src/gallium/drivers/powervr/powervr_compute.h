@@ -18,9 +18,11 @@
 
 struct pipe_context;
 struct pipe_grid_info;
+struct pipe_resource;
 struct powervr_context;
 struct powervr_compute_pending;
 struct powervr_screen;
+struct pvr_device_info;
 
 /* One shared-register A/B context state: the PDS store and resume programs
  * and the USC code they kick, referenced by the compute context's static
@@ -63,12 +65,41 @@ struct powervr_compute_ctx {
     * use by the GPU, so it is retained until teardown proves completion.
     */
    struct powervr_compute_pending *pending;
+
+   /* A completion wait failed permanently: the GPU state is unknown, so no
+    * further dispatch may be launched until teardown.
+    */
+   bool failed;
 };
+
+/* A PDS data section size is handled in dwords, while the CDM context store /
+ * terminate / resume fields take 16-byte units: convert through bytes and
+ * round up instead of dividing dwords by a byte unit.
+ */
+uint32_t powervr_cdm_pds_data_units(uint32_t data_dw);
+
+/* Byte lengths of the CDM firmware stream: main (before the extended header)
+ * and total submitted size.
+ */
+void powervr_compute_fw_stream_lengths(const struct pvr_device_info *dev_info,
+                                       uint32_t *main_len_out,
+                                       uint32_t *total_len_out);
+
+/* Validate a glDispatchComputeIndirect argument block: a buffer resource with
+ * a dword-aligned 12-byte record fully inside its range.
+ */
+bool powervr_indirect_args_valid(const struct pipe_resource *res,
+                                 uint64_t offset);
 
 bool powervr_compute_ctx_init(struct powervr_screen *screen,
                               struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_fini(struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_drain(struct powervr_context *ctx);
+/* Does any retained (failed-wait) compute submission touch bo with a
+ * conflicting access? */
+bool powervr_compute_ctx_accesses_bo(struct powervr_context *ctx,
+                                     struct pvr_drm_bo *bo,
+                                     bool write);
 
 void powervr_compute_init(struct pipe_context *pctx);
 void powervr_launch_grid(struct pipe_context *pctx,

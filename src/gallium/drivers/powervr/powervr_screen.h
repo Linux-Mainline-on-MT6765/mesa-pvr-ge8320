@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "pipe/p_screen.h"
+#include "util/list.h"
 #include "util/simple_mtx.h"
 
 #include "pco/pco.h"
@@ -16,47 +17,52 @@
 #include "powervr_pool.h"
 
 struct hash_table;
+struct powervr_batch;
 struct powervr_dataset;
 struct pvr_drm;
+struct pvr_drm_bo;
 struct pvr_drm_fl;
 struct pvr_drm_vma;
 struct renderonly;
+
+/* One accepted submission that wrote one or more canonical BOs. The record
+ * owns a completion fence reference and one BO reference per distinct written
+ * BO, so a publication cannot miss an accepted write that was exported later.
+ */
+struct powervr_writer_record {
+   struct list_head link;
+   struct pipe_fence_handle *fence;
+   unsigned count;
+   struct pvr_drm_bo *bo[];
+};
 
 /* Retired render target datasets kept for reuse. Datasets are pure GPU
  * metadata (mlist/region headers/vheap), independent of the attachments they
  * will be pointed at, so a dataset of identical dimensions is interchangeable.
  */
 
-/* Canonical EOT (end-of-tile) USC uploads. The program is a pure function of
- * the two immediate PBE state words, so identical programs are shared across
- * batches until the slot is evicted.
+/* Canonical USC programs shared by batches: the background clear/load
+ * programs and the end-of-tile (EOT) programs. Each family keeps its own key
+ * space, but they share one clock, one LRU and one pin accounting, so the
+ * policy lives in a single implementation.
+ *
+ * A BG clear key sets bit 63; a BG load key leaves it clear and encodes the
+ * source format, multisample variant and output dwords. An EOT key is the
+ * exact ordered pair of PBE state words for one emit. The space tag is
+ * compared with the key, so equal numeric keys in different families never
+ * alias.
  */
-#define POWERVR_EOT_CACHE_SLOTS 16
+#define POWERVR_USC_CACHE_SLOTS 32
 
-struct powervr_eot_cache_entry {
-   uint64_t key;
-   struct powervr_pool_alloc code;
-   uint32_t temps;
-   unsigned pins;
-   uint64_t last_used;
-   bool valid;
+enum powervr_usc_cache_space {
+   POWERVR_USC_CACHE_BG,
+   POWERVR_USC_CACHE_EOT,
+   POWERVR_USC_CACHE_SPACES,
 };
 
-struct powervr_eot_cache {
-   simple_mtx_t lock;
-   bool enabled;
-   uint64_t clock;
-   struct powervr_eot_cache_entry entries[POWERVR_EOT_CACHE_SLOTS];
-};
-
-/* Canonical background clear/load USC uploads. The program is a pure function
- * of the operation, the source format and the output dwords, so warmed
- * targets stop recompiling it on every submit.
- */
-#define POWERVR_BG_CACHE_SLOTS 16
-
-struct powervr_bg_cache_entry {
+struct powervr_usc_cache_entry {
    uint64_t key;
+   enum powervr_usc_cache_space space;
    struct powervr_pool_alloc code;
    uint32_t temps;
    uint32_t shareds;
@@ -67,12 +73,31 @@ struct powervr_bg_cache_entry {
    bool valid;
 };
 
-struct powervr_bg_cache {
+struct powervr_usc_cache {
    simple_mtx_t lock;
-   bool enabled;
+   /* The POWERVR_BG_CACHE / POWERVR_EOT_CACHE diagnostic switches. */
+   bool enabled[POWERVR_USC_CACHE_SPACES];
    uint64_t clock;
-   struct powervr_bg_cache_entry entries[POWERVR_BG_CACHE_SLOTS];
+   struct powervr_usc_cache_entry entries[POWERVR_USC_CACHE_SLOTS];
 };
+
+/* Immutable PDS templates. Each shape is compiled once and shared read-only:
+ * a patch always targets a fresh per-batch upload, never the template. They
+ * are published under the screen's program lock.
+ */
+enum powervr_pds_template_kind {
+   POWERVR_PDS_TEMPLATE_KICK,
+   POWERVR_PDS_TEMPLATE_PIXEL_EVENT,
+   POWERVR_PDS_TEMPLATE_TEXTURE_UNIFORM,
+   POWERVR_PDS_TEMPLATE_DESCRIPTOR,
+   POWERVR_PDS_TEMPLATE_COEFF,
+   POWERVR_PDS_TEMPLATE_KINDS,
+};
+
+/* Coefficient programs are keyed by iteration count; the driver's array is
+ * bounded by PVR_MAXIMUM_ITERATIONS (128).
+ */
+#define POWERVR_PDS_TEMPLATE_SHAPES 129
 
 struct powervr_screen {
    struct pipe_screen base;
@@ -107,11 +132,14 @@ struct powervr_screen {
    struct hash_table *programs;
 
 
-   /* Shared EOT USC programs, pinned while a batch can still execute them. */
-   struct powervr_eot_cache eot_cache;
+   /* Shared USC programs, pinned while a batch can still execute them. */
+   struct powervr_usc_cache usc_cache;
 
-   /* Shared background clear/load USC programs, pinned the same way. */
-   struct powervr_bg_cache bg_cache;
+   /* Immutable PDS program templates, shared read-only across batches and
+    * published under program_lock.
+    */
+   pdsc_program *
+      pds_templates[POWERVR_PDS_TEMPLATE_KINDS][POWERVR_PDS_TEMPLATE_SHAPES];
 
    /* Submission timeline. One sync object carries every render submit as a
     * monotonic point, so consecutive submissions chain on the GPU instead of
@@ -123,10 +151,43 @@ struct powervr_screen {
    uint64_t timeline_next;
    bool async_chain_enabled;
 
+   /* Accepted writers, protected by writer_lock. Lock order is writer ->
+    * timeline; no cleanup or reap runs inside either lock.
+    */
+   simple_mtx_t writer_lock;
+   struct list_head writers;
+
    uint32_t max_render_size;
 };
 
 bool powervr_global_fl_init(struct powervr_screen *screen);
+
+/* Create a writer record for an accepted submission. Must be called before the
+ * submit ioctl; returns NULL when the batch has no write entries (or on
+ * allocation failure, which the caller rejects). The record takes its own BO
+ * and fence references.
+ */
+struct powervr_writer_record *
+powervr_writer_record_create(struct powervr_screen *screen,
+                             struct powervr_batch *batch,
+                             struct pipe_fence_handle *fence);
+void powervr_writer_record_destroy(struct powervr_screen *screen,
+                                   struct powervr_writer_record *record);
+/* Insert under the caller-held writer_lock, after the submit is accepted. */
+void powervr_writer_record_insert(struct powervr_screen *screen,
+                                  struct powervr_writer_record *record);
+
+/* Publish every accepted writer of bo to its dma-buf implicit fence. On
+ * failure the records and owners stay pinned and false is returned.
+ */
+bool powervr_publish_bo_writers(struct powervr_screen *screen,
+                                struct pvr_drm_bo *bo);
+
+/* Drop records whose completion fence is already signalled. */
+void powervr_writer_records_prune(struct powervr_screen *screen);
+
+/* Checked teardown: wait for every record, keep unprovable ones pinned. */
+void powervr_writer_records_fini(struct powervr_screen *screen);
 
 static inline struct powervr_screen *
 powervr_screen(struct pipe_screen *pscreen)

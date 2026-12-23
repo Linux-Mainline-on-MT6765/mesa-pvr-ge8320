@@ -44,6 +44,11 @@ pvr_rogue_build_shader_from_lowered_nir(pco_ctx *ctx,
    pco_postprocess_nir(ctx, nir, data);
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
+   if (!shader) {
+      ralloc_free(nir);
+      return NULL;
+   }
+
    ralloc_steal(shader, nir);
    pco_process_ir(ctx, shader);
    pco_encode_ir(ctx, shader);
@@ -67,16 +72,6 @@ pvr_rogue_build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    return pvr_rogue_build_shader_from_lowered_nir(ctx, nir, data);
-}
-
-bool pvr_rogue_uscgen_eot(pco_ctx *ctx,
-                         uint32_t state0,
-                         uint32_t state1,
-                         struct pvr_rogue_usc_binary *const binary_out)
-{
-   const uint32_t state_words[2] = { state0, state1 };
-
-   return pvr_rogue_uscgen_eot_multi(ctx, state_words, 1, binary_out);
 }
 
 /* End-of-tile program for up to four live PBE emits. Each emit consumes two

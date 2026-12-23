@@ -641,8 +641,8 @@ powervr_setup_cs_shmem(pco_data *data, nir_shader *nir)
       data->common.shareds += 2;
    } else {
       data->cs.shmem.start = data->common.coeffs;
-      /* Dword granularity. */
-      data->cs.shmem.count >>= 2;
+      /* Dword granularity: a non-word byte size still occupies a dword. */
+      data->cs.shmem.count = DIV_ROUND_UP(data->cs.shmem.count, 4);
       data->common.coeffs += data->cs.shmem.count;
    }
 }
@@ -712,26 +712,6 @@ powervr_desc_set_image_init(pco_data *data)
    set->binding_count = POWERVR_IMAGE_BINDING_COUNT;
    set->bindings =
       rzalloc_array(NULL, pco_binding_data, set->binding_count);
-}
-
-static bool
-powervr_usc_upload(struct powervr_screen *screen,
-                   const void *code,
-                   unsigned size_B,
-                   struct powervr_pool_alloc *alloc_out)
-{
-   /* The USC prefetches the next instruction; keep a mapped 32-byte tail. */
-   const unsigned tail = 32;
-   struct powervr_pool_alloc alloc;
-
-   if (!powervr_pool_alloc(&screen->usc_pool, size_B + tail, 64, &alloc))
-      return false;
-
-   memcpy(alloc.map, code, size_B);
-   memset((uint8_t *)alloc.map + size_B, 0, tail);
-
-   *alloc_out = alloc;
-   return true;
 }
 
 struct powervr_variant *
@@ -959,6 +939,15 @@ powervr_program_compile(struct powervr_context *ctx,
    variant->fs_data = fs_data;
    variant->cs_data = cs_data;
 
+   /* xfb_info is allocated outside any ralloc tree. Hand it to the variant
+    * so it is released exactly once, on every later error path and on
+    * destroy, instead of leaking from the local data copies.
+    */
+   if (vs_data.vs.xfb_info) {
+      ralloc_steal(variant, vs_data.vs.xfb_info);
+      vs_data.vs.xfb_info = NULL;
+   }
+
    if (fs_nir) {
       uint64_t outputs_written = fs_nir->info.outputs_written;
 
@@ -983,28 +972,28 @@ powervr_program_compile(struct powervr_context *ctx,
 
    if (vs_pco) {
       variant->vs_entry = vs_data.common.entry_offset;
-      if (!powervr_usc_upload(screen,
-                              pco_shader_binary_data(vs_pco),
-                              pco_shader_binary_size(vs_pco),
-                              &variant->vs_usc))
+      if (!powervr_pool_upload_usc(&screen->usc_pool,
+                                   pco_shader_binary_data(vs_pco),
+                                   pco_shader_binary_size(vs_pco),
+                                   &variant->vs_usc))
          goto err_variant;
    }
 
    if (fs_pco) {
       variant->fs_entry = fs_data.common.entry_offset;
-      if (!powervr_usc_upload(screen,
-                              pco_shader_binary_data(fs_pco),
-                              pco_shader_binary_size(fs_pco),
-                              &variant->fs_usc))
+      if (!powervr_pool_upload_usc(&screen->usc_pool,
+                                   pco_shader_binary_data(fs_pco),
+                                   pco_shader_binary_size(fs_pco),
+                                   &variant->fs_usc))
          goto err_vs_usc;
    }
 
    if (cs_pco) {
       variant->cs_entry = cs_data.common.entry_offset;
-      if (!powervr_usc_upload(screen,
-                              pco_shader_binary_data(cs_pco),
-                              pco_shader_binary_size(cs_pco),
-                              &variant->cs_usc))
+      if (!powervr_pool_upload_usc(&screen->usc_pool,
+                                   pco_shader_binary_data(cs_pco),
+                                   pco_shader_binary_size(cs_pco),
+                                   &variant->cs_usc))
          goto err_fs_usc;
    }
 
@@ -1018,10 +1007,12 @@ powervr_program_compile(struct powervr_context *ctx,
    return variant;
 
 err_fs_usc:
-   powervr_pool_alloc_unref(&variant->fs_usc);
+   if (variant->fs_usc.block)
+      powervr_pool_alloc_unref(&variant->fs_usc);
 
 err_vs_usc:
-   powervr_pool_alloc_unref(&variant->vs_usc);
+   if (variant->vs_usc.block)
+      powervr_pool_alloc_unref(&variant->vs_usc);
 
 err_variant:
    ralloc_free(variant);
@@ -1039,6 +1030,7 @@ err_nir:
    powervr_release_desc_sets(&vs_data);
    powervr_release_desc_sets(&fs_data);
    powervr_release_desc_sets(&cs_data);
+   ralloc_free(vs_data.vs.xfb_info);
    ralloc_free(cs_nir);
    ralloc_free(fs_nir);
    ralloc_free(vs_nir);
