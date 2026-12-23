@@ -121,6 +121,7 @@ build() {
 		-Db_ndebug=true \
 		-Db_lto=true \
 		-Db_lto_mode=thin \
+		-Dallow-broken-lto=true \
 		-Dc_args=-mcpu=cortex-a53 \
 		-Dcpp_args=-mcpu=cortex-a53
 
