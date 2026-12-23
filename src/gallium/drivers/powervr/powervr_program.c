@@ -22,6 +22,7 @@
 #include "common/pvr_iface.h"
 #include "common/pvr_limits.h"
 #include "hwdef/rogue_hw_defs.h"
+#include "hwdef/rogue_hw_utils.h"
 
 #include "powervr_context.h"
 #include "powervr_disk_cache.h"
@@ -733,7 +734,7 @@ static bool
 powervr_skip_filtered(void *opaque, struct pco_tex_ref image,
                       struct pco_tex_ref sampler, unsigned fixup)
 {
-   const struct powervr_shader_state *fs = opaque;
+   const struct powervr_shader_state *shader = opaque;
 
    /* The proof is of this exact descriptor pair, regardless of which
     * filtered opcode uses it. No other fixup is covered by this bit.
@@ -743,7 +744,40 @@ powervr_skip_filtered(void *opaque, struct pco_tex_ref image,
           image.binding < POWERVR_MAX_TEXTURE_UNITS &&
           sampler.binding == POWERVR_MAX_TEXTURE_UNITS + image.binding &&
           image.element == 0 && sampler.element == 0 &&
-          (fs->filtered_units & BITFIELD_BIT(image.binding));
+          (shader->filtered_units & BITFIELD_BIT(image.binding));
+}
+
+static unsigned
+powervr_private_shared_limit(struct powervr_screen *screen,
+                             mesa_shader_stage stage,
+                             const pco_common_data *common)
+{
+   if (stage == MESA_SHADER_VERTEX)
+      return ROGUE_MAX_VERTEX_SHARED_REGISTERS;
+   if (stage == MESA_SHADER_FRAGMENT)
+      return ROGUE_MAX_PIXEL_SHARED_REGISTERS;
+
+   const struct pvr_device_runtime_info *runtime = pvr_drm_runtime(screen->drm);
+   const unsigned local = runtime->cdm_max_local_mem_size_regs;
+   const unsigned available = local - MIN2(local, common->coeffs);
+   return MIN2(available, rogue_max_compute_shared_registers(pvr_drm_info(screen->drm)));
+}
+
+static bool
+powervr_uses_scratch(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               if (op == nir_intrinsic_load_scratch || op == nir_intrinsic_store_scratch)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
 }
 
 struct powervr_artifact *
@@ -829,10 +863,21 @@ powervr_compile_artifact(struct powervr_screen *screen,
    for (unsigned i = 0; i < 3; i++) {
       if (!nir[i])
          continue;
+      pco_common_data *common = &a->data[i].common;
+      /* The optional PCO preamble is not kicked by the native descriptor ABI. */
+      const unsigned limit = common->uses.preamble ? 0 :
+         powervr_private_shared_limit(screen, nir[i]->info.stage, common);
+      if (common->scratch && !powervr_uses_scratch(nir[i]))
+         common->scratch = 0;
+      if (common->scratch) {
+         if (common->shareds > limit || limit - common->shareds < 3)
+            goto fail;
+         common->scratch_info = (pco_range){ .start = common->shareds, .count = 3 };
+         common->shareds += 3;
+      }
       pco_shader *pco = pco_trans_nir(screen->pco, nir[i], &a->data[i], a);
-      if (!pco)
+      if (!pco || !pco_process_ir_checked(screen->pco, pco, limit))
          goto fail;
-      pco_process_ir(screen->pco, pco);
       pco_encode_ir(screen->pco, pco);
       /* RA changes register counts. Keep PCO alive for the binary span. */
       a->data[i] = *pco_shader_data(pco);

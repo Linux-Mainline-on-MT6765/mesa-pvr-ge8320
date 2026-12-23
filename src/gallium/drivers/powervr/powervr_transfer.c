@@ -23,7 +23,6 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 
-#include "include/hwdef/rogue_hw_utils.h"
 #include "winsys/pvr_drm.h"
 
 #include "powervr_context.h"
@@ -43,6 +42,7 @@ struct powervr_cpu_access {
    int fd;
    uint64_t flags;
    bool started;
+   bool cacheable;
 };
 
 struct powervr_transfer {
@@ -63,9 +63,8 @@ struct powervr_transfer {
 
    /* Linear staging buffer for twiddled layouts. */
    void *staging;
-   uint64_t staging_size;
-   /* Block origin of the mapped box, for staging uploads. */
-   unsigned bx, by, bz;
+   /* Block origin in the first staged slice. */
+   unsigned bx, by;
 };
 
 static inline struct powervr_transfer *
@@ -189,31 +188,6 @@ powervr_cpu_end(struct powervr_cpu_access *cpu)
    return ok;
 }
 
-static bool
-powervr_cpu_begin(struct powervr_context *ctx, struct powervr_cpu_access *cpu,
-                  struct pvr_drm_bo *bo, unsigned usage, bool ordered)
-{
-   *cpu = (struct powervr_cpu_access){
-      .stats = ctx->screen->wait_stats ? ctx->screen->sync_file : NULL,
-      .bo = bo,
-      .fd = -1,
-   };
-
-   if (!bo || powervr_context_reset_status(ctx) != PIPE_NO_RESET)
-      return false;
-
-   if (pvr_drm_bo_map(bo, NULL, &cpu->map))
-      return false;
-
-   if (!powervr_cpu_start(cpu, powervr_transfer_sync_flags(usage), ordered)) {
-      pvr_drm_bo_unmap(bo, false);
-      cpu->map = NULL;
-      return false;
-   }
-
-   return true;
-}
-
 static void
 powervr_cpu_fini(struct powervr_cpu_access *cpu)
 {
@@ -228,6 +202,101 @@ powervr_cpu_fini(struct powervr_cpu_access *cpu)
    *cpu = (struct powervr_cpu_access){
       .fd = -1,
    };
+}
+
+static void
+powervr_evict_idle_map(struct powervr_idle_map *idle)
+{
+   if (!idle->bo)
+      return;
+
+   close(idle->fd);
+   pvr_drm_bo_unmap(idle->bo, false);
+   idle->bo = NULL;
+}
+
+void
+powervr_transfer_cache_fini(struct powervr_context *ctx)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++)
+      powervr_evict_idle_map(&ctx->idle_maps[i]);
+}
+
+void
+powervr_transfer_cache_evict_bo(struct powervr_context *ctx,
+                                struct pvr_drm_bo *bo)
+{
+   if (!bo)
+      return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+      if (ctx->idle_maps[i].bo == bo)
+         powervr_evict_idle_map(&ctx->idle_maps[i]);
+   }
+}
+
+static void
+powervr_cpu_cache_idle(struct powervr_context *ctx,
+                        struct powervr_cpu_access *cpu)
+{
+   if (!cpu->cacheable || cpu->fd < 0 || pvr_drm_bo_is_shared(cpu->bo))
+      return;
+
+   struct powervr_idle_map *idle = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+      if (ctx->idle_maps[i].bo == cpu->bo)
+         return;
+      if (!ctx->idle_maps[i].bo && !idle)
+         idle = &ctx->idle_maps[i];
+   }
+   if (!idle) {
+      idle = &ctx->idle_maps[ctx->idle_map_next];
+      ctx->idle_map_next = (ctx->idle_map_next + 1) % ARRAY_SIZE(ctx->idle_maps);
+      powervr_evict_idle_map(idle);
+   }
+
+   assert(!cpu->started);
+   *idle = (struct powervr_idle_map){ cpu->bo, cpu->map, cpu->fd };
+   cpu->map = NULL;
+   cpu->fd = -1;
+}
+
+static bool
+powervr_cpu_begin(struct powervr_context *ctx, struct powervr_cpu_access *cpu,
+                  struct pvr_drm_bo *bo, unsigned usage, bool ordered,
+                  bool cacheable)
+{
+   *cpu = (struct powervr_cpu_access){
+      .stats = ctx->screen->wait_stats ? ctx->screen->sync_file : NULL,
+      .bo = bo,
+      .fd = -1,
+      .cacheable = cacheable,
+   };
+
+   if (!bo || powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+      return false;
+
+   if (cacheable) {
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+         struct powervr_idle_map *idle = &ctx->idle_maps[i];
+         if (idle->bo == bo) {
+            cpu->map = idle->map;
+            cpu->fd = idle->fd;
+            idle->bo = NULL;
+            break;
+         }
+      }
+   }
+
+   if (!cpu->map && pvr_drm_bo_map(bo, NULL, &cpu->map))
+      return false;
+
+   if (!powervr_cpu_start(cpu, powervr_transfer_sync_flags(usage), ordered)) {
+      powervr_cpu_fini(cpu);
+      return false;
+   }
+
+   return true;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -360,38 +429,71 @@ powervr_transfer_create(struct pipe_context *pctx,
    trans->ordered = !(usage & PIPE_MAP_UNSYNCHRONIZED);
 
    if (!is_buffer &&
-       !powervr_block_box_init(&res->layout, pres, level, box, &block)) {
-      pipe_resource_reference(&trans->base.resource, NULL);
-      FREE(trans);
-      return NULL;
-   }
+       !powervr_block_box_init(&res->layout, pres, level, box, &block))
+      goto fail_transfer;
 
-   /* Order against pending GPU work before mapping, unless the caller
-    * promises it already did. UNSYNCHRONIZED skips ordering, not cache
-    * maintenance.
+   /* A private write-only staging map exposes only the CPU scratch buffer,
+    * not the backing BO. Keep the mmap/OOM checks here, but order before the
+    * first actual destination write in powervr_transfer_upload_box(). This
+    * also avoids splitting a pass for an explicit map that never flushes.
+    * DONTBLOCK and other special map contracts keep the original path.
     */
-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+   const unsigned staged_write_flags = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE |
+      PIPE_MAP_DISCARD_WHOLE_RESOURCE | PIPE_MAP_FLUSH_EXPLICIT | PIPE_MAP_ONCE;
+   const unsigned special_storage = PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+      PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER;
+   const bool defer = !is_buffer && res->layout.twiddled && res->layout.samples == 1 &&
+      (usage & PIPE_MAP_WRITE) && !(usage & ~staged_write_flags) &&
+      !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+      !res->scanout && res->bo && !pvr_drm_bo_is_shared(res->bo);
+
+   /* Orphan busy private buffers on whole-resource discard or full overwrite
+    * so streaming VBO/UBO/IBO writes do not stall on prior GPU batches.
+    */
+   const bool full_overwrite = is_buffer && box->x == 0 &&
+      (unsigned)box->width == pres->width0 &&
+      !(usage & PIPE_MAP_FLUSH_EXPLICIT);
+   const bool can_orphan = is_buffer && ctx->timeline &&
+      (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
+      !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DIRECTLY)) &&
+      ((usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) || full_overwrite) &&
+      !(pres->flags & special_storage) &&
+      !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                      PIPE_BIND_STREAM_OUTPUT)) &&
+      !res->scanout && !res->cpu_offset && res->bo &&
+      !pvr_drm_bo_is_shared(res->bo);
+
+   /* UNSYNCHRONIZED skips ordering, not cache maintenance. */
+   if (can_orphan && powervr_context_orphan_buffer(ctx, res)) {
+      ordered = true;
+   } else if (!defer && !(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       const bool cpu_write = !!(usage & PIPE_MAP_WRITE);
 
       const enum powervr_wait_reason reason = ctx->indirect_draw_readback
          ? POWERVR_WAIT_INDIRECT_DRAW
          : cpu_write ? POWERVR_WAIT_MAP_WRITE : POWERVR_WAIT_MAP_READ;
-      if (!powervr_context_sync_bo(ctx, res->bo, cpu_write, dontblock, reason)) {
-         pipe_resource_reference(&trans->base.resource, NULL);
-         FREE(trans);
-         return NULL;
-      }
+      if (!powervr_context_sync_bo(ctx, res->bo, cpu_write, dontblock, reason))
+         goto fail_transfer;
 
       ordered = true;
    }
 
+   /* Keep idle native maps of 1 MiB or less for buffers and direct textures.
+    * Special transfers use no context-local cache (THREAD_SAFE can be
+    * concurrent). Neither the wait above nor the sync epoch below is cached.
+    */
+   const unsigned cache_flags = staged_write_flags | PIPE_MAP_DIRECTLY |
+      PIPE_MAP_UNSYNCHRONIZED;
+   const bool cacheable = (is_buffer || !res->layout.twiddled) &&
+      (usage & PIPE_MAP_WRITE) &&
+      !(usage & (~cache_flags | PIPE_MAP_ONCE)) && res->size <= 1024 * 1024 &&
+      !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+      res->bo && !pvr_drm_bo_is_shared(res->bo);
+   trans->sync_flags = powervr_transfer_sync_flags(usage);
    if (!powervr_cpu_begin(ctx, &trans->cpu, res->bo,
                           is_buffer || !res->layout.twiddled ? usage : 0,
-                          ordered)) {
-      pipe_resource_reference(&trans->base.resource, NULL);
-      FREE(trans);
-      return NULL;
-   }
+                          ordered, cacheable))
+      goto fail_transfer;
 
    if (is_buffer) {
       trans->base.stride = 0;
@@ -405,31 +507,20 @@ powervr_transfer_create(struct pipe_context *pctx,
    const struct powervr_mip_level *mip = &layout->level[level];
    const uint64_t pitch = powervr_layout_pitch(layout, level);
 
-   trans->bx = block.bx;
-   trans->by = block.by;
-   trans->bz = block.bz;
-
    if (layout->twiddled) {
       const unsigned stride = block.bw * block_bytes;
       const unsigned layer_stride = stride * block.bh;
+      const uint64_t staging_size = (uint64_t)layer_stride * block.bd;
 
-      trans->staging_size = (uint64_t)layer_stride * block.bd;
-      trans->staging = malloc(MAX2(trans->staging_size, 1));
-      if (!trans->staging) {
-         powervr_cpu_fini(&trans->cpu);
-         pipe_resource_reference(&trans->base.resource, NULL);
-         FREE(trans);
-         return NULL;
-      }
+      trans->bx = block.bx;
+      trans->by = block.by;
+      trans->staging = malloc(MAX2(staging_size, 1));
+      if (!trans->staging)
+         goto fail_map;
 
       if (usage & PIPE_MAP_READ) {
-         if (!powervr_cpu_start(&trans->cpu, DMA_BUF_SYNC_READ, ordered)) {
-            free(trans->staging);
-            powervr_cpu_fini(&trans->cpu);
-            pipe_resource_reference(&trans->base.resource, NULL);
-            FREE(trans);
-            return NULL;
-         }
+         if (!powervr_cpu_start(&trans->cpu, DMA_BUF_SYNC_READ, ordered))
+            goto fail_map;
 
          powervr_layout_copy_out(layout,
                                  (uint8_t *)trans->cpu.map + res->cpu_offset,
@@ -445,13 +536,8 @@ powervr_transfer_create(struct pipe_context *pctx,
                                  stride,
                                  layer_stride);
 
-         if (!powervr_cpu_end(&trans->cpu)) {
-            free(trans->staging);
-            powervr_cpu_fini(&trans->cpu);
-            pipe_resource_reference(&trans->base.resource, NULL);
-            FREE(trans);
-            return NULL;
-         }
+         if (!powervr_cpu_end(&trans->cpu))
+            goto fail_map;
       }
 
       trans->base.stride = stride;
@@ -465,7 +551,6 @@ powervr_transfer_create(struct pipe_context *pctx,
    trans->base.layer_stride =
       pres->target == PIPE_TEXTURE_3D ? pitch * mip->height
                                      : layout->layer_stride;
-   trans->sync_flags = powervr_transfer_sync_flags(usage);
 
    {
       const uint64_t layer_offset =
@@ -479,18 +564,22 @@ powervr_transfer_create(struct pipe_context *pctx,
           offset + mip->offset > UINT64_MAX - row_offset ||
           offset + mip->offset + row_offset > UINT64_MAX - layer_offset ||
           offset + mip->offset + row_offset + layer_offset >
-             UINT64_MAX - (uint64_t)block.bx * block_bytes) {
-         powervr_cpu_fini(&trans->cpu);
-         pipe_resource_reference(&trans->base.resource, NULL);
-         FREE(trans);
-         return NULL;
-      }
+             UINT64_MAX - (uint64_t)block.bx * block_bytes)
+         goto fail_map;
 
       trans->map_offset = offset + mip->offset + row_offset + layer_offset +
                           (uint64_t)block.bx * block_bytes;
    }
 
    return &trans->base;
+
+fail_map:
+   free(trans->staging);
+   powervr_cpu_fini(&trans->cpu);
+fail_transfer:
+   pipe_resource_reference(&trans->base.resource, NULL);
+   FREE(trans);
+   return NULL;
 }
 
 static void *
@@ -658,6 +747,8 @@ powervr_transfer_unmap(struct pipe_context *pctx,
       if (!powervr_cpu_end(&trans->cpu)) {
          mesa_loge("powervr: transfer end-of-access failed");
          powervr_context_mark_sync_failed(ctx);
+      } else if (trans->cpu.cacheable && powervr_context_reset_status(ctx) == PIPE_NO_RESET) {
+         powervr_cpu_cache_idle(ctx, &trans->cpu);
       }
    }
 
@@ -837,14 +928,23 @@ powervr_texture_subdata(struct pipe_context *pctx,
          ordered = false;
 
       if (ordered) {
+         const unsigned special_storage = PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+            PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER;
+         const bool cacheable = res->size <= 1024 * 1024 &&
+            !(pres->flags & special_storage) &&
+            !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+            res->bo && !pvr_drm_bo_is_shared(res->bo);
          struct powervr_cpu_access cpu;
 
-         if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true)) {
+         if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true,
+                               cacheable)) {
             if (powervr_source_aliases_bo(src, last, cpu.map,
                                           res->cpu_offset,
                                           layout->total_size)) {
                /* Staging snapshots the source before any destination write. */
-               powervr_cpu_end(&cpu);
+               if (powervr_cpu_end(&cpu) && cpu.cacheable &&
+                   powervr_context_reset_status(ctx) == PIPE_NO_RESET)
+                  powervr_cpu_cache_idle(ctx, &cpu);
                powervr_cpu_fini(&cpu);
             } else {
                powervr_layout_copy_in(layout,
@@ -867,6 +967,9 @@ powervr_texture_subdata(struct pipe_context *pctx,
                if (!powervr_cpu_end(&cpu)) {
                   mesa_loge("powervr: direct subdata end-of-access failed");
                   powervr_context_mark_sync_failed(ctx);
+               } else if (cpu.cacheable &&
+                          powervr_context_reset_status(ctx) == PIPE_NO_RESET) {
+                  powervr_cpu_cache_idle(ctx, &cpu);
                }
                powervr_cpu_fini(&cpu);
                return;
@@ -1179,13 +1282,8 @@ powervr_generate_mipmap_cpu(struct pipe_context *pctx,
    return true;
 }
 
-/* Prefer the GPU downsample; the CPU box filter maps every level and stalls
- * on the GPU, which is far too slow for textures regenerated per frame.
- *
- * The GPU path is bounded to destinations that still cover a whole 16x16 tile:
- * the PBE end-of-tile store of a smaller surface can overrun the level
- * allocation, which faults when the level sits at a page boundary. The
- * remaining few levels are tiny and cheap on the CPU.
+/* Keep the whole chain on the GPU. Finishing even the smallest levels on the
+ * CPU would stall for every texture regenerated during a frame.
  */
 static bool
 powervr_generate_mipmap(struct pipe_context *pctx,
@@ -1196,26 +1294,14 @@ powervr_generate_mipmap(struct pipe_context *pctx,
                         unsigned first_layer,
                         unsigned last_layer)
 {
-   unsigned gpu_last = base_level;
+   if (base_level > last_level || last_level > pres->last_level ||
+       first_layer > last_layer || last_layer >= pres->array_size)
+      return false;
 
-   for (unsigned level = base_level + 1; level <= last_level; level++) {
-      if (u_minify(pres->width0, level) < 16 ||
-          u_minify(pres->height0, level) < 16)
-         break;
-
-      gpu_last = level;
-   }
-
-   if (gpu_last > base_level &&
-       !powervr_generate_mipmap_gpu(pctx, pres, format, base_level, gpu_last,
-                                   first_layer, last_layer))
-      gpu_last = base_level;
-
-   if (gpu_last >= last_level)
-      return true;
-
-   return powervr_generate_mipmap_cpu(pctx, pres, format, gpu_last, last_level,
-                                     first_layer, last_layer);
+   return powervr_generate_mipmap_gpu(pctx, pres, format, base_level, last_level,
+                                      first_layer, last_layer) ||
+          powervr_generate_mipmap_cpu(pctx, pres, format, base_level, last_level,
+                                      first_layer, last_layer);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1287,26 +1373,33 @@ powervr_blit_nearest(int dst, int origin, int extent, int src, int size)
 
 static uint64_t
 powervr_blit_offset(const struct powervr_layout *layout, unsigned level,
-                    const struct powervr_block_box *box, unsigned x, unsigned y,
-                    bool zs)
+                    const struct powervr_block_box *box, unsigned x, unsigned y)
 {
    if (layout->samples > 1) {
       const struct powervr_mip_level *mip = &layout->level[level];
-      uint32_t sx = layout->samples, sy = 1;
-      /* Color stores a pixel's samples together; strided ISP ZLS expands
-       * the sample grid in X and Y (ISP_ZLSCTL.ZLSEXTENT_{X,Y}_Z).
-       * mip->pitch is in pixels, before the X expansion, in bytes.
+      /* GE8320 strided ZLS and color store each pixel's samples together.
+       * The ISP tile extents describe traversal, not the memory swizzle.
        */
-      if (zs)
-         rogue_get_isp_scale_xy_from_samples(layout->samples, &sx, &sy);
-      return mip->offset + ((uint64_t)y * sy * mip->pitch +
-                            (uint64_t)x * layout->block_bytes) * sx;
+      return mip->offset + ((uint64_t)y * mip->pitch +
+                            (uint64_t)x * layout->block_bytes) * layout->samples;
    }
    return powervr_layout_element_offset(layout, level, box->layer, box->z, x, y);
 }
 
-/* Copy a single selected subresource. A color resolve averages
- * non-integer samples; integer color and Z/S copy sample zero verbatim.
+static bool
+powervr_blit_int_color(const struct pipe_blit_info *info)
+{
+   const enum pipe_format src = info->src.format;
+   const enum pipe_format dst = info->dst.format;
+
+   return !util_format_is_depth_or_stencil(src) &&
+          !util_format_is_depth_or_stencil(dst) &&
+          ((util_format_is_pure_sint(src) && util_format_is_pure_sint(dst)) ||
+           (util_format_is_pure_uint(src) && util_format_is_pure_uint(dst)));
+}
+
+/* Copy one selected subresource. For MSAA, average non-integer color or
+ * select sample zero for integer color and Z/S.
  */
 bool
 powervr_blit_cpu_copy(const struct pipe_blit_info *info,
@@ -1320,6 +1413,8 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
    const unsigned bs = sl->block_bytes;
    const bool zs = util_format_is_depth_or_stencil(src->format);
    const bool sample0 = info->sample0_only || util_format_is_pure_integer(src->format);
+   const bool convert = samples == 1 && powervr_blit_int_color(info) &&
+                        (src->format != dst->format || info->swizzle_enable);
    struct powervr_block_box src_block, dst_block;
    struct pipe_box area;
    unsigned offset = 0, bytes = bs;
@@ -1327,7 +1422,10 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
    if (s->width == INT_MIN || s->height == INT_MIN ||
        s->depth != 1 || d->depth != 1 || dl->samples != 1 ||
        sl->block_w != 1 || sl->block_h != 1 ||
-       dl->block_w != 1 || dl->block_h != 1 || dl->block_bytes != bs ||
+       dl->block_w != 1 || dl->block_h != 1 ||
+       (!convert && dl->block_bytes != bs) ||
+       info->src.format != src->format || info->dst.format != dst->format ||
+       (info->swizzle_enable && !convert) ||
        (samples > 1 && (sl->twiddled || s->z ||
                         abs(s->width) != d->width || abs(s->height) != d->height)))
       return false;
@@ -1338,8 +1436,15 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
          return false;
    } else if (info->mask != PIPE_MASK_RGBA ||
               util_format_is_depth_or_stencil(dst->format) ||
-              (sample0 && src->format != dst->format)) {
+              (sample0 && !convert && src->format != dst->format)) {
       return false;
+   }
+
+   if (info->swizzle_enable) {
+      for (unsigned c = 0; c < 4; c++) {
+         if (info->swizzle[c] > PIPE_SWIZZLE_1)
+            return false;
+      }
    }
 
    if (info->dst.level > dst->last_level || !s->width || !s->height)
@@ -1366,11 +1471,19 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
          if (sx < 0 || sx >= sw)
             continue;
          const uint8_t *in = src_map + powervr_blit_offset(sl, info->src.level,
-                                                          &src_block, sx, sy, zs);
+                                                          &src_block, sx, sy);
          uint8_t *out = dst_map + powervr_layout_element_offset(dl, info->dst.level,
                                                                dst_block.layer,
                                                                dst_block.z, x, y);
-         if (zs || sample0) {
+         if (convert) {
+            union pipe_color_union rgba, swizzled;
+            util_format_unpack_rgba(src->format, rgba.ui, in, 1);
+            if (info->swizzle_enable) {
+               util_format_apply_color_swizzle(&swizzled, &rgba, info->swizzle, true);
+               rgba = swizzled;
+            }
+            util_format_pack_rgba(dst->format, out, rgba.ui, 1);
+         } else if (zs || sample0) {
             memcpy(out + offset, in + offset, bytes);
          } else {
             float sum[4] = { 0 }, rgba[4];
@@ -1389,25 +1502,32 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
 }
 
 static bool
-powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
+powervr_blit_cpu(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
    struct powervr_context *ctx = powervr_context(pctx);
    struct powervr_resource *src = powervr_resource(info->src.resource);
    struct powervr_resource *dst = powervr_resource(info->dst.resource);
    const bool zs = util_format_is_depth_or_stencil(src->base.format);
+   const bool int_color = src->layout.samples == 1 &&
+                          dst->base.usage != PIPE_USAGE_STAGING &&
+                          powervr_blit_int_color(info) &&
+                          (info->src.format != info->dst.format || info->swizzle_enable ||
+                           info->src.box.width != info->dst.box.width ||
+                           info->src.box.height != info->dst.box.height);
    struct powervr_cpu_access src_cpu = { .fd = -1 }, dst_cpu = { .fd = -1 };
    bool ok = false;
 
-   /* Leave ordinary single-sample color to the GPU/raw blit paths. Keep
-    * the CPU fallback for a flipped 1:1 readback from linear storage.
+   /* Keep raw 1:1 copies and the row-wise integer ReadPixels staging path.
+    * Other single-sample color uses the GPU or a linear flipped readback.
     */
-   if ((!zs && src->layout.samples == 1 &&
+   if ((!zs && !int_color && src->layout.samples == 1 &&
         (src->layout.twiddled || dst->layout.twiddled ||
          info->src.box.width != info->dst.box.width ||
          (int64_t)info->src.box.height != -(int64_t)info->dst.box.height)) ||
        dst->layout.samples != 1 ||
        info->filter != PIPE_TEX_FILTER_NEAREST || info->dst_sample ||
-       info->alpha_blend || info->swizzle_enable || info->num_window_rectangles ||
+       info->alpha_blend || (info->swizzle_enable && !int_color) ||
+       info->num_window_rectangles ||
        (info->render_condition_enable && ctx->query.render_cond_query) ||
        info->src.format != src->base.format || info->dst.format != dst->base.format ||
        src->bo == dst->bo)
@@ -1417,8 +1537,9 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
        !powervr_context_sync_bo(ctx, dst->bo, true, false, POWERVR_WAIT_CPU_RESOLVE))
       return false;
 
-   if (powervr_cpu_begin(ctx, &src_cpu, src->bo, PIPE_MAP_READ, true) &&
-       powervr_cpu_begin(ctx, &dst_cpu, dst->bo, PIPE_MAP_READ | PIPE_MAP_WRITE, true)) {
+   if (powervr_cpu_begin(ctx, &src_cpu, src->bo, PIPE_MAP_READ, true, false) &&
+       powervr_cpu_begin(ctx, &dst_cpu, dst->bo, PIPE_MAP_READ | PIPE_MAP_WRITE,
+                         true, false)) {
       ok = powervr_blit_cpu_copy(info, (uint8_t *)dst_cpu.map + dst->cpu_offset,
                                 (const uint8_t *)src_cpu.map + src->cpu_offset);
       ok = powervr_cpu_end(&src_cpu) && ok;
@@ -1439,6 +1560,7 @@ powervr_integer_rgba_pair(enum pipe_format src, enum pipe_format dst)
    case PIPE_FORMAT_R8_UINT:
    case PIPE_FORMAT_R8G8_UINT:
    case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
    case PIPE_FORMAT_R16_UINT:
    case PIPE_FORMAT_R16G16_UINT:
    case PIPE_FORMAT_R16G16B16A16_UINT:
@@ -1544,7 +1666,7 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
          return;
       }
       if ((info->sample0_only || !powervr_blit_gpu(pctx, info)) &&
-          !powervr_resolve_ms(pctx, info))
+          !powervr_blit_cpu(pctx, info))
          mesa_loge("powervr: unsupported or failed MS resolve; refusing raw copy");
       return;
    }
@@ -1552,7 +1674,7 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
    /* The GPU also handles ordinary flipped color blits. Only map the
     * resources if it declines (e.g. depth/stencil or a linear readback).
     */
-   if (powervr_blit_gpu(pctx, info) || powervr_resolve_ms(pctx, info))
+   if (powervr_blit_gpu(pctx, info) || powervr_blit_cpu(pctx, info))
       return;
 
    if (powervr_blit_integer_convert(pctx, info))
@@ -1562,6 +1684,7 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (info->src.format != info->dst.format ||
        src_box.width != info->dst.box.width || src_box.width <= 0 ||
        src_box.height != info->dst.box.height || src_box.height <= 0 ||
+       src_box.depth != info->dst.box.depth ||
        info->mask != PIPE_MASK_RGBA || info->num_window_rectangles ||
        info->alpha_blend || info->swizzle_enable ||
        info->dst.level > info->dst.resource->last_level ||
@@ -1596,14 +1719,8 @@ powervr_flush_resource(struct pipe_context *pctx, struct pipe_resource *resource
       return;
    }
 
-   /* The buffer is about to be observed outside this process. Publish the
-    * accepted writer completions on its dma-buf; a failure is latched, never
-    * reported as a successful flush.
-    */
-   pvr_drm_bo_mark_shared(res->bo);
-
-   if (!powervr_publish_bo_writers(ctx->screen, res->bo)) {
-      mesa_loge("powervr: flush_resource could not publish the writers");
+   if (!powervr_share_bo(ctx->screen, res->bo)) {
+      mesa_loge("powervr: flush_resource could not publish buffer accesses");
       powervr_context_mark_sync_failed(ctx);
    }
 }

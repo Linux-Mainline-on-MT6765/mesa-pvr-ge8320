@@ -13,7 +13,6 @@
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/u_atomic.h"
-#include "util/u_debug.h"
 
 #include "common/pvr_device_info.h"
 
@@ -30,12 +29,13 @@
  */
 static uint_least64_t powervr_shader_serial;
 
-DEBUG_GET_ONCE_BOOL_OPTION(fs_tex_proof, "POWERVR_FS_TEX_PROOF", false)
-
 static uint32_t
 powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir)
 {
-   if (nir->info.internal || !debug_get_option_fs_tex_proof())
+   /* Keep the full correction path for internal shaders, non-GE8320 parts
+    * and textures not covered by the proof below.
+    */
+   if (nir->info.internal)
       return 0;
 
    const struct pvr_device_info *dev = pvr_drm_info(ctx->screen->drm);
@@ -49,10 +49,11 @@ powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir)
             if (instr->type != nir_instr_type_tex)
                continue;
             const nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->op == nir_texop_tex && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+            if (tex->op == nir_texop_tex && tex->num_srcs == 1 &&
+                tex->src[0].src_type == nir_tex_src_coord &&
+                tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
                 !tex->is_array && !tex->is_shadow &&
                 !tex->texture_non_uniform && !tex->sampler_non_uniform &&
-                tex->num_srcs == 1 && tex->src[0].src_type == nir_tex_src_coord &&
                 tex->texture_index < POWERVR_MAX_TEXTURE_UNITS &&
                 tex->texture_index == tex->sampler_index &&
                 (pco_tex_possible_fixups(tex, dev) & PCO_TEX_FIXUP_FILTERED))
@@ -98,7 +99,6 @@ powervr_create_shader_state(struct pipe_context *pctx,
    if (!shader)
       return NULL;
 
-   shader->base = *state;
    shader->stage = stage;
    shader->serial = p_atomic_inc_return(&powervr_shader_serial);
 
@@ -243,12 +243,9 @@ powervr_variant_key_init(struct powervr_context *ctx,
     * outputs and blend state are indexed by Gallium slot.
     */
    const unsigned nr_rt = ctx->fb ? MIN2(ctx->fb->nr_atts, PIPE_MAX_COLOR_BUFS) : 0;
-   for (unsigned i = 0; i < nr_rt; i++) {
-      if (!ctx->fb->att[i].present)
-         continue;
-      key->fs_output_format[i] =
-         powervr_fs_output_format(ctx->fb->att[i].format);
-   }
+   const uint32_t color_mask = ctx->fb ? ctx->fb->color_mask : 0;
+   u_foreach_bit(i, color_mask)
+      key->fs_output_format[i] = ctx->fb->color[i].format;
 
    if (ctx->blend) {
       const struct pipe_blend_state *blend = &ctx->blend->base;
@@ -257,19 +254,24 @@ powervr_variant_key_init(struct powervr_context *ctx,
          const struct pipe_rt_blend_state *rt =
             &blend->rt[blend->independent_blend_enable ? i : 0];
 
-         key->blend_rt[i] = (struct powervr_blend_rt_key){
-            .blend_enable = rt->blend_enable,
-            .colormask = rt->colormask,
-            .rgb_func = rt->rgb_func,
-            .alpha_func = rt->alpha_func,
-            .rgb_src = rt->rgb_src_factor,
-            .rgb_dst = rt->rgb_dst_factor,
-            .alpha_src = rt->alpha_src_factor,
-            .alpha_dst = rt->alpha_dst_factor,
-         };
+         struct powervr_blend_rt_key *dst = &key->blend_rt[i];
+         dst->blend_enable = rt->blend_enable;
+         dst->colormask = rt->colormask;
+         /* powervr_blend_options substitutes fixed copy equations when
+          * blending is disabled. Those unused fields must not key USC.
+          */
+         if (dst->blend_enable) {
+            dst->rgb_func = rt->rgb_func;
+            dst->alpha_func = rt->alpha_func;
+            dst->rgb_src = rt->rgb_src_factor;
+            dst->rgb_dst = rt->rgb_dst_factor;
+            dst->alpha_src = rt->alpha_src_factor;
+            dst->alpha_dst = rt->alpha_dst_factor;
+         }
       }
       key->logicop_enable = blend->logicop_enable;
-      key->logicop_func = blend->logicop_func;
+      if (key->logicop_enable)
+         key->logicop_func = blend->logicop_func;
    } else {
       for (unsigned i = 0; i < nr_rt; i++)
          key->blend_rt[i].colormask = 0xf;

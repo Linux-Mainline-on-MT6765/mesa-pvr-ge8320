@@ -26,11 +26,6 @@ powervr_create_blend_state(struct pipe_context *pctx,
       return NULL;
 
    blend->base = *state;
-   blend->color_mask = state->rt[0].colormask;
-   blend->needs_dst =
-      state->rt[0].blend_enable &&
-      (state->rt[0].rgb_dst_factor != PIPE_BLENDFACTOR_ZERO ||
-       state->rt[0].alpha_dst_factor != PIPE_BLENDFACTOR_ZERO);
 
    return blend;
 }
@@ -180,12 +175,14 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
                              const struct pipe_constant_buffer *buf)
 {
    struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_stage_state *stage = &ctx->stage[shader];
    struct pipe_constant_buffer *dst;
 
+   STATIC_ASSERT(PIPE_MAX_CONSTANT_BUFFERS <= 32);
    if (index >= PIPE_MAX_CONSTANT_BUFFERS)
       return;
 
-   dst = &ctx->stage[shader].const_bufs[index];
+   dst = &stage->const_bufs[index];
    if (!index && (shader == MESA_SHADER_VERTEX || shader == MESA_SHADER_FRAGMENT) &&
        powervr_cb0_key_changed(dst, buf))
       powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
@@ -201,6 +198,10 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
       dst->buffer_size = 0;
       dst->user_buffer = NULL;
    }
+
+   stage->user_cb_mask &= ~BITFIELD_BIT(index);
+   if (dst->user_buffer)
+      stage->user_cb_mask |= BITFIELD_BIT(index);
 }
 
 static void
@@ -228,7 +229,11 @@ powervr_set_scissor_states(struct pipe_context *pctx,
    /* Keep only the box: enabling is owned by the rasterizer state and the
     * cached box must survive a disable so a re-enable reuses it.
     */
-   if (start_slot == 0 && num_scissors) {
+   if (start_slot == 0 && num_scissors &&
+       (ctx->scissor.minx != scissors[0].minx ||
+        ctx->scissor.miny != scissors[0].miny ||
+        ctx->scissor.maxx != scissors[0].maxx ||
+        ctx->scissor.maxy != scissors[0].maxy)) {
       ctx->scissor = scissors[0];
       powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
    }
@@ -384,9 +389,7 @@ powervr_memory_barrier(struct pipe_context *pctx, unsigned flags)
     * for shader storage, texture sampling or CPU access.
     */
    if (powervr_context_flush(ctx, NULL, 0) &&
-       ((ctx->screen->async_gpu_barrier && ctx->timeline &&
-         flags == PIPE_BARRIER_FRAMEBUFFER && !ctx->barrier_needs_wait) ||
-        powervr_context_wait_idle(ctx, POWERVR_WAIT_BARRIER))) {
+       powervr_context_wait_idle(ctx, POWERVR_WAIT_BARRIER)) {
       ctx->barrier_needs_wait = false;
    } else {
       mesa_loge("powervr: barrier completion unproven; latching the error");

@@ -53,6 +53,7 @@ struct powervr_variant;
 
 struct powervr_stage_state {
    struct pipe_constant_buffer const_bufs[PIPE_MAX_CONSTANT_BUFFERS];
+   uint32_t user_cb_mask;
 
    struct pipe_shader_buffer shader_buffers[PIPE_MAX_SHADER_BUFFERS];
    unsigned shader_buffer_writable_mask;
@@ -75,10 +76,8 @@ struct powervr_context {
    struct powervr_batch *recording;
    struct list_head submitted;
 
-   /* Retired framebuffer states for exact rebinds. */
-   struct powervr_idle_fb idle_fb[POWERVR_FB_IDLE_ENTRIES];
-   uint64_t idle_fb_bytes;
-   uint64_t idle_fb_clock;
+   struct list_head idle_datasets;
+   unsigned num_idle_datasets;
 
    /* Internal GPU blit/mipmap state and shaders. */
    struct powervr_blit *blit;
@@ -92,6 +91,7 @@ struct powervr_context {
     */
    struct pipe_fence_handle *pending_waits[POWERVR_MAX_PENDING_WAITS];
    unsigned num_pending_waits;
+   bool retry_pending_wait;
 
    struct powervr_timeline *timeline;
 
@@ -101,6 +101,16 @@ struct powervr_context {
    struct powervr_batch *unproven;
    bool barrier_needs_wait;
    bool indirect_draw_readback;
+
+   /* Idle CPU mappings only; each entry owns one winsys map reference and
+    * one PRIME fd, but never an active DMA-BUF sync epoch.
+    */
+   struct powervr_idle_map {
+      struct pvr_drm_bo *bo;
+      void *map;
+      int fd;
+   } idle_maps[32];
+   unsigned idle_map_next;
 
    struct powervr_shader_state *vs;
    struct powervr_shader_state *fs;
@@ -186,7 +196,17 @@ bool powervr_context_flush(struct powervr_context *ctx,
                            struct pipe_fence_handle **fence,
                            unsigned flags);
 
-/* Internal flush for CDM: cut recording without draining unused server waits. */
+bool powervr_context_drain_pending_waits(struct powervr_context *ctx);
+
+/* No-op unless an earlier CPU drain failed before any recording began. */
+static inline bool
+powervr_context_retry_pending_waits(struct powervr_context *ctx)
+{
+   return likely(!ctx->retry_pending_wait) ||
+          powervr_context_drain_pending_waits(ctx);
+}
+
+/* Internal flush for CDM: cut recording, preserving normal queued GPU waits. */
 bool powervr_context_flush_recording(struct powervr_context *ctx);
 unsigned powervr_context_submit_waits(const struct powervr_context *ctx,
                                       struct pvr_drm_point *waits);
@@ -210,6 +230,14 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
                              bool cpu_write,
                              bool dontblock,
                              enum powervr_wait_reason reason);
+
+/* Replace a busy private buffer's backing BO/VMA and defer destruction of the
+ * old backing until the last submitted batch referencing it completes.
+ * Returns true if the caller may write res->bo without waiting.
+ */
+struct powervr_resource;
+bool powervr_context_orphan_buffer(struct powervr_context *ctx,
+                                   struct powervr_resource *res);
 
 /* Latch an unrecoverable sync/publication failure on this context. */
 void powervr_context_mark_sync_failed(struct powervr_context *ctx);

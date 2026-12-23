@@ -3,11 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include <errno.h>
+#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
@@ -33,10 +32,13 @@
 #include "common/pvr_rogue_format.h"
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
+#include "pdsc/pdsc.h"
+#include "pdsc/pdsc_precomp_programs.h"
 #include "winsys/pvr_drm.h"
 
 #include "powervr_batch.h"
 #include "powervr_context.h"
+#include "powervr_transfer.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
@@ -101,17 +103,7 @@ powervr_screen_get_fd(struct pipe_screen *pscreen)
    return powervr_screen(pscreen)->drm_fd;
 }
 
-static bool
-powervr_format_supported(enum pipe_format format)
-{
-   /* A color target must be representable by the PBE. This covers the
-    * ES 2.0 set plus the sRGB, R/RG, packed-float, 16/32-bit float and
-    * integer formats the hardware table knows.
-    */
-   return powervr_format_is_renderable(format);
-}
-
-static bool
+bool
 powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
                             enum pipe_format format,
                             enum pipe_texture_target target,
@@ -177,31 +169,18 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (!pvr_format)
       return false;
 
-   if (bind & PIPE_BIND_SAMPLER_VIEW) {
-      if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW))
-         return false;
+   if ((bind & PIPE_BIND_SAMPLER_VIEW) &&
+       !(pvr_format->bind & PVR_BIND_SAMPLER_VIEW))
+      return false;
 
-      switch (target) {
-      case PIPE_TEXTURE_2D:
-      case PIPE_TEXTURE_2D_ARRAY:
-      case PIPE_TEXTURE_CUBE:
-      case PIPE_TEXTURE_CUBE_ARRAY:
-      case PIPE_TEXTURE_3D:
-         break;
-      default:
-         return false;
-      }
-   }
+   /* The TPU needs a writable encoding for storage images. GLES 3.1 does
+    * not require multisampled storage images.
+    */
+   if ((bind & PIPE_BIND_SHADER_IMAGE) &&
+       (!(pvr_format->bind & PVR_BIND_STORAGE_IMAGE) || sample_count > 1))
+      return false;
 
-   if (bind & PIPE_BIND_SHADER_IMAGE) {
-      /* Storage images are read and written through the TPU. Require a format
-       * the shared table marks as image-capable: that excludes depth/stencil
-       * and compressed formats, which have no writable image encoding.
-       * Multisampled storage images are not part of GLES 3.1.
-       */
-      if (!(pvr_format->bind & PVR_BIND_STORAGE_IMAGE) || sample_count > 1)
-         return false;
-
+   if (bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE)) {
       switch (target) {
       case PIPE_TEXTURE_2D:
       case PIPE_TEXTURE_2D_ARRAY:
@@ -216,16 +195,15 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
 
    if (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
                PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) {
-      /* Non-2D textures are sampling-only; the bind mask records what the
-       * resource could be used for, not what it is used for.
+      /* A cube face or array slice uses the same attachment format as a
+       * 2D surface. In particular don't advertise a blit into sampling-only
+       * formats: the state tracker relies on this check for CopyTexImage.
        */
-      if (target == PIPE_TEXTURE_2D) {
-         if (bind & PIPE_BIND_DEPTH_STENCIL) {
-            if (!(pvr_format->bind & PVR_BIND_DEPTH_STENCIL))
-               return false;
-         } else if (!powervr_format_supported(format)) {
+      if (bind & PIPE_BIND_DEPTH_STENCIL) {
+         if (!(pvr_format->bind & PVR_BIND_DEPTH_STENCIL))
             return false;
-         }
+      } else if (!powervr_format_is_renderable(format)) {
+         return false;
       }
    }
 
@@ -242,7 +220,7 @@ powervr_query_dmabuf_modifiers(UNUSED struct pipe_screen *pscreen,
                               unsigned int *external_only,
                               int *count)
 {
-   if (!powervr_format_supported(format)) {
+   if (!powervr_format_is_renderable(format)) {
       *count = 0;
       return;
    }
@@ -267,7 +245,7 @@ powervr_is_dmabuf_modifier_supported(UNUSED struct pipe_screen *pscreen,
                                     bool *external_only)
 {
    if (modifier != DRM_FORMAT_MOD_LINEAR ||
-       !powervr_format_supported(format))
+       !powervr_format_is_renderable(format))
       return false;
 
    if (external_only)
@@ -279,91 +257,57 @@ powervr_is_dmabuf_modifier_supported(UNUSED struct pipe_screen *pscreen,
 static void
 powervr_init_shader_caps(struct pipe_screen *pscreen)
 {
-   struct pipe_shader_caps *caps;
+   static const struct {
+      enum mesa_shader_stage stage;
+      unsigned max_inputs;
+      unsigned max_outputs;
+   } stages[] = {
+      { MESA_SHADER_VERTEX, 16, 16 },
+      { MESA_SHADER_FRAGMENT, 16, 4 },
+      { MESA_SHADER_COMPUTE, 0, 0 },
+   };
 
-   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_VERTEX];
-   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
-   /* PCO emits the Rogue integer ALU ops directly. Without this the GL
-    * frontend keeps ints as floats and e.g. a loop bound uniform arrives in
-    * the shader as 0x40a00000 instead of 5.
-    */
-   caps->integers = true;
-   /* Engineering caps: PCO does its own allocation, so these only bound
-    * what the frontend is allowed to hand us.
-    */
-   caps->max_instructions = 16384;
-   caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 1024;
-   caps->max_control_flow_depth = 8;
-   caps->max_inputs = 16;
-   caps->max_outputs = 16;
-   caps->max_const_buffer0_size = 4096;
-   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
-   caps->max_const_buffers = 13;
-   /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
-    * bank when the driver has no hardware atomic banks), and four images.
-    */
-   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
-   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
-   caps->max_hw_atomic_counters = 0;
-   caps->max_hw_atomic_counter_buffers = 0;
-   /* PCO carries a dynamic UBO index in descriptor lane 1. */
-   caps->indirect_const_addr = true;
-   caps->max_temps = 64;
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+      struct pipe_shader_caps *caps =
+         (struct pipe_shader_caps *)&pscreen->shader_caps[stages[i].stage];
 
-   /* ES2 requires at least one texture image unit in every stage even when
-    * the shader has no samplers. Texture sampling itself is not implemented
-    * yet; the units are only reservable so a context can be created and
-    * shaders that actually sample fail in PCO instead of asserting here.
-    */
-   caps->max_texture_samplers = 16;
-   caps->max_sampler_views = 16;
+      caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+      /* PCO emits the Rogue integer ALU ops directly. Without this the GL
+       * frontend keeps ints as floats and e.g. a loop bound uniform arrives in
+       * the shader as 0x40a00000 instead of 5.
+       */
+      caps->integers = true;
+      /* Engineering caps: PCO does its own allocation, so these only bound
+       * what the frontend is allowed to hand us.
+       */
+      caps->max_instructions = 16384;
+      caps->max_alu_instructions = 16384;
+      caps->max_tex_instructions = 1024;
+      caps->max_control_flow_depth = 8;
+      caps->max_inputs = stages[i].max_inputs;
+      caps->max_outputs = stages[i].max_outputs;
+      caps->max_const_buffer0_size = 4096;
+      /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
+      caps->max_const_buffers = 13;
+      /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
+       * bank when the driver has no hardware atomic banks), and four images.
+       */
+      caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
+      caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
+      caps->max_hw_atomic_counters = 0;
+      caps->max_hw_atomic_counter_buffers = 0;
+      /* PCO carries a dynamic UBO index in descriptor lane 1. */
+      caps->indirect_const_addr = true;
+      caps->max_temps = 64;
 
-   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_FRAGMENT];
-   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
-   caps->integers = true;
-   caps->max_instructions = 16384;
-   caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 1024;
-   caps->max_control_flow_depth = 8;
-   caps->max_inputs = 16;
-   caps->max_outputs = 4;
-   caps->max_const_buffer0_size = 4096;
-   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
-   caps->max_const_buffers = 13;
-   /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
-    * bank when the driver has no hardware atomic banks), and four images.
-    */
-   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
-   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
-   caps->max_hw_atomic_counters = 0;
-   caps->max_hw_atomic_counter_buffers = 0;
-   /* PCO carries a dynamic UBO index in descriptor lane 1. */
-   caps->indirect_const_addr = true;
-   caps->max_temps = 64;
-
-   caps->max_texture_samplers = 16;
-   caps->max_sampler_views = 16;
-
-   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_COMPUTE];
-   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
-   caps->integers = true;
-   caps->max_instructions = 16384;
-   caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 1024;
-   caps->max_control_flow_depth = 8;
-   caps->max_const_buffer0_size = 4096;
-   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
-   caps->max_const_buffers = 13;
-   caps->indirect_const_addr = true;
-   caps->max_temps = 64;
-   caps->max_texture_samplers = 16;
-   caps->max_sampler_views = 16;
-   /* Four SSBOs plus four atomic-counter buffers, and four images. */
-   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
-   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
-   caps->max_hw_atomic_counters = 0;
-   caps->max_hw_atomic_counter_buffers = 0;
+      /* ES2 requires at least one texture image unit in every stage even
+       * when the shader has no samplers: the units are reservable so a
+       * context can be created and shaders that actually sample are handled
+       * by PCO.
+       */
+      caps->max_texture_samplers = 16;
+      caps->max_sampler_views = 16;
+   }
 }
 
 static void
@@ -417,6 +361,10 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_varyings = 16;
    caps->max_texture_cube_levels = 13;
    caps->max_texture_3d_levels = 12;
+   /* TEXSTATE can describe more layers, but the array cap also covers
+    * renderable depth/stencil. Qualify twiddled ZLS on small nonzero mips
+    * and high slices before advertising the ES 3.0 minimum of 256.
+    */
    caps->max_texture_array_layers = 64;
 
    /* PIPE_TEXTURE_RECT is unsupported. */
@@ -513,252 +461,157 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_stream_output_interleaved_components = 64;
    caps->stream_output_pause_resume = true;
    caps->max_vertex_streams = 1;
-
-   screen->max_render_size = 4096;
 }
 
 /* ---------------------------------------------------------------------- */
-/* Accepted writer records                                                */
+/* Accepted shared-buffer accesses                                        */
 /* ---------------------------------------------------------------------- */
 
-static bool
-powervr_writer_record_has_bo(const struct powervr_writer_record *record,
-                             const struct pvr_drm_bo *bo)
-{
-   for (unsigned i = 0; i < record->count; i++) {
-      if (record->bo[i] == bo)
-         return true;
-   }
-
-   return false;
-}
-
 bool
-powervr_writer_record_create(struct powervr_screen *screen,
-                             struct powervr_batch *batch,
-                             struct powervr_writer_record **out)
+powervr_publish_accesses(struct powervr_screen *screen,
+                         const struct powervr_batch *batch,
+                         const struct pvr_drm_bo *only_bo)
 {
-   struct powervr_writer_record *record;
-   unsigned count = 0, i = 0;
-
-   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-      if (ref->write)
-         count++;
-   }
-
-   *out = NULL;
-   if (!count)
-      return true;
-
-   record = CALLOC_VARIANT_LENGTH_STRUCT(
-      powervr_writer_record, count * sizeof(record->bo[0]));
-   if (!record)
-      return false;
-
-   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-      if (!ref->write)
-         continue;
-
-      pvr_drm_bo_ref(ref->bo);
-      record->bo[i++] = ref->bo;
-   }
-   record->count = i;
-   screen->base.fence_reference(&screen->base, &record->fence, batch->fence);
-   *out = record;
-   return true;
-}
-
-void
-powervr_writer_record_destroy(struct powervr_screen *screen,
-                              struct powervr_writer_record *record)
-{
-   if (!record)
-      return;
-
-   for (unsigned i = 0; i < record->count; i++)
-      pvr_drm_bo_unref(record->bo[i]);
-
-   screen->base.fence_reference(&screen->base, &record->fence, NULL);
-   FREE(record);
-}
-
-void
-powervr_writer_record_insert(struct powervr_screen *screen,
-                             struct powervr_writer_record *record)
-{
-   list_addtail(&record->link, &screen->writers);
-}
-
-/* Wait for a fence if the dma-buf publication could not be done. A completed
- * writer is a valid publication; a failed wait keeps the record pinned.
- */
-static bool
-powervr_publish_wait(struct pipe_fence_handle *fence)
-{
-   if (powervr_fence_wait(fence, OS_TIMEOUT_INFINITE, POWERVR_WAIT_PUBLISH))
-      return true;
-
-   mesa_loge("powervr: writer completion wait failed; keeping ownership");
-   return false;
-}
-
-void
-powervr_writer_records_prune(struct powervr_screen *screen)
-{
-   struct list_head done;
-
-   list_inithead(&done);
-
-   simple_mtx_lock(&screen->writer_lock);
-   list_for_each_entry_safe (struct powervr_writer_record, record,
-                             &screen->writers, link) {
-      if (record->fence &&
-          !powervr_fence_wait(record->fence, 0, POWERVR_WAIT_WRITER_REAP))
-         continue;
-
-      list_del(&record->link);
-      list_addtail(&record->link, &done);
-   }
-   simple_mtx_unlock(&screen->writer_lock);
-
-   list_for_each_entry_safe (struct powervr_writer_record, record, &done, link) {
-      list_del(&record->link);
-      powervr_writer_record_destroy(screen, record);
-   }
-}
-
-bool
-powervr_publish_bo_writers(struct powervr_screen *screen,
-                           struct pvr_drm_bo *bo)
-{
-   struct util_dynarray fences;
-   struct list_head done;
+   int fence_fd = -1;
    bool ok = true;
-   int bo_fd = -1;
 
-   util_dynarray_init(&fences, NULL);
-   list_inithead(&done);
-
-   /* Snapshot under the lock: a first-time export must not miss a write that
-    * was accepted just before it, or report a fence for unproven work.
-    */
-   simple_mtx_lock(&screen->writer_lock);
-   if (p_atomic_read(&screen->submit_unproven)) {
-      simple_mtx_unlock(&screen->writer_lock);
-      ok = false;
-      goto out;
-   }
-   list_for_each_entry_safe (struct powervr_writer_record, record,
-                             &screen->writers, link) {
-      if (!powervr_writer_record_has_bo(record, bo))
+   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+      if (only_bo ? ref->bo != only_bo : !pvr_drm_bo_is_shared(ref->bo))
          continue;
 
-      if (record->fence &&
-          powervr_fence_wait(record->fence, 0, POWERVR_WAIT_PUBLISH)) {
-         list_del(&record->link);
-         list_addtail(&record->link, &done);
-         continue;
-      }
-
-      struct pipe_fence_handle **fence =
-         util_dynarray_grow(&fences, struct pipe_fence_handle *, 1);
-      if (!fence) {
+      if (fence_fd < 0)
+         fence_fd = screen->base.fence_get_fd(&screen->base, batch->fence);
+      if (fence_fd < 0) {
          ok = false;
          break;
       }
-      *fence = NULL;
-      screen->base.fence_reference(&screen->base, fence, record->fence);
-   }
-   simple_mtx_unlock(&screen->writer_lock);
 
-   list_for_each_entry_safe (struct powervr_writer_record, record, &done, link) {
-      list_del(&record->link);
-      powervr_writer_record_destroy(screen, record);
-   }
-
-   if (!ok || !fences.size)
-      goto out;
-
-   /* A failed BO export is not an error by itself: the checked wait below is
-    * the publication fallback.
-    */
-   const int export_ret = pvr_drm_bo_export(bo, &bo_fd);
-   if (export_ret) {
-      if (unlikely(screen->wait_stats))
-         mesa_logi("powervr: publish fallback: BO export failed (%d)", export_ret);
-      bo_fd = -1;
-   }
-
-   util_dynarray_foreach (&fences, struct pipe_fence_handle *, fence) {
-      bool published = false;
-      int fence_fd = bo_fd >= 0
-         ? screen->base.fence_get_fd(&screen->base, *fence) : -1;
-
-      if (bo_fd >= 0 && fence_fd < 0 && unlikely(screen->wait_stats))
-         mesa_logi("powervr: publish fallback: fence export failed (errno %d)", errno);
-
-      if (bo_fd >= 0 && fence_fd >= 0) {
-         struct dma_buf_import_sync_file import = {
-            .flags = DMA_BUF_SYNC_WRITE,
-            .fd = fence_fd,
-         };
-
-         if (ioctl(bo_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import) == 0)
-            published = true;
-         else if (unlikely(screen->wait_stats))
-            mesa_logi("powervr: publish fallback: fence import failed (errno %d)", errno);
+      int bo_fd;
+      if (pvr_drm_bo_export(ref->bo, &bo_fd)) {
+         ok = false;
+         break;
       }
 
-      if (fence_fd >= 0)
-         close(fence_fd);
-
-      if (!published)
-         ok = powervr_publish_wait(*fence) && ok;
+      struct dma_buf_import_sync_file import = {
+         .flags = ref->write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ,
+         .fd = fence_fd,
+      };
+      ok = drmIoctl(bo_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import) == 0;
+      close(bo_fd);
+      if (!ok)
+         break;
    }
 
-out:
-   if (bo_fd >= 0)
-      close(bo_fd);
-
-   util_dynarray_foreach (&fences, struct pipe_fence_handle *, fence)
-      screen->base.fence_reference(&screen->base, fence, NULL);
-   util_dynarray_fini(&fences);
-
+   if (fence_fd >= 0)
+      close(fence_fd);
    return ok;
 }
 
-void
-powervr_writer_records_fini(struct powervr_screen *screen)
+/* The caller holds writer_lock and borrows the result. */
+struct pipe_fence_handle *
+powervr_unpublished_fence(struct powervr_screen *screen,
+                           const struct pvr_drm_bo *bo, bool write)
 {
-   struct list_head done;
+   if (likely(!screen->num_unpublished))
+      return NULL;
 
-   list_inithead(&done);
-
-   simple_mtx_lock(&screen->writer_lock);
-   list_for_each_entry_safe (struct powervr_writer_record, record,
-                             &screen->writers, link) {
-      if (record->fence &&
-          !powervr_fence_wait(record->fence, OS_TIMEOUT_INFINITE,
-                              POWERVR_WAIT_IDLE)) {
-         /* Cannot prove completion: retain the owners rather than free
-          * memory the GPU may still write.
-          */
-         mesa_loge("powervr: writer completion unproven at teardown; "
-                   "retaining %u BO(s)", record->count);
+   list_for_each_entry (struct powervr_batch, batch, &screen->accesses, access_link) {
+      if (!batch->unpublished)
          continue;
+      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+         if (ref->bo == bo && (write || ref->write) &&
+             !powervr_fence_wait(batch->fence, 0, POWERVR_WAIT_PUBLISH))
+            return batch->fence;
       }
-
-      list_del(&record->link);
-      list_addtail(&record->link, &done);
    }
-   simple_mtx_unlock(&screen->writer_lock);
+   return NULL;
+}
 
-   list_for_each_entry_safe (struct powervr_writer_record, record, &done, link) {
-      list_del(&record->link);
-      powervr_writer_record_destroy(screen, record);
+bool
+powervr_wait_unpublished(struct powervr_screen *screen, struct pvr_drm_bo *bo,
+                         bool write, bool dontblock)
+{
+   if (!pvr_drm_bo_is_shared(bo))
+      return true;
+
+   struct pipe_screen *pscreen = &screen->base;
+   int64_t deadline = 0;
+   for (;;) {
+      struct pipe_fence_handle *wait = NULL;
+
+      simple_mtx_lock(&screen->writer_lock);
+      if (p_atomic_read(&screen->submit_unproven)) {
+         simple_mtx_unlock(&screen->writer_lock);
+         return false;
+      }
+      pscreen->fence_reference(pscreen, &wait,
+                                powervr_unpublished_fence(screen, bo, write));
+      simple_mtx_unlock(&screen->writer_lock);
+
+      if (!wait)
+         return true;
+      if (!deadline && !dontblock)
+         deadline = os_time_get_nano() + POWERVR_SHARED_FALLBACK_NS;
+      const int64_t remaining = deadline ? deadline - os_time_get_nano() : 0;
+      const bool ok = remaining > 0 && powervr_fence_wait(wait, remaining,
+                                                           POWERVR_WAIT_PUBLISH);
+      pscreen->fence_reference(pscreen, &wait, NULL);
+      if (!ok)
+         return false;
    }
+}
 
-   simple_mtx_destroy(&screen->writer_lock);
+bool
+powervr_share_bo(struct powervr_screen *screen, struct pvr_drm_bo *bo)
+{
+   struct pipe_screen *pscreen = &screen->base;
+   int64_t deadline = 0;
+
+   for (;;) {
+      struct pipe_fence_handle *wait = NULL;
+
+      simple_mtx_lock(&screen->writer_lock);
+      if (p_atomic_read(&screen->submit_unproven)) {
+         simple_mtx_unlock(&screen->writer_lock);
+         return false;
+      }
+      if (pvr_drm_bo_is_shared(bo)) {
+         pscreen->fence_reference(pscreen, &wait,
+                                   powervr_unpublished_fence(screen, bo, true));
+      } else {
+         list_for_each_entry (struct powervr_batch, batch, &screen->accesses,
+                              access_link) {
+            util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+               if (ref->bo != bo)
+                  continue;
+               if (!powervr_fence_wait(batch->fence, 0, POWERVR_WAIT_PUBLISH) &&
+                   !powervr_publish_accesses(screen, batch, bo))
+                  pscreen->fence_reference(pscreen, &wait, batch->fence);
+               break;
+            }
+            if (wait)
+               break;
+         }
+         if (!wait)
+            pvr_drm_bo_mark_shared(bo);
+      }
+      simple_mtx_unlock(&screen->writer_lock);
+
+      if (!wait)
+         return true;
+
+      /* Don't exclude other contexts that might be needed for progress. A
+       * different batch may have accepted while unlocked; search again.
+       */
+      if (!deadline)
+         deadline = os_time_get_nano() + POWERVR_SHARED_FALLBACK_NS;
+      const int64_t remaining = deadline - os_time_get_nano();
+      bool ok = remaining > 0 && powervr_fence_wait(wait, remaining,
+                                                    POWERVR_WAIT_PUBLISH);
+      pscreen->fence_reference(pscreen, &wait, NULL);
+      if (!ok)
+         return false;
+   }
 }
 
 /* Accounted GEM bytes would cross the soft waterline for this request. */
@@ -777,6 +630,19 @@ powervr_resident_above(struct powervr_screen *screen, uint64_t request_B)
    return projected > screen->resident_waterline_B;
 }
 
+/* Reap signalled owners without blocking, then trim idle storage. */
+static void
+powervr_reap_trim_idle(struct powervr_context *ctx)
+{
+   powervr_context_reap_completed(ctx);
+   powervr_arena_trim(ctx->screen);
+   powervr_pool_trim(&ctx->screen->general_pool);
+   powervr_pool_trim(&ctx->screen->pds_pool);
+   powervr_pool_trim(&ctx->screen->usc_pool);
+   powervr_dataset_trim_idle(ctx);
+   powervr_transfer_cache_fini(ctx);
+}
+
 bool
 powervr_resident_recover(struct powervr_context *ctx,
                          uint64_t request_B,
@@ -784,50 +650,24 @@ powervr_resident_recover(struct powervr_context *ctx,
 {
    struct powervr_screen *screen = ctx->screen;
    const bool over = powervr_resident_above(screen, request_B);
-   bool waited = false;
 
    if (!over && !alloc_failed)
       return false;
 
-   simple_mtx_lock(&screen->arena_cache.lock);
-   screen->arena_cache.pressure_count++;
-   simple_mtx_unlock(&screen->arena_cache.lock);
+   powervr_reap_trim_idle(ctx);
 
-   /* (1) Reap signalled render and CDM owners without blocking. */
-   powervr_context_reap_completed(ctx);
-
-   /* (2) Trim idle arena chunks and unreferenced long-lived pool blocks, then
-    * this context's idle framebuffer states.
-    */
-   powervr_arena_trim(screen);
-   powervr_pool_trim(&screen->general_pool);
-   powervr_pool_trim(&screen->pds_pool);
-   powervr_pool_trim(&screen->usc_pool);
-   powervr_framebuffer_trim_idle(ctx);
-
-   /* (3) Keep at most two excess submissions of either kind in flight.
-    * A real allocation failure can wait for one owner below the line.
+   /* Reaping and trimming can already make room. Only wait if the request
+    * still crosses the waterline, or a real allocation failure needs recovery.
     */
    const unsigned submitted = powervr_context_submitted_count(ctx);
 
-   if ((over && submitted > 2) || (alloc_failed && submitted > 0)) {
-      simple_mtx_lock(&screen->arena_cache.lock);
-      screen->arena_cache.pressure_wait_count++;
-      simple_mtx_unlock(&screen->arena_cache.lock);
-
-      waited = powervr_context_wait_oldest(ctx);
-      if (!waited)
+   if ((submitted > 2 && powervr_resident_above(screen, request_B)) ||
+       (alloc_failed && submitted > 0)) {
+      if (!powervr_context_wait_oldest(ctx))
          return false;
-   }
 
-   /* (4) One more non-blocking reap/trim after the oldest retired. */
-   if (waited) {
-      powervr_context_reap_completed(ctx);
-      powervr_arena_trim(screen);
-      powervr_pool_trim(&screen->general_pool);
-      powervr_pool_trim(&screen->pds_pool);
-      powervr_pool_trim(&screen->usc_pool);
-      powervr_framebuffer_trim_idle(ctx);
+      /* One more non-blocking reap/trim after the oldest retired. */
+      powervr_reap_trim_idle(ctx);
    }
 
    return true;
@@ -860,6 +700,15 @@ powervr_screen_programs_init(struct powervr_screen *screen)
    if (!screen->pco)
       return false;
 
+   /* The firmware const-size field uses the ordinary pixel-event program,
+    * not the EOR program whose code/data are uploaded by render batches.
+    */
+   pdsc_program *event = pdsc_precomp_pixel_event_variant(NULL, 0);
+   if (!event)
+      return false;
+   screen->pixel_event_data_dwords = pdsc_program_data_size(event) / sizeof(uint32_t);
+   ralloc_free(event);
+
    pco_freeze_perf_options(screen->pco);
    pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
@@ -884,10 +733,8 @@ void
 powervr_screen_programs_fini(struct powervr_screen *screen)
 {
    powervr_disk_fini(screen);
-   for (unsigned kind = 0; kind < POWERVR_PDS_TEMPLATE_KINDS; kind++) {
-      for (unsigned shape = 0; shape < POWERVR_PDS_TEMPLATE_SHAPES; shape++)
-         ralloc_free(screen->pds_templates[kind][shape]);
-   }
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->pds_templates); i++)
+      ralloc_free(screen->pds_templates[i]);
 
    if (screen->programs) {
       hash_table_foreach (screen->programs, entry) {
@@ -910,8 +757,8 @@ powervr_screen_pools_fini(struct powervr_screen *screen)
    powervr_screen_programs_fini(screen);
    powervr_usc_cache_fini(screen);
 
-   /* Writer records own BO references: release them before the DRM device. */
-   powervr_writer_records_fini(screen);
+   assert(list_is_empty(&screen->accesses));
+   simple_mtx_destroy(&screen->writer_lock);
 
    powervr_sync_fini(screen);
 
@@ -1019,7 +866,10 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
     * setting, including zero (proactive pressure off), overrides the
     * default; a negative value is invalid and keeps it.
     */
-   screen->resident_waterline_B = 128ULL * 1024 * 1024;
+   /* Keep enough headroom for apps like SuperTuxKart and Firefox WebRender
+    * without constantly trimming idle HWRT datasets, arena chunks and pools.
+    */
+   screen->resident_waterline_B = 512ULL * 1024 * 1024;
    {
       const int64_t mib =
          debug_get_num_option("POWERVR_RESIDENT_WATERLINE_MIB", -1);
@@ -1033,10 +883,8 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
 
    powervr_usc_cache_init(screen);
 
-   screen->attachment_zls =
-      debug_get_bool_option("POWERVR_ATTACHMENT_ZLS", false);
    simple_mtx_init(&screen->writer_lock, mtx_plain);
-   list_inithead(&screen->writers);
+   list_inithead(&screen->accesses);
 
    if (!powervr_screen_programs_init(screen) || !powervr_sync_init(screen))
       goto err_pools;

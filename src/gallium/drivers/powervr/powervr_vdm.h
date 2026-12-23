@@ -123,6 +123,7 @@ struct powervr_frag_params {
    uint64_t pbe_reg_words[8][3];
 
    uint64_t bgnd_words[3];
+   uint64_t pr_bgnd_words[3];
 
    uint32_t pixel_ctl;
    uint32_t isp_ctl_bits;
@@ -130,13 +131,9 @@ struct powervr_frag_params {
    bool depth_bias_is_int;
 
    uint32_t eot_pds_data_offset;
+   uint32_t pixel_event_data_dwords;
 
    struct powervr_zls zls;
-
-   uint64_t bgobj_depth;
-   uint32_t bgobj_stencil;
-   bool bgobj_depth_present;
-   bool bgobj_stencil_present;
 
    bool enable_bg_tag;
    bool process_empty_tiles;

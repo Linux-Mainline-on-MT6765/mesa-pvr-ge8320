@@ -17,6 +17,8 @@
 #include "util/u_math.h"
 
 #include "drm-uapi/dma-buf.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "frontend/winsys_handle.h"
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
@@ -38,6 +40,7 @@
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_compute.h"
+#include "powervr_pack.h"
 #include "powervr_disk_cache.h"
 #include "powervr_draw.h"
 #include "powervr_fb.h"
@@ -49,6 +52,7 @@
 #include "powervr_shader.h"
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
+#include "powervr_screen.h"
 #include "powervr_transfer.h"
 #include "powervr_vdm.h"
 #include "powervr_xfb.h"
@@ -253,7 +257,6 @@ test_clear_color(void)
    /* The A1R5G5B5 PBE pack happens after the RGBA8 tile clear. */
    powervr_get_hw_clear_color(PIPE_FORMAT_B5G5R5A1_UNORM, &color, packed);
    CHECK_EQ(packed[0], 0xff8000ff);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_B5G5R5A1_UNORM), 1);
 
    color = (union pipe_color_union){ .ui = { 1, 2, 3, 2 } };
    powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
@@ -261,6 +264,18 @@ test_clear_color(void)
    color.ui[3] = 5;
    powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
    CHECK_EQ(packed[0], 0xc0300801);
+
+   /* The packed clear words must unpack into the ReadPixels UINT32 stage. */
+   const uint32_t colors[][4] = { { 755, 658, 183, 2 }, { 786, 131, 835, 1 } };
+   const uint32_t words[] = { 0x8b7a4af3, 0x74320f12 };
+   for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
+      uint32_t stage[4];
+      memcpy(color.ui, colors[i], sizeof(color.ui));
+      powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
+      CHECK_EQ(packed[0], words[i]);
+      util_format_unpack_rgba(PIPE_FORMAT_R10G10B10A2_UINT, stage, packed, 1);
+      CHECK(!memcmp(stage, colors[i], sizeof(stage)));
+   }
 
    color = (union pipe_color_union){ .ui = { 256, UINT32_MAX, 42, 0 } };
    powervr_get_hw_clear_color(PIPE_FORMAT_R8G8B8A8_UINT, &color, packed);
@@ -441,7 +456,7 @@ test_pixel_merge(void)
    const struct powervr_framebuffer_state fb = {
       .nr_atts = 2,
       .nr_present = 1,
-      .att[0].present = true,
+      .color_mask = BITFIELD_BIT(0),
    };
    struct powervr_variant variant = { 0 };
    variant.key.blend_rt[1].blend_enable = true;
@@ -493,6 +508,148 @@ test_ppp_depth_feedback(void)
 }
 
 static void
+test_ppp_terminate_edges(void)
+{
+   static const struct {
+      uint32_t minx, miny, maxx, maxy;
+      uint32_t left, top, right, bottom;
+   } cases[] = {
+      /* Exclusive pixel edges on both sides of a 16x16 boundary. */
+      { 0, 0, 15, 15, 0, 0, 0, 0 },
+      { 0, 0, 16, 16, 0, 0, 0, 0 },
+      { 0, 0, 17, 17, 0, 0, 1, 1 },
+      { 15, 15, 16, 16, 0, 0, 0, 0 },
+      { 15, 15, 17, 17, 0, 0, 1, 1 },
+      { 16, 16, 17, 17, 1, 1, 1, 1 },
+      { 1, 2, 31, 33, 0, 0, 1, 2 },
+      /* NPOT framebuffer edges: 1280x800 and one pixel less in each axis. */
+      { 0, 0, 1280, 800, 0, 0, 79, 49 },
+      { 0, 0, 1279, 799, 0, 0, 79, 49 },
+      { 1264, 784, 1280, 800, 79, 49, 79, 49 },
+      { 1265, 785, 1280, 800, 79, 49, 79, 49 },
+      { 64, 32, 1279, 799, 4, 2, 79, 49 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      uint32_t words[3];
+      struct ROGUE_TA_STATE_TERMINATE0 term0;
+      struct ROGUE_TA_STATE_TERMINATE1 term1;
+
+      CHECK_EQ(powervr_ppp_pack_terminate_pixels(words, cases[i].minx,
+                                                 cases[i].miny, cases[i].maxx,
+                                                 cases[i].maxy), 3);
+      ROGUE_TA_STATE_TERMINATE0_unpack(&words[1], &term0);
+      ROGUE_TA_STATE_TERMINATE1_unpack(&words[2], &term1);
+      CHECK_EQ(term1.clip_left, cases[i].left);
+      CHECK_EQ(term0.clip_top, cases[i].top);
+      CHECK_EQ(term0.clip_right, cases[i].right);
+      CHECK_EQ(term0.clip_bottom, cases[i].bottom);
+   }
+
+   /* The full 1280x800 framebuffer is exactly the old full terminate. */
+   uint32_t clipped[3], full[3];
+   powervr_ppp_pack_terminate_pixels(clipped, 0, 0, 1280, 800);
+   powervr_ppp_pack_terminate(full, 0, 0, 1280 / 16 - 1, 800 / 16 - 1);
+   CHECK(!memcmp(clipped, full, sizeof(clipped)));
+}
+
+static uint32_t
+pixel_event_data_dwords(void)
+{
+   pdsc_program *event = pdsc_precomp_pixel_event_variant(NULL, 0);
+   CHECK(event);
+   const uint32_t dwords = pdsc_program_data_size(event) / sizeof(uint32_t);
+   ralloc_free(event);
+   return dwords;
+}
+
+/* The two background triplets in the fragment stream are independent:
+ * the second one is the partial-render restore program, not a copy of the
+ * initial tag.
+ */
+static void
+test_pr_background_words(const struct pvr_device_info *info)
+{
+   uint8_t stream[1024] = { 0 };
+   struct powervr_frag_params params = {
+      .pixel_event_data_dwords = pixel_event_data_dwords(),
+   };
+   const uint64_t bgnd[3] = { 0x1111111122222222ull, 0x3333333344444444ull,
+                              0x5555555566666666ull };
+   const uint64_t pr[3] = { 0x7777777788888888ull, 0x99999999aaaaaaaaull,
+                            0xbbbbbbbbccccccccull };
+
+   memcpy(params.bgnd_words, bgnd, sizeof(bgnd));
+   memcpy(params.pr_bgnd_words, pr, sizeof(pr));
+   const uint32_t len = powervr_vdm_pack_frag_stream(stream, &params, info);
+   CHECK(len && len <= sizeof(stream));
+
+   const uint64_t *words = (const uint64_t *)stream;
+   const unsigned count = len / sizeof(uint64_t);
+   unsigned bgnd_at = UINT32_MAX, pr_at = UINT32_MAX, repeats = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      if (words[i] == bgnd[0])
+         bgnd_at = i;
+      else if (words[i] == pr[0])
+         pr_at = i;
+      else if (words[i] == bgnd[0] || words[i] == pr[0])
+         repeats++;
+   }
+   CHECK(bgnd_at != UINT32_MAX && pr_at != UINT32_MAX);
+   CHECK_EQ(repeats, 0);
+   CHECK(bgnd_at < pr_at);
+   for (unsigned w = 0; w < 3; ++w) {
+      CHECK_EQ(words[bgnd_at + w], bgnd[w]);
+      CHECK_EQ(words[pr_at + w], pr[w]);
+   }
+
+   /* Without a separate PR restore the second triplet repeats the first,
+    * which is what the stream looked like before the split.
+    */
+   memcpy(params.pr_bgnd_words, bgnd, sizeof(bgnd));
+   powervr_vdm_pack_frag_stream(stream, &params, info);
+   unsigned seen = 0;
+   for (unsigned i = 0; i < count; ++i)
+      seen += words[i] == bgnd[0];
+   CHECK_EQ(seen, 2);
+}
+
+static void
+test_mrt_load_masks(void)
+{
+   struct powervr_batch *batch = rzalloc(NULL, struct powervr_batch);
+   CHECK(batch);
+
+   /* First use of two slots: both need their old contents. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(0) | BITFIELD_BIT(2), 0);
+   CHECK_EQ(batch->rt_load_mask, BITFIELD_BIT(0) | BITFIELD_BIT(2));
+   CHECK_EQ(batch->rt_store_mask, BITFIELD_BIT(0) | BITFIELD_BIT(2));
+
+   /* A later slot joins the loads; an already defined slot does not. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(1) | BITFIELD_BIT(2), 0);
+   CHECK_EQ(batch->rt_load_mask,
+            BITFIELD_BIT(0) | BITFIELD_BIT(1) | BITFIELD_BIT(2));
+
+   /* A first full clear of a slot drops its load, but it is still stored. */
+   ralloc_free(batch);
+   batch = rzalloc(NULL, struct powervr_batch);
+   CHECK(batch);
+   powervr_batch_note_color(batch, BITFIELD_BIT(0) | BITFIELD_BIT(2),
+                            BITFIELD_BIT(0) | BITFIELD_BIT(2));
+   CHECK_EQ(batch->rt_load_mask, 0);
+   CHECK_EQ(batch->rt_store_mask, BITFIELD_BIT(0) | BITFIELD_BIT(2));
+
+   /* Mixed clear: a written-but-uncleared target still loads. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(1), 0);
+   CHECK_EQ(batch->rt_load_mask, BITFIELD_BIT(1));
+
+   /* A partial write to an already stored target adds no load. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(0), 0);
+   CHECK_EQ(batch->rt_load_mask, BITFIELD_BIT(1));
+
+   ralloc_free(batch);
+}
+
+static void
 test_ppp_terminate(void)
 {
    uint32_t words[3];
@@ -501,7 +658,7 @@ test_ppp_terminate(void)
    struct ROGUE_TA_STATE_TERMINATE0 term0;
    struct ROGUE_TA_STATE_TERMINATE1 term1;
 
-   count = powervr_ppp_pack_terminate(words, 5, 4);
+   count = powervr_ppp_pack_terminate(words, 1, 2, 4, 3);
    CHECK_EQ(count, 3);
 
    ROGUE_TA_STATE_HEADER_unpack(&words[0], &header);
@@ -510,10 +667,11 @@ test_ppp_terminate(void)
    ROGUE_TA_STATE_TERMINATE0_unpack(&words[1], &term0);
    CHECK_EQ(term0.clip_right, 4);
    CHECK_EQ(term0.clip_bottom, 3);
+   CHECK_EQ(term0.clip_top, 2);
 
    ROGUE_TA_STATE_TERMINATE1_unpack(&words[2], &term1);
    CHECK_EQ(term1.render_target, 0);
-   CHECK_EQ(term1.clip_left, 0);
+   CHECK_EQ(term1.clip_left, 1);
 }
 
 static void
@@ -746,7 +904,9 @@ test_frag_stream(const struct pvr_device_info *info)
                                    &isp_ctl,
                                    &pixel_ctl);
 
+   const uint32_t event_dwords = pixel_event_data_dwords();
    params = (struct powervr_frag_params){
+      .pixel_event_data_dwords = event_dwords,
       .scissor_addr = PVR_DEV_ADDR(0x3000),
       .depth_bias_addr = PVR_DEV_ADDR(0x5000),
       .depth_bias_is_int = true,
@@ -814,6 +974,13 @@ test_frag_stream(const struct pvr_device_info *info)
    }
 
    {
+      struct ROGUE_CR_EVENT_PIXEL_PDS_INFO event_info;
+      ROGUE_CR_EVENT_PIXEL_PDS_INFO_unpack(&stream[356], &event_info);
+      CHECK_EQ(event_info.const_size, DIV_ROUND_UP(event_dwords,
+               ROGUE_CR_EVENT_PIXEL_PDS_INFO_CONST_SIZE_UNIT_SIZE));
+   }
+
+   {
       uint32_t word;
       struct ROGUE_CR_EVENT_PIXEL_PDS_DATA data;
 
@@ -861,22 +1028,20 @@ test_zls_plan(const struct pvr_device_info *info)
    CHECK_EQ(usage.write, z | s);
 
    const struct {
-      unsigned present, read, write, load, store;
-      bool drawn, eligible;
+      unsigned present, load, store;
+      bool drawn;
    } cases[] = {
-      { 0,     z | s, z | s, 0,     0,     true,  true },
-      { z,     0,     0,     0,     0,     true,  true },
-      { z,     z,     0,     z,     0,     true,  true },
-      { z,     0,     z,     z,     z,     true,  true },
-      { s,     s,     0,     s,     0,     true,  true },
-      { s,     0,     s,     s,     s,     true,  true },
-      { z,     0,     0,     z,     z,     true,  false },
-      { z | s, z,     s,     z | s, z | s, true,  false },
-      { z | s, 0,     0,     0,     0,     false, false },
+      { 0,     0,     0,     true },
+      { z,     z,     z,     true },
+      { s,     s,     s,     true },
+      { z | s, z | s, z | s, true },
+      { z | s, 0,     0,     false },
    };
 
+   const uint32_t event_dwords = pixel_event_data_dwords();
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
       struct powervr_frag_params params = {
+         .pixel_event_data_dwords = event_dwords,
          .zls = {
             .present = true,
             .has_depth = cases[i].present & z,
@@ -887,8 +1052,7 @@ test_zls_plan(const struct pvr_device_info *info)
             .sload_addr = PVR_DEV_ADDR(0x8000),
          },
       };
-      usage = (struct powervr_zs_usage){ cases[i].read, cases[i].write };
-      powervr_zls_plan(&params.zls, usage, cases[i].drawn, cases[i].eligible);
+      powervr_zls_plan(&params.zls, cases[i].drawn);
       alignas(8) uint8_t stream[POWERVR_FRAG_STREAM_SIZE];
       CHECK_EQ(powervr_vdm_pack_frag_stream(stream, &params, info), sizeof(stream));
       struct ROGUE_CR_ISP_ZLSCTL ctl;
@@ -952,8 +1116,101 @@ test_tiles_in_flight(const struct pvr_device_info *info)
 }
 
 static void
+test_large_array(const struct pvr_device_info *info)
+{
+   const unsigned layers[] = { 63, 64, 65, 127, 128, 255 };
+   struct powervr_resource res = {
+      .base = {
+         .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
+         .width0 = 33, .height0 = 9, .depth0 = 1, .array_size = 256,
+         .last_level = 1,
+      },
+      .dev_addr = PVR_DEV_ADDR(UINT64_C(0x1fffff000)),
+   };
+   struct pipe_sampler_view templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
+      .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      .u.tex = { .first_level = 1, .last_level = 1, .last_layer = 255 },
+   };
+   struct powervr_sampler_view view = { 0 };
+   struct ROGUE_TEXSTATE_IMAGE_WORD1 w;
+   uint32_t words[2];
+   if (!powervr_layout_init(&res.layout, res.base.format, 33, 9, 1, 256, 1,
+                            true, 4096, 1) ||
+       !powervr_pack_image_view(&view, &res.base, &templ, info)) {
+      CHECK(false);
+      return;
+   }
+   memcpy(words, &view.words[1], sizeof(words));
+   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(words, &w);
+   CHECK_EQ(w.depth, 255);
+
+   uint8_t *map = calloc(1, res.layout.total_size);
+   uint32_t payload[256];
+   CHECK(map);
+   if (!map)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(payload); i++)
+      payload[i] = 0xb000 + i;
+   powervr_layout_copy_in(&res.layout, map, 1, 0, 3, 2, 0, 1, 1, 256,
+                          payload, 4, 4);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(layers); i++) {
+      const unsigned layer = layers[i];
+      const uint64_t delta = (uint64_t)layer * res.layout.layer_stride;
+      uint32_t actual = 0;
+      powervr_layout_copy_out(&res.layout, map, 1, layer, 3, 2, 0, 1, 1, 1,
+                               &actual, 4, 4);
+      CHECK_EQ(actual, payload[layer]);
+      memcpy(&actual, map + delta +
+             powervr_layout_element_offset(&res.layout, 1, 0, 0, 3, 2), 4);
+      CHECK_EQ(actual, payload[layer]);
+
+      templ.u.tex.first_layer = layer;
+      CHECK(powervr_pack_image_view(&view, &res.base, &templ, info));
+      memcpy(words, &view.words[1], sizeof(words));
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(words, &w);
+      CHECK_EQ(w.texaddr.addr, res.dev_addr.addr + delta);
+      CHECK_EQ(w.depth, 255 - layer);
+      CHECK_EQ(w.baselevel, 1);
+      CHECK_EQ(view.meta[PCO_IMAGE_META_LAYER_SIZE], res.layout.layer_stride);
+
+      struct pipe_image_view iv = {
+         .resource = &res.base, .format = res.base.format,
+         .u.tex = { .level = 1, .first_layer = layer, .last_layer = layer,
+                    .single_layer_view = true },
+      };
+      uint32_t record[12];
+      CHECK(powervr_pack_image_record(record, &iv, info));
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(record + 2, &w);
+      CHECK_EQ(w.texaddr.addr, res.dev_addr.addr + delta);
+      CHECK_EQ(w.depth, 0);
+   }
+   free(map);
+   templ.u.tex.last_layer = 256;
+   CHECK(!powervr_pack_image_view(&view, &res.base, &templ, info));
+
+   /* The 4-GiB boundary is exclusive. No physical backing is needed. */
+   res.base.width0 = res.base.height0 = 4096;
+   res.base.array_size = 64;
+   res.base.last_level = 0;
+   templ.u.tex.first_level = templ.u.tex.last_level = 0;
+   templ.u.tex.first_layer = templ.u.tex.last_layer = 63;
+   CHECK(powervr_layout_init(&res.layout, res.base.format, 4096, 4096, 1, 64,
+                             0, true, 4096, 1));
+   CHECK_EQ(res.layout.total_size, UINT64_C(1) << 32);
+   CHECK(powervr_pack_image_view(&view, &res.base, &templ, info));
+   CHECK_EQ(powervr_layout_element_offset(&res.layout, 0, 63, 0, 4095, 4095),
+            UINT64_C(0xfffffffc));
+   res.layout.total_size++;
+   CHECK(!powervr_pack_image_view(&view, &res.base, &templ, info));
+}
+
+static void
 test_image_records(const struct pvr_device_info *info)
 {
+   test_large_array(info);
    struct powervr_resource res = {
       .base = {
          .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
@@ -1095,9 +1352,23 @@ test_layout(void)
    CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 3, 1, 1,
                              2, true, 4096, 1));
    CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 2, 0), 136);
-   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 2,
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 5,
                              2, true, 4096, 1));
-   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 0, 2), 144);
+   CHECK_EQ(layout.level[1].offset, 128);
+   CHECK_EQ(layout.level[2].offset, 160);
+   CHECK_EQ(layout.layer_stride, 4096);
+   CHECK_EQ(layout.total_size, 5 * 4096);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 4, 0, 0, 2),
+            4 * 4096 + 136);
+   uint8_t array_texels[5 * 4096] = { 0 };
+   powervr_layout_copy_in(&layout, array_texels, 1, 4, 0, 0, 0, 1, 3, 1,
+                          rows, sizeof(rows[0]), sizeof(rows));
+   CHECK(!memcmp(array_texels + 4 * 4096 + 128, rows, sizeof(rows)));
+   CHECK_EQ(array_texels[4 * 4096 + 144], 0);
+   CHECK_EQ(array_texels[3 * 4096 + 136], 0);
+   powervr_layout_copy_out(&layout, array_texels, 1, 4, 0, 0, 0, 1, 3, 1,
+                           readback, sizeof(readback[0]), sizeof(readback));
+   CHECK(!memcmp(readback, rows, sizeof(rows)));
 
    /* A cube face holds a full chain and faces are page aligned. */
    CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6,
@@ -1208,34 +1479,22 @@ test_x8_formats(void)
 static void
 test_pds_size_units(void)
 {
-   struct powervr_pds_raw_layout layout;
+   struct powervr_pds_layout layout;
 
-   CHECK(powervr_pds_raw_layout(20, 12, &layout));
+   CHECK(powervr_pds_upload_layout(20, 12, 0, &layout));
    /* 20 bytes align to 32 bytes, 8 dwords; 20 dwords would be 80 bytes. */
    CHECK_EQ(layout.code_start, 32);
    CHECK_EQ(layout.data_dwords, 8);
    CHECK_EQ(layout.code_dwords, 3);
    CHECK_EQ(layout.total_bytes, 32 + 16);
 
-   CHECK(powervr_pds_raw_layout(16, 8, &layout));
+   CHECK(powervr_pds_upload_layout(16, 8, 0, &layout));
    CHECK_EQ(layout.code_start, 16);
    CHECK_EQ(layout.data_dwords, 4);
    CHECK_EQ(layout.code_dwords, 2);
    CHECK_EQ(layout.total_bytes, 16 + 16);
 
-   CHECK(!powervr_pds_raw_layout(0, 0, &layout));
-}
-
-/* The background clear uploads one dword per four accumulator bytes and
- * never less than one dword.
- */
-static void
-test_clear_upload_size(void)
-{
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8G8B8A8_UNORM), 1);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R16G16B16A16_FLOAT), 2);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R32G32B32A32_FLOAT), 4);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8_UNORM), 1);
+   CHECK(!powervr_pds_upload_layout(0, 0, 0, &layout));
 }
 
 /* DRM_FORMAT_BGRA8888 maps to A8R8G8B8_UNORM. The shared Rogue table has no
@@ -1319,10 +1578,10 @@ test_cdm_end(void)
       .data_offset = 0x120, .code_offset = 0x140, .data_size = 4,
    };
    uint32_t words[16] = { 0 };
-   uint32_t *dw = words;
+   struct powervr_packet_cursor dst = { words, words + 8 };
    words[8] = 0xfeedface;
-   powervr_cdm_emit_end(&dw, &fence);
-   CHECK_EQ(dw - words, 8);
+   powervr_cdm_emit_end(&dst, &fence);
+   CHECK_EQ(dst.next - words, 8);
    CHECK_EQ(words[0], 7); /* 1 data unit, ANY, fence */
    CHECK_EQ(words[1], 0x126); /* data, PDS dependency, shared */
    CHECK_EQ(words[2], 0x140);
@@ -1354,19 +1613,27 @@ test_cdm_pds_data_units(void)
  * 36 main / 44 total bytes.
  */
 static void
-test_cdm_fw_stream_lengths(const struct pvr_device_info *info)
+test_cdm_fw_stream(const struct pvr_device_info *info)
 {
-   uint32_t main_len = 0, total_len = 0;
-
-   powervr_compute_fw_stream_lengths(info, &main_len, &total_len);
-   CHECK_EQ(main_len, 36);
-   CHECK_EQ(total_len, 44);
-
-   /* Without the extended header both lengths are the main stream. */
-   powervr_compute_fw_stream_lengths(&(struct pvr_device_info){ 0 },
-                                     &main_len, &total_len);
-   CHECK_EQ(main_len, 36);
-   CHECK_EQ(total_len, 36);
+   const struct powervr_compute_ctx compute = {
+      .state.addr = PVR_DEV_ADDR(0x23456000),
+      .usc_unified_size = 3,
+      .sr[0].load_pds.data_size = 5,
+   };
+   const uint32_t expected[] = {
+      36, 0, 0x1000, 0, 0x12345000, 0, 0x23456000, 0,
+      3u << 21 | 1u << 20 | 2u << 11 | 2u << 1, 1, 0x20,
+   };
+   const struct pvr_device_info no_quirk = { 0 };
+   for (unsigned quirk = 0; quirk < 2; quirk++) {
+      uint32_t words[POWERVR_CDM_FW_WORDS];
+      memset(words, 0xa5, sizeof(words));
+      const uint32_t bytes = powervr_compute_pack_fw_stream(quirk ? info : &no_quirk,
+         &compute, PVR_DEV_ADDR(0x4000), PVR_DEV_ADDR(0x12345000), 17, words);
+      CHECK_EQ(bytes, quirk ? 44 : 36);
+      CHECK(!memcmp(words, expected, bytes));
+      CHECK_EQ(words[bytes / 4], 0xa5a5a5a5);
+   }
 }
 
 /* Finite Gallium timeouts are durations; the syncobj wait takes an absolute
@@ -1890,15 +2157,15 @@ test_blit_zs(void)
             .scissor_enable = true, .scissor = {1, 1, width + 1, height + 1},
          };
          /* Distinct bytes for sample zero and all other samples/padding.
-          * In ZLS storage pixel (x,y) starts at (x,2y) for 2x and
-          * (2x,2y) for 4x, including across padded tile boundaries.
+          * Strided ZLS groups all samples of (x,y), even across padded
+          * tile boundaries.
           */
          memset(src, 0xd7, sizeof(src));
          for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                const uint64_t in = mip ? powervr_layout_element_offset(&s.layout,
                                            1, 1, 0, x, y)
-                                       : (2 * y * 96 + x) * (samples / 2) * bs;
+                                       : (y * 96 + x) * samples * bs;
                memset(src + in, 1 + (x + width * y) % 191, bs);
             }
          }
@@ -1925,6 +2192,56 @@ test_blit_zs(void)
             CHECK(powervr_blit_cpu_copy(&info, dst, src));
             CHECK(!memcmp(dst, expect, sizeof(dst)));
          }
+      }
+   }
+}
+
+static void
+test_blit_integer_color(void)
+{
+   const int16_t pixels[] = { -32768, -32494, 128, 32767 };
+   const enum pipe_format dst_formats[] = {
+      PIPE_FORMAT_R8_SINT, PIPE_FORMAT_R32_SINT, PIPE_FORMAT_R8G8B8A8_SINT,
+      PIPE_FORMAT_R32_UINT,
+   };
+   struct powervr_resource s = { .base = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R16_SINT,
+      .width0 = 4, .height0 = 1, .depth0 = 1, .array_size = 1,
+   } };
+   CHECK(powervr_layout_init(&s.layout, s.base.format, 4, 1, 1, 1, 0,
+                             false, 64, 1));
+   uint8_t src[64] = { 0 };
+   memcpy(src, pixels, sizeof(pixels));
+
+   for (unsigned i = 0; i < ARRAY_SIZE(dst_formats); i++) {
+      struct powervr_resource d = { .base = s.base };
+      d.base.format = dst_formats[i];
+      CHECK(powervr_layout_init(&d.layout, d.base.format, 4, 1, 1, 1, 0,
+                                false, 64, 1));
+      uint8_t dst[64];
+      memset(dst, 0x5a, sizeof(dst));
+      const struct pipe_blit_info info = {
+         .src = { &s.base, 0, { .x = 4, .width = -4, .height = 1, .depth = 1 }, s.base.format },
+         .dst = { &d.base, 0, { .width = 4, .height = 1, .depth = 1 }, d.base.format },
+         .mask = PIPE_MASK_RGBA, .scissor_enable = true, .scissor = { 1, 0, 3, 1 },
+         .swizzle_enable = i == 2,
+         .swizzle = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_0, PIPE_SWIZZLE_0, PIPE_SWIZZLE_1 },
+      };
+      if (i == 3) {
+         CHECK(!powervr_blit_cpu_copy(&info, dst, src));
+         continue;
+      }
+      CHECK(powervr_blit_cpu_copy(&info, dst, src));
+      const unsigned bs = util_format_get_blocksize(d.base.format);
+      CHECK_EQ(dst[0], 0x5a);
+      CHECK_EQ(dst[3 * bs], 0x5a);
+      for (unsigned x = 1; x <= 2; x++) {
+         int32_t rgba[4];
+         util_format_unpack_rgba(d.base.format, rgba, dst + x * bs, 1);
+         CHECK_EQ(rgba[0], i == 1 ? pixels[3 - x] : (x == 1 ? 127 : -128));
+         CHECK_EQ(rgba[1], 0);
+         CHECK_EQ(rgba[2], 0);
+         CHECK_EQ(rgba[3], 1);
       }
    }
 }
@@ -2016,42 +2333,48 @@ test_xfb_counts(void)
    }
 }
 
-/* Sparse MRT load plan: register ranges follow the prefix sum over present
- * attachments, and untouched slots produce no record. */
+/* Omitting slots from a load, store or clear cannot renumber the output
+ * registers. Holes, on the other hand, consume no registers.
+ */
 static void
-test_bg_load_plan(void)
+test_fb_color_plan(void)
 {
-   const struct powervr_attachment atts[4] = {
-      { .present = true, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
-      { .present = false, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
-      { .present = true, .format = PIPE_FORMAT_R16G16B16A16_FLOAT },
-      { .present = true, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
+   struct powervr_framebuffer_state fb = { .nr_atts = 8 };
+   const struct {
+      unsigned slot;
+      enum pipe_format format, output;
+      unsigned reg, dwords;
+   } cases[] = {
+      { 1, PIPE_FORMAT_R8G8B8X8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1 },
+      { 3, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 1, 2 },
+      { 4, PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM, 3, 1 },
+      { 6, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8_UNORM, 4, 1 },
+      { 7, PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_R32G32B32A32_UINT, 5, 4 },
    };
-   struct pvr_rogue_bg_load_rt rts[4];
+   for (unsigned j = 0; j < ARRAY_SIZE(cases); j++) {
+      const unsigned i = cases[j].slot;
+      fb.att[i].format = cases[j].format;
+      powervr_fb_add_color_slot(&fb, i);
+      CHECK_EQ(fb.color[i].format, cases[j].output);
+      CHECK_EQ(fb.color[i].reg, cases[j].reg);
+      CHECK_EQ(fb.color[i].clear_reg, cases[j].reg);
+      CHECK_EQ(fb.color[i].dwords, cases[j].dwords);
+   }
+   CHECK_EQ(fb.color_mask, 0xda);
+   CHECK_EQ(fb.nr_present, ARRAY_SIZE(cases));
+   CHECK_EQ(fb.color_dwords, 9);
 
-   CHECK_EQ(powervr_bg_load_plan(atts, 4, BITFIELD_BIT(2) | BITFIELD_BIT(3),
-                                rts, ARRAY_SIZE(rts)),
-            2);
-   CHECK_EQ(rts[0].format, PIPE_FORMAT_R16G16B16A16_FLOAT);
-   CHECK_EQ(rts[0].reg, 1);
-   CHECK_EQ(rts[0].dwords, 2);
-   CHECK_EQ(rts[1].reg, 3);
-   CHECK_EQ(rts[1].dwords, 1);
-
-   /* Slot 3 alone still starts at its prefix register, not zero. */
-   CHECK_EQ(powervr_bg_load_plan(atts, 4, BITFIELD_BIT(3), rts,
-                                ARRAY_SIZE(rts)),
-            1);
-   CHECK_EQ(rts[0].reg, 3);
-
-   CHECK_EQ(powervr_bg_load_plan(atts, 4, 0, rts, ARRAY_SIZE(rts)), 0);
-
-   /* A bounded output array never overflows. */
-   CHECK_EQ(powervr_bg_load_plan(atts, 4,
-                                BITFIELD_BIT(0) | BITFIELD_BIT(2) |
-                                   BITFIELD_BIT(3),
-                                rts, 1),
-            1);
+   /* An unsupported accumulator consumes no PBE registers, but explicit
+    * clear still reserves its minimum one-dword slot.
+    */
+   struct powervr_framebuffer_state zero = { .nr_atts = 2 };
+   zero.att[0].format = PIPE_FORMAT_NONE;
+   zero.att[1].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   powervr_fb_add_color_slot(&zero, 0);
+   powervr_fb_add_color_slot(&zero, 1);
+   CHECK_EQ(zero.color[0].dwords, 1);
+   CHECK_EQ(zero.color[1].reg, 0);
+   CHECK_EQ(zero.color[1].clear_reg, 1);
 }
 
 /* Bump arena reservation, chunk sizing and the shared PDS layout. */
@@ -2130,7 +2453,7 @@ test_arena_bump(void)
                                    &size, &va_alignment, &oversize));
 
    /* Shared PDS section placement: 16-byte sections and an optional hint. */
-   struct powervr_pds_raw_layout layout;
+   struct powervr_pds_layout layout;
 
    CHECK(powervr_pds_upload_layout(20, 12, 64, &layout));
    CHECK_EQ(layout.code_start, 64);
@@ -2461,9 +2784,8 @@ twiddle_reference_copy_in(const struct powervr_layout *layout,
    }
 }
 
-/* One fast-path case: fill the source with a position-dependent pattern,
- * copy through the optimized path and compare every byte against the scalar
- * oracle while untouched destination bytes keep their canary.
+/* Compare upload and readback with the scalar oracle, checking canaries
+ * in untouched texture storage and in the linear row/layer padding.
  */
 static const char *twiddle_case;
 
@@ -2484,15 +2806,24 @@ check_twiddle_upload(const struct powervr_layout *layout,
    const uint64_t src_size =
       (depth - 1) * src_layer_stride + (height - 1) * src_stride + width * bb;
    uint8_t *src = malloc(MAX2(src_size, 1));
+   uint8_t *back = malloc(MAX2(src_size, 1));
    uint8_t *dst = malloc(MAX2(layout->total_size, 1));
    uint8_t *ref = malloc(MAX2(layout->total_size, 1));
 
-   CHECK(src && dst && ref);
-   if (!src || !dst || !ref)
+   CHECK(src && back && dst && ref);
+   if (!src || !back || !dst || !ref)
       goto out;
 
    for (uint64_t i = 0; i < src_size; i++)
       src[i] = (uint8_t)(i * 37 + 11);
+
+   memcpy(back, src, src_size);
+   for (unsigned dz = 0; dz < depth; dz++) {
+      for (unsigned dy = 0; dy < height; dy++) {
+         const uint64_t row = dz * src_layer_stride + dy * src_stride;
+         memset(back + row, 0x3c, (uint64_t)width * bb);
+      }
+   }
 
    memset(dst, 0xa5, layout->total_size);
    memset(ref, 0xa5, layout->total_size);
@@ -2509,8 +2840,14 @@ check_twiddle_upload(const struct powervr_layout *layout,
 
    CHECK(memcmp(dst, ref, layout->total_size) == 0);
 
+   powervr_layout_copy_out(layout, ref, level, layer, x, y, z,
+                           width, height, depth, back, src_stride,
+                           src_layer_stride);
+   CHECK(memcmp(back, src, src_size) == 0);
+
 out:
    free(src);
+   free(back);
    free(dst);
    free(ref);
 }
@@ -2599,6 +2936,65 @@ test_strided_twiddle_upload(void)
    }
 }
 
+static void
+test_import_recovery(const struct pvr_device_info *info)
+{
+   struct pipe_screen screen = { .caps.max_texture_2d_size = 4096 };
+   struct powervr_resource res = {
+      .base = {
+         .screen = &screen, .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM, .bind = PIPE_BIND_SAMPLER_VIEW,
+         .width0 = 8, .height0 = 2, .depth0 = 1, .array_size = 1,
+      },
+      .dev_addr = PVR_DEV_ADDR(0x100000),
+   };
+   struct winsys_handle handle = {
+      .type = WINSYS_HANDLE_TYPE_FD, .modifier = DRM_FORMAT_MOD_LINEAR,
+      .stride = 256,
+   };
+   res.base.width0 = screen.caps.max_texture_2d_size + 1;
+   CHECK(!powervr_resource_adopt_linear_handle(&res, &handle, 4096, 4096));
+   res.base.width0 = 8;
+   handle.stride = ((1u << 15) + 1) * 4;
+   CHECK(!powervr_resource_adopt_linear_handle(&res, &handle, 4096, 1u << 20));
+   handle.stride = 256;
+   handle.offset = 2;
+   CHECK(!powervr_resource_adopt_linear_handle(&res, &handle, 4096, 4096));
+   handle.offset = 0;
+
+   /* A good replacement buffer on the next frame reaches the TPU packer. */
+   const struct pipe_sampler_view templ = {
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM, .target = PIPE_TEXTURE_2D,
+      .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+   };
+   struct powervr_sampler_view view = { 0 };
+   const bool ok = powervr_resource_adopt_linear_handle(&res, &handle, 4096, 4096) &&
+                   powervr_pack_image_view(&view, &res.base, &templ, info);
+   CHECK(ok);
+   if (ok)
+      CHECK_EQ(powervr_layout_pitch(&res.layout, 0), 256);
+}
+
+static void
+test_layered_attachment_formats(void)
+{
+   const enum pipe_texture_target targets[] = {
+      PIPE_TEXTURE_2D, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE,
+      PIPE_TEXTURE_CUBE_ARRAY, PIPE_TEXTURE_3D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(targets); i++) {
+      CHECK(powervr_is_format_supported(NULL, PIPE_FORMAT_A8_UNORM, targets[i],
+                                        0, 0, PIPE_BIND_SAMPLER_VIEW));
+      CHECK(!powervr_is_format_supported(NULL, PIPE_FORMAT_A8_UNORM, targets[i],
+                                         0, 0, PIPE_BIND_RENDER_TARGET));
+      CHECK(powervr_is_format_supported(NULL, PIPE_FORMAT_R8G8B8A8_UNORM,
+                                        targets[i], 0, 0, PIPE_BIND_RENDER_TARGET));
+      CHECK(!powervr_is_format_supported(NULL, PIPE_FORMAT_R8G8B8A8_UNORM,
+                                         targets[i], 0, 0, PIPE_BIND_DEPTH_STENCIL));
+   }
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -2614,6 +3010,9 @@ int main(void)
    test_ppp_depth_feedback();
    test_ppp_depth_bias();
    test_ppp_terminate();
+   test_ppp_terminate_edges();
+   test_pr_background_words(&info);
+   test_mrt_load_masks();
    test_scissor();
    test_geom_stream(&info);
    test_index_list();
@@ -2624,20 +3023,22 @@ int main(void)
    test_layout();
    test_image_records(&info);
    test_layout_external_pitch();
+   test_import_recovery(&info);
    test_blit_zs();
+   test_blit_integer_color();
    test_transfer_sync_flags();
    test_xfb_counts();
-   test_bg_load_plan();
+   test_fb_color_plan();
    test_point_sampler();
    test_sampler_lod();
    test_x8_formats();
    test_pds_size_units();
-   test_clear_upload_size();
    test_a8r8g8b8_format();
    test_native_rt_formats();
+   test_layered_attachment_formats();
    test_cdm_end();
    test_cdm_pds_data_units();
-   test_cdm_fw_stream_lengths(&info);
+   test_cdm_fw_stream(&info);
    test_fence_deadline();
    test_indirect_args();
    test_usc_cache_policy();

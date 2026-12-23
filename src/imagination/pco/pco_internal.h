@@ -110,7 +110,6 @@ void pco_debug_init(void);
 enum pco_perf_option {
    PCO_PERF_COISSUE = BITFIELD_BIT(0),
    /* Bit 1 was the removed delayed-WDF experiment; keep it reserved. */
-   PCO_PERF_DUAL_DRC = BITFIELD_BIT(2),
 };
 
 static inline bool pco_coissue_enabled(void)
@@ -282,7 +281,6 @@ typedef struct _pco_instr {
    /** Instruction flags/modifiers. */
    uint32_t mod[_PCO_OP_MAX_MODS];
 
-   bool delayable_smp_wdf; /** Wait inserted by pco_schedule for direct SMP. */
    unsigned index; /** Instruction index. */
    char *comment; /** Comment string. */
 } pco_instr;
@@ -407,6 +405,8 @@ typedef struct _pco_shader {
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
+   unsigned spill_shared_limit; /** Limit for a lazily appended spill record. */
+   bool ra_failed; /** Register allocation could not finish. */
 } pco_shader;
 
 /** Op info. */
@@ -1862,9 +1862,6 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
-bool pco_dual_drc(pco_shader *shader);
-bool pco_dual_drc_shader(const pco_shader *shader);
-bool pco_dual_drc_sample_op(const pco_instr *smp);
 bool pco_shrink_vecs(pco_shader *shader);
 
 typedef enum {
@@ -3227,14 +3224,6 @@ static inline unsigned pco_branch_rel_offset_next_igrp(pco_igrp *br, bool skip_n
 static inline bool pco_should_skip_pass(const char *pass)
 {
    return comma_separated_list_contains(pco_skip_passes, pass);
-}
-
-static inline bool pco_dual_drc_enabled(void)
-{
-   /* The debug DMA override can mask coherent/volatile load qualifiers. */
-   return !PCO_DEBUG(NO_DMA_CACHE) &&
-          debug_get_bool_option("PCO_DUAL_DRC", false) &&
-          !pco_should_skip_pass("pco_dual_drc");
 }
 
 #define PCO_PASS(progress, shader, pass, ...)                 \

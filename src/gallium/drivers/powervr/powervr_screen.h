@@ -28,22 +28,6 @@ struct pvr_drm_fl;
 struct pvr_drm_vma;
 struct renderonly;
 
-/* One accepted submission that wrote one or more canonical BOs. The record
- * owns a completion fence reference and one BO reference per distinct written
- * BO, so a publication cannot miss an accepted write that was exported later.
- */
-struct powervr_writer_record {
-   struct list_head link;
-   struct pipe_fence_handle *fence;
-   unsigned count;
-   struct pvr_drm_bo *bo[];
-};
-
-/* Retired render target datasets kept for reuse. Datasets are pure GPU
- * metadata (mlist/region headers/vheap), independent of the attachments they
- * will be pointed at, so a dataset of identical dimensions is interchangeable.
- */
-
 /* Canonical USC programs shared by batches: the background clear/load
  * programs and the end-of-tile (EOT) programs. Each family keeps its own key
  * space, but they share one clock, one LRU and one pin accounting, so the
@@ -90,10 +74,13 @@ struct powervr_usc_cache {
  */
 enum powervr_pds_template_kind {
    POWERVR_PDS_TEMPLATE_KICK,
-   POWERVR_PDS_TEMPLATE_PIXEL_EVENT,
+   POWERVR_PDS_TEMPLATE_PIXEL_EVENT_EOR,
    POWERVR_PDS_TEMPLATE_TEXTURE_UNIFORM,
    POWERVR_PDS_TEMPLATE_DESCRIPTOR,
-   POWERVR_PDS_TEMPLATE_COEFF,
+   POWERVR_PDS_TEMPLATE_DISPATCH,
+   POWERVR_PDS_TEMPLATE_TASK_FENCE,
+   POWERVR_PDS_TEMPLATE_CLEAR_VS,
+   POWERVR_PDS_TEMPLATE_COEFF, /* Last: one slot per coefficient count. */
    POWERVR_PDS_TEMPLATE_KINDS,
 };
 
@@ -101,6 +88,13 @@ enum powervr_pds_template_kind {
  * bounded by PVR_MAXIMUM_ITERATIONS (128).
  */
 #define POWERVR_PDS_TEMPLATE_SHAPES 129
+
+bool powervr_is_format_supported(struct pipe_screen *pscreen,
+                                 enum pipe_format format,
+                                 enum pipe_texture_target target,
+                                 unsigned sample_count,
+                                 unsigned storage_sample_count,
+                                 unsigned bind);
 
 bool powervr_screen_programs_init(struct powervr_screen *screen);
 void powervr_screen_programs_fini(struct powervr_screen *screen);
@@ -159,53 +153,45 @@ struct powervr_screen {
    /* Immutable PDS program templates, shared read-only across batches and
     * published under program_lock.
     */
-   pdsc_program *
-      pds_templates[POWERVR_PDS_TEMPLATE_KINDS][POWERVR_PDS_TEMPLATE_SHAPES];
+   pdsc_program *pds_templates[POWERVR_PDS_TEMPLATE_COEFF + POWERVR_PDS_TEMPLATE_SHAPES];
+   uint32_t pixel_event_data_dwords;
 
    struct powervr_sync_file *sync_file;
    bool async_chain_enabled;
-   bool async_cdm;
-   bool async_gpu_barrier;
    bool wait_stats;
-   bool attachment_zls;
 
    /* Any uncertain submission makes writer publication unsafe on this
     * screen. Set under writer_lock and also read atomically without it.
     */
    uint32_t submit_unproven;
 
-   /* Accepted writers, protected by writer_lock. */
+   /* Serialize snapshot/submit/publication and first-time sharing. Accepted
+    * batches already pin their BOs and fence until completion.
+    */
    simple_mtx_t writer_lock;
-   struct list_head writers;
-
-   uint32_t max_render_size;
+   struct list_head accesses;
+   unsigned num_unpublished;
 };
 
 bool powervr_global_fl_init(struct powervr_screen *screen);
 
-/* Reserve before submission; success with no write entries yields NULL.
- * The record takes its own BO and fence references.
+/* With writer_lock held, import the batch fence into each shared BO (or
+ * just only_bo during first export). On failure the caller waits explicitly.
  */
-bool powervr_writer_record_create(struct powervr_screen *screen,
-                                  struct powervr_batch *batch,
-                                  struct powervr_writer_record **out);
-void powervr_writer_record_destroy(struct powervr_screen *screen,
-                                   struct powervr_writer_record *record);
-/* Insert under the caller-held writer_lock, after the submit is accepted. */
-void powervr_writer_record_insert(struct powervr_screen *screen,
-                                  struct powervr_writer_record *record);
-
-/* Publish every accepted writer of bo to its dma-buf implicit fence. On
- * failure the records and owners stay pinned and false is returned.
+bool powervr_publish_accesses(struct powervr_screen *screen,
+                              const struct powervr_batch *batch,
+                              const struct pvr_drm_bo *only_bo);
+struct pipe_fence_handle *
+powervr_unpublished_fence(struct powervr_screen *screen,
+                           const struct pvr_drm_bo *bo, bool write);
+/* Only userspace fallback waits are bounded here. Successful GPU waits use
+ * the ordinary scheduler and do not delay the submitting CPU thread.
  */
-bool powervr_publish_bo_writers(struct powervr_screen *screen,
-                                struct pvr_drm_bo *bo);
+#define POWERVR_SHARED_FALLBACK_NS INT64_C(5000000000)
 
-/* Drop records whose completion fence is already signalled. */
-void powervr_writer_records_prune(struct powervr_screen *screen);
-
-/* Checked teardown: wait for every record, keep unprovable ones pinned. */
-void powervr_writer_records_fini(struct powervr_screen *screen);
+bool powervr_share_bo(struct powervr_screen *screen, struct pvr_drm_bo *bo);
+bool powervr_wait_unpublished(struct powervr_screen *screen,
+                              struct pvr_drm_bo *bo, bool write, bool dontblock);
 
 /* Bounded resident-pressure recovery: reap completed owners without blocking,
  * trim idle storage, wait at most the oldest excess render (or one oldest

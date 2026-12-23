@@ -20,6 +20,26 @@ struct powervr_screen;
 
 typedef struct _pdsc_program pdsc_program;
 
+/* One owned BO/VMA pair with an optional CPU mapping. Create publishes only a
+ * complete object; destroy is failure-safe and idempotent, releasing whatever
+ * was published and clearing the fields.
+ */
+struct powervr_local_bo {
+   struct pvr_drm_bo *bo;
+   struct pvr_drm_vma *vma;
+   void *map;
+   pvr_dev_addr_t addr;
+};
+
+bool powervr_local_bo_create(struct powervr_screen *screen,
+                             enum drm_pvr_heap_id heap_id,
+                             uint64_t size,
+                             uint64_t alignment,
+                             uint64_t flags,
+                             bool cpu_map,
+                             struct powervr_local_bo *local);
+void powervr_local_bo_destroy(struct powervr_local_bo *local);
+
 /* A suballocation from a heap-backed pool block. The contents are immutable
  * once handed out and stay valid until the last reference is dropped.
  */
@@ -35,9 +55,7 @@ struct powervr_pool_block {
    struct list_head link;
    struct powervr_pool *pool;
 
-   struct pvr_drm_bo *bo;
-   struct pvr_drm_vma *vma;
-   void *map;
+   struct powervr_local_bo mem;
 
    uint64_t size;
    uint64_t used;
@@ -66,7 +84,6 @@ bool powervr_pool_alloc(struct powervr_pool *pool,
                         uint64_t size,
                         uint64_t alignment,
                         struct powervr_pool_alloc *alloc_out);
-void powervr_pool_alloc_ref(struct powervr_pool_alloc *alloc);
 void powervr_pool_alloc_unref(struct powervr_pool_alloc *alloc);
 
 /* Destroy every block that currently has no reference. Used by bounded
@@ -80,9 +97,18 @@ bool powervr_pool_upload_usc(struct powervr_pool *pool,
                              uint64_t size,
                              struct powervr_pool_alloc *alloc_out);
 
-/* Upload a PDS program's data segment and (when code_offset is nonzero) its
- * linked code segment, returning heap-relative offsets.
+/* PDS image sections are 16-byte aligned; offsets and allocation sizes are
+ * bytes, while the hardware data/code counts are dwords.
  */
+struct powervr_pds_layout {
+   uint32_t code_start, total_bytes;
+   uint32_t data_dwords, code_dwords;
+};
+
+bool powervr_pds_upload_layout(uint32_t data_bytes, uint32_t code_bytes,
+                               uint32_t code_hint, struct powervr_pds_layout *layout);
+
+/* Both lifetime allocators publish the same image and heap-relative offsets. */
 struct powervr_pds_upload {
    struct powervr_pool_alloc alloc;
    void *map;
@@ -92,6 +118,13 @@ struct powervr_pds_upload {
    uint32_t code_offset;
    uint32_t code_size;
 };
+
+void powervr_pds_upload_finish(const struct powervr_pool_alloc *alloc,
+                                pvr_dev_addr_t heap_base,
+                                const struct powervr_pds_layout *layout,
+                                const void *data, uint32_t data_bytes,
+                                const void *code, uint32_t code_bytes,
+                                struct powervr_pds_upload *out);
 
 bool powervr_pool_upload_pds(struct powervr_pool *pool,
                              pdsc_program *program,
@@ -119,14 +152,15 @@ enum powervr_arena_heap {
 #define POWERVR_ARENA_PDS_SIZE (16 * 1024)
 #define POWERVR_ARENA_USC_SIZE (16 * 1024)
 
-/* Fixed chunks retained per heap between batches. */
-#define POWERVR_ARENA_IDLE_MAX 2
+/* Fixed chunks retained per heap between batches. A frame with many render
+ * passes retires one chunk per pass and heap at once, so this covers a frame
+ * of passes; it bounds the idle memory to 6 MiB.
+ */
+#define POWERVR_ARENA_IDLE_MAX 64
 
 struct powervr_arena_chunk {
    struct powervr_arena_chunk *next;
-   struct pvr_drm_bo *bo;
-   struct pvr_drm_vma *vma;
-   uint8_t *map;
+   struct powervr_local_bo mem;
    uint64_t size;
    uint64_t cursor;
    uint64_t va_alignment;
@@ -146,15 +180,6 @@ struct powervr_arena_cache {
    simple_mtx_t lock;
    struct powervr_arena_chunk *idle[POWERVR_ARENA_COUNT];
    unsigned idle_count[POWERVR_ARENA_COUNT];
-
-   /* Diagnostics: actual page-rounded leased capacity, not VA reservation. */
-   uint64_t leased_bytes;
-   uint64_t peak_leased_bytes;
-   uint64_t lease_count;
-   uint64_t idle_hits;
-   uint64_t refill_count;
-   uint64_t pressure_count;
-   uint64_t pressure_wait_count;
 };
 
 /* Pure bump reservation: align cursor, then check the payload fits. State is

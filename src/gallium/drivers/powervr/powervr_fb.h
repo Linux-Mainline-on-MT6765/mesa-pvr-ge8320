@@ -10,53 +10,37 @@
 #include <stdint.h>
 
 #include "pipe/p_state.h"
+#include "util/list.h"
 
 #include "pvr_types.h"
 
-struct pvr_drm_bo;
+#include "powervr_pool.h"
+
 struct pvr_drm_fl;
 struct pvr_drm_hwrt;
-struct pvr_drm_vma;
 struct powervr_context;
 struct powervr_screen;
 
-/* One hardware render target dataset. GE8320 datasets are GPU metadata, not
- * images, so geometry can only be repurposed when no batch is using it.
+/* Creating a dataset costs the CPU milliseconds, so keep idle ones. */
+#define POWERVR_MAX_IDLE_DATASETS 64
+
+/* One hardware render target dataset. It holds GPU metadata, not images, so
+ * any render target of the same size can use it when no batch does.
  */
 struct powervr_dataset {
-   struct powervr_screen *screen;
-   unsigned refcount;
-
-   uint32_t width;
-   uint32_t height;
-   uint32_t samples;
-   uint32_t layers;
+   struct list_head link; /* Idle list, most recently used first. */
+   uint32_t width, height, samples, layers;
 
    struct pvr_drm_fl *local_fl;
    struct pvr_drm_vma *local_fl_vma;
    struct pvr_drm_hwrt *hwrt;
 
-   struct pvr_drm_bo *mlist_bo;
-   struct pvr_drm_vma *mlist_vma;
+   struct powervr_local_bo mlist;
+   struct powervr_local_bo tpc;
+   struct powervr_local_bo vheap;
+   struct powervr_local_bo rgn;
 
-   struct pvr_drm_bo *tpc_bo;
-   struct pvr_drm_vma *tpc_vma;
-
-   struct pvr_drm_bo *vheap_bo;
-   struct pvr_drm_vma *vheap_vma;
-
-   struct pvr_drm_bo *rgn_bo;
-   struct pvr_drm_vma *rgn_vma;
-
-   uint64_t mlist_size;
-   uint64_t tpc_size;
    uint64_t rgn_stride;
-   uint32_t tpc_stride;
-
-   pvr_dev_addr_t vheap_addr;
-   pvr_dev_addr_t tpc_addr;
-   pvr_dev_addr_t mlist_addr[2];
-   pvr_dev_addr_t rgn_addr[2];
 
    /* Two data slots; rotate only after an accepted submit with a final
     * fragment job.
@@ -83,32 +67,31 @@ struct powervr_attachment {
    /* Byte size of one layer, used by the ZLS load/store strides. */
    uint64_t layer_size;
 
-   /* Memory channel order is BGRA rather than RGBA. */
-   bool bgra;
    bool is_x8;
    bool twiddled;
-   bool present;
-   /* Dense index among the present color attachments (PBE/EOT emit). */
-   uint32_t emit_index;
 };
 
-/* Retired framebuffer states kept for exact rebinds (A/B/A and multipass
- * rotation). An entry is only reusable once no in-flight batch references it.
+/* Output register layout is immutable for the lifetime of the framebuffer.
+ * Batch load/store masks select slots without changing their prefixes.
  */
-#define POWERVR_FB_IDLE_ENTRIES 4
-
-struct powervr_idle_fb {
-   struct powervr_framebuffer_state *fb;
-   uint64_t bytes;
-   uint64_t last_used;
+struct powervr_color_slot {
+   enum pipe_format format;
+   uint8_t reg;
+   uint8_t clear_reg;
+   uint8_t dwords;
 };
 
 struct powervr_framebuffer_state {
    struct pipe_framebuffer_state base;
+   struct powervr_context *ctx;
    unsigned refcount;
 
    struct powervr_dataset *rt;
    struct powervr_attachment att[PIPE_MAX_COLOR_BUFS];
+   struct powervr_color_slot color[PIPE_MAX_COLOR_BUFS];
+   uint32_t color_mask;
+   unsigned color_dwords;
+   unsigned clear_dwords;
    /* Gallium color buffer span (holes included). */
    unsigned nr_atts;
    /* Number of non-hole attachments. */
@@ -119,50 +102,16 @@ struct powervr_framebuffer_state {
    bool has_zs;
 };
 
-struct powervr_dataset *
-powervr_dataset_create(struct powervr_context *ctx,
-                       uint32_t width,
-                       uint32_t height,
-                       uint32_t samples,
-                       uint32_t layers,
-                       bool *recover_budget);
-void powervr_dataset_ref(struct powervr_dataset *rt);
-void powervr_dataset_unref(struct powervr_dataset *rt);
-
 void powervr_framebuffer_state_set(struct pipe_context *pctx,
                                    const struct pipe_framebuffer_state *fb);
 struct powervr_framebuffer_state *
 powervr_framebuffer_state_create(struct powervr_context *ctx,
                                  const struct pipe_framebuffer_state *fb);
+void powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i);
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
 
-/* Release idle framebuffer states that are not referenced elsewhere. */
-void powervr_framebuffer_trim_idle(struct powervr_context *ctx);
-
-/* Context-local idle list of complete framebuffer states, keyed by exact
- * immutable attachment identity. Insert takes over one reference.
- */
-void powervr_framebuffer_idle_insert(struct powervr_context *ctx,
-                                     struct powervr_framebuffer_state *fb);
-struct powervr_framebuffer_state *
-powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
-                                const struct pipe_framebuffer_state *fb);
-void powervr_framebuffer_idle_fini(struct powervr_context *ctx);
-
-/* Dense index of the first present color attachment. The PBE pixel outputs
- * and the background load program are laid out over present attachments
- * only, so this may differ from the Gallium slot 0 when RT0 is a hole.
- */
-static inline unsigned
-powervr_framebuffer_first_rt(const struct powervr_framebuffer_state *fb)
-{
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (fb->att[i].present)
-         return i;
-   }
-
-   return PIPE_MAX_COLOR_BUFS;
-}
+/* Destroy the datasets that no framebuffer uses. */
+void powervr_dataset_trim_idle(struct powervr_context *ctx);
 
 #endif /* POWERVR_FB_H */

@@ -16,6 +16,7 @@
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /**
  * \brief Runs passes on a PCO shader.
@@ -23,8 +24,10 @@
  * \param[in] ctx PCO compiler context.
  * \param[in,out] shader PCO shader.
  */
-void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
+                            unsigned spill_shared_limit)
 {
+   shader->spill_shared_limit = spill_shared_limit;
    pco_validate_shader(shader, "before passes");
 
    const int64_t start_time = os_time_get();
@@ -59,12 +62,13 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_schedule);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
    PCO_PASS(_, shader, pco_ra);
+   if (shader->ra_failed)
+      return false;
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
-   /* The optional dual-DRC scheduling pass also honors PCO_PASS's skip
-    * predicate when called directly.
+   /* The optional grouping pass also honors PCO_PASS's skip predicate when
+    * called directly, and uses it in the pipeline cache options.
     */
-   PCO_PASS(_, shader, pco_dual_drc);
    PCO_PASS(_, shader, pco_group_instrs);
 
    shader->data.common.compile_times[PCO_PROF_TIME_PROCESS_IR] =
@@ -74,4 +78,15 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
 
    if (pco_should_print_shader(shader))
       pco_print_shader(shader, stdout, "after passes");
+
+   return true;
+}
+
+/* Legacy callers do not have a recoverable failure path. Never let them
+ * encode unallocated IR or a shader with an unbound spill address.
+ */
+void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+{
+   if (!pco_process_ir_checked(ctx, shader, 0))
+      abort();
 }

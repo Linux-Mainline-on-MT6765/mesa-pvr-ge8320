@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('PCO_', 'MESA_SHADER_CACHE_', 'MESA_DISK_CACHE_',
                                 'MESA_GLSL_CACHE_', 'MESA_FOZ_', 'NIR_'))
-           and k not in ('MESA_GLSL_DISABLE_IO_OPT', 'POWERVR_FS_TEX_PROOF')}
+           and k != 'MESA_GLSL_DISABLE_IO_OPT'}
     env.update(MESA_SHADER_CACHE_DIR=tmp, MESA_SHADER_CACHE_DISABLE='false',
                MESA_DISK_CACHE_SINGLE_FILE='false', MESA_DISK_CACHE_DATABASE='false',
                MESA_DISK_CACHE_MULTI_FILE='true',
@@ -36,6 +36,8 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
         sys.exit('Expected an admitted relative branch')
     if run('alias')['USC'] != cold['USC']:
         sys.exit('Equivalent mapped RT formats must hit the same object')
+    if run('disabled-ops')['USC'] != cold['USC']:
+        sys.exit('Disabled blend equations and logic ops must hit the same object')
     for mode in ('changed', 'format', 'address', 'size', 'no-depth', 'varyings', 'retry'):
         run(mode)
     for damage in ('truncate', 'badslot'):
@@ -53,6 +55,13 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     if run('warm', MESA_SHADER_CACHE_DIR=str(restart))['USC'] != exit_cold['USC']:
         sys.exit('Expected all native entries to hit immediately after restart')
 
+    scratch = Path(tmp) / 'scratch'
+    scratch.mkdir()
+    scratch_env = dict(MESA_SHADER_CACHE_DIR=str(scratch))
+    with_scratch = run('scratch-cold', **scratch_env)
+    if run('scratch-warm', **scratch_env)['USC'] != with_scratch['USC']:
+        sys.exit('Expected byte-identical scratch shaders after restart')
+
     gl = Path(tmp) / 'gl'
     gl.mkdir()
     gl_env = dict(MESA_SHADER_CACHE_DIR=str(gl), MESA_GLES_VERSION_OVERRIDE='2.0')
@@ -63,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
 
     tex = Path(tmp) / 'tex'
     tex.mkdir()
-    env.update(MESA_SHADER_CACHE_DIR=str(tex), POWERVR_FS_TEX_PROOF='true')
+    env.update(MESA_SHADER_CACHE_DIR=str(tex))
     proved = run('tex-cold-00')['USC']
     for bits in ('00', '01', '10'):
         if run(f'tex-warm-{bits}')['USC'] != proved:
@@ -71,5 +80,10 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     generic = run('tex-cold-11')['USC']
     if generic == proved or run('tex-warm-11')['USC'] != generic:
         sys.exit('Expected a separate stable generic artifact for 11')
-    if run('tex-warm-off', POWERVR_FS_TEX_PROOF='false')['USC'] != generic:
-        sys.exit('Disabling proof must reuse only the generic artifact')
+
+    tex_vs = Path(tmp) / 'tex-vs'
+    tex_vs.mkdir()
+    env.update(MESA_SHADER_CACHE_DIR=str(tex_vs))
+    generic = run('tex-vs-cold-00')['USC']
+    if run('tex-vs-warm-11')['USC'] != generic:
+        sys.exit('Vertex sampler changes must reuse the generic artifact')

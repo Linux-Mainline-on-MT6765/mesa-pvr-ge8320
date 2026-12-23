@@ -51,7 +51,6 @@ struct powervr_blit {
    /* Exact 2x2 box filter with texel fetch (mipmap generation). */
    void *fs_mipmap[PIPE_MAX_TEXTURE_TYPES];
 
-   void *blend;
    void *dsa;
    void *rasterizer;
    void *velems;
@@ -304,16 +303,6 @@ powervr_blit_state_init(struct powervr_blit *blit)
 {
    struct pipe_context *pctx = blit->pctx;
 
-   const struct pipe_blend_state blend = {
-      .rt = {
-         {
-            .colormask = 0xf,
-         },
-      },
-   };
-
-   blit->blend = pctx->create_blend_state(pctx, &blend);
-
    const struct pipe_depth_stencil_alpha_state dsa = { 0 };
 
    blit->dsa = pctx->create_depth_stencil_alpha_state(pctx, &dsa);
@@ -429,8 +418,6 @@ powervr_blit_destroy(struct pipe_context *pctx)
       }
    }
 
-   if (blit->blend)
-      pctx->delete_blend_state(pctx, blit->blend);
    if (blit->dsa)
       pctx->delete_depth_stencil_alpha_state(pctx, blit->dsa);
    if (blit->rasterizer)
@@ -629,7 +616,8 @@ powervr_blit_render(struct pipe_context *pctx,
        src->target != PIPE_TEXTURE_2D_ARRAY)
       return false;
    if (dst->target == PIPE_BUFFER || src_level > src->last_level ||
-       dst_level > dst->last_level || dst_box->z < 0 ||
+       dst_level > dst->last_level || src_box->z < 0 ||
+       (unsigned)src_box->z >= src->array_size || dst_box->z < 0 ||
        (unsigned)dst_box->z >= (dst->target == PIPE_TEXTURE_3D
           ? u_minify(dst->depth0, dst_level) : dst->array_size) ||
        src_box->depth != 1 || dst_box->depth != 1)
@@ -657,7 +645,6 @@ powervr_blit_render(struct pipe_context *pctx,
           dst_level > dst->last_level || filter != PIPE_TEX_FILTER_NEAREST ||
           alpha_blend || swizzle_enable || ctx->query.active || powervr_xfb_active(ctx) ||
           powervr_resource(src)->bo == powervr_resource(dst)->bo ||
-          src_box->z < 0 || (unsigned)src_box->z >= src->array_size ||
           src_box->width != dst_box->width ||
           (src_box->height != dst_box->height && src_box->height != -dst_box->height) ||
           src_box->x < 0 || (int64_t)src_box->x + src_box->width > sw ||
@@ -692,13 +679,12 @@ powervr_blit_render(struct pipe_context *pctx,
       v1 = (float)(src_box->y + src_box->height) / (float)sh;
    }
 
-   const float layer = (float)CLAMP(src_box->z, 0,
-                                   (int)MAX2(src->array_size, 1) - 1);
-
    ctx->internal_draw = true;
    powervr_blit_save_state(ctx, &saved);
 
-   /* Vertex buffer: pos.xy + (u, v, layer, 1). */
+   /* Vertex buffer: pos.xy + (u, v, layer, 1); the source view is already
+    * rebased to the desired layer, so layer is zero relative to that view.
+    */
    u_upload_alloc(pctx->stream_uploader, 0,
                   4 * 6 * sizeof(float), 4,
                   &vbuf_offset, &vbuf_res, &vbuf_release, &vbuf_map);
@@ -713,10 +699,10 @@ powervr_blit_render(struct pipe_context *pctx,
     * the geometry is never clipped away (clip space is [-w, w]).
     */
    const float quad[4][6] = {
-      { -1.0f, -1.0f, u0, v0, layer, 1.0f },
-      { -1.0f,  1.0f, u0, v1, layer, 1.0f },
-      {  1.0f, -1.0f, u1, v0, layer, 1.0f },
-      {  1.0f,  1.0f, u1, v1, layer, 1.0f },
+      { -1.0f, -1.0f, u0, v0, 0, 1.0f },
+      { -1.0f,  1.0f, u0, v1, 0, 1.0f },
+      {  1.0f, -1.0f, u1, v0, 0, 1.0f },
+      {  1.0f,  1.0f, u1, v1, 0, 1.0f },
    };
 
    memcpy(verts, quad, sizeof(quad));
@@ -743,7 +729,7 @@ powervr_blit_render(struct pipe_context *pctx,
        !util_framebuffer_state_equal(&ctx->fb->base, &fb))
       goto done;
 
-   /* Source view restricted to the source level. */
+   /* Source view restricted to the selected level and layer. */
    struct pipe_sampler_view templ = {
       .target = src->target,
       .format = src_format,
@@ -754,8 +740,8 @@ powervr_blit_render(struct pipe_context *pctx,
       .u.tex = {
          .first_level = src_level,
          .last_level = src_level,
-         .first_layer = 0,
-         .last_layer = MAX2(src->array_size, 1) - 1,
+         .first_layer = src_box->z,
+         .last_layer = src_box->z,
       },
    };
 
@@ -903,9 +889,6 @@ powervr_generate_mipmap_gpu(struct pipe_context *pctx,
                             unsigned first_layer,
                             unsigned last_layer)
 {
-   const unsigned layers = MIN2(last_layer - first_layer + 1,
-                                MAX2(pres->array_size, 1));
-
    if (pres->target != PIPE_TEXTURE_2D &&
        pres->target != PIPE_TEXTURE_2D_ARRAY)
       return false;
@@ -920,8 +903,7 @@ powervr_generate_mipmap_gpu(struct pipe_context *pctx,
       const unsigned dw = MAX2(u_minify(pres->width0, level), 1);
       const unsigned dh = MAX2(u_minify(pres->height0, level), 1);
 
-      for (unsigned l = 0; l < layers; l++) {
-         const unsigned layer = first_layer + l;
+      for (unsigned layer = first_layer; layer <= last_layer; layer++) {
          const struct pipe_box src_box = {
             .width = sw,
             .height = sh,

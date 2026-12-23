@@ -11,6 +11,7 @@
 
 #include "pipe/p_state.h"
 
+#include "compiler/shader_enums.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
 
@@ -34,6 +35,11 @@ struct hash_table;
 struct powervr_batch_bo_ref {
    struct pvr_drm_bo *bo;
    bool write;
+};
+
+struct powervr_retired_bo {
+   struct pvr_drm_bo *bo;
+   struct pvr_drm_vma *vma;
 };
 
 #define POWERVR_BATCH_INLINE_REFS 8
@@ -72,7 +78,7 @@ struct powervr_vs_pds_out {
 
 struct powervr_fs_pds {
    uint32_t kick_data, coeff_data, desc_code, desc_data;
-   uint32_t sizeinfo1, sizeinfo2;
+   uint32_t coeff_size, sizeinfo1, sizeinfo2;
 };
 
 enum powervr_product {
@@ -82,6 +88,8 @@ enum powervr_product {
    PVR_DRAW_VS_DESC = BITFIELD_BIT(3),
    PVR_DRAW_FS_PDS = BITFIELD_BIT(4),
    PVR_DRAW_PPP = BITFIELD_BIT(5),
+   PVR_DRAW_FS_STATIC_PDS = BITFIELD_BIT(6),
+   PVR_DRAW_ALL = BITFIELD_MASK(7),
 };
 
 /* A borrow from variants and immutable uploads owned by this batch only. */
@@ -108,6 +116,14 @@ powervr_reserve(struct util_dynarray *array, unsigned bytes)
           util_dynarray_ensure_cap(array, array->size + bytes);
 }
 
+/* Scratch or spill storage, reusable by every draw of a stage that needs no
+ * more than stride bytes per instance.
+ */
+struct powervr_private_memory {
+   pvr_dev_addr_t descriptor;
+   uint32_t stride;
+};
+
 struct powervr_batch {
    struct powervr_prepared_draw prepared;
    struct powervr_context *ctx;
@@ -120,8 +136,6 @@ struct powervr_batch {
    struct util_dynarray vdm;
    /* Bump-allocated transient upload spans, leased for this batch. */
    struct powervr_batch_arena arena;
-   /* Long-lived pool spans referenced by this batch (pinned USC code). */
-   struct util_dynarray pool_refs;
    /* Resources kept alive until completion. */
    struct util_dynarray resources;
    /* Shader variants referenced by the recorded geometry, held until the
@@ -130,18 +144,24 @@ struct powervr_batch {
    struct util_dynarray variants;
    /* Backing BOs for hazard tracking. */
    struct util_dynarray bos;
+   /* Orphaned buffer backings (BO + VMA) kept alive until batch completion. */
+   struct util_dynarray retired_bos;
 
    /* Dedup state for resources/bos, indexed like their ordered arrays. */
    struct powervr_batch_ref_set resource_set;
    struct powervr_batch_ref_set bo_set;
+   bool bo_set_incomplete;
 
    struct pipe_fence_handle *fence;
    struct list_head link;
+   struct list_head access_link;
+   bool access_tracked;
+   bool unpublished;
 
    bool has_clear;
    bool has_draws;
    bool non_pbe_write;
-   struct powervr_zs_usage zs_usage;
+   bool has_raster; /* Committed a draw with a nonempty raster rectangle. */
    /* Geometry that writes color, as opposed to a depth/stencil-only clear
     * draw. Controls the PBE z-only render bit independently of draws.
     */
@@ -160,6 +180,10 @@ struct powervr_batch {
     * loaded, indexed by Gallium color buffer slot. */
    uint32_t rt_store_mask;
    uint32_t rt_load_mask;
+   /* End-of-pass hints only. These must never change spill/restore state. */
+   uint32_t rt_discard_mask;
+   bool discard_zs;
+   bool was_predicated;
    uint32_t clear_dwords;
    uint32_t clear_color[4];
 
@@ -170,6 +194,7 @@ struct powervr_batch {
    struct util_dynarray depth_bias_rows;
 
    uint32_t max_shared_regs;
+   struct powervr_private_memory private_memory[MESA_SHADER_STAGES][2];
 
    /* USC cache slots referenced by this batch, pinned until the batch
     * completes. One bit per slot of the shared cache.
@@ -184,22 +209,62 @@ struct powervr_batch {
    struct powervr_query *vis_query;
 };
 
+static inline void
+powervr_batch_cancel_discard(struct powervr_batch *batch)
+{
+   batch->rt_discard_mask = 0;
+   batch->discard_zs = false;
+}
+
+void powervr_invalidate_resource(struct pipe_context *pctx,
+                                 struct pipe_resource *pres);
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
 void powervr_batch_destroy(struct powervr_batch *batch);
 
-/* Keep a long-lived pool allocation alive until the batch completes. Arena
- * spans are owned by batch->arena and must never be added here.
+enum powervr_submit_engine {
+   POWERVR_SUBMIT_RENDER,
+   POWERVR_SUBMIT_CDM,
+};
+
+/* Exactly one engine payload: a complete render submit record, or the CDM's
+ * single stream and syncs.
  */
-void powervr_batch_add_pool_ref(struct powervr_batch *batch,
-                                const struct powervr_pool_alloc *alloc);
-/* Init/release the upload arenas, pool reference list, resource and BO
- * reference lists. Shared with the transient CDM batch so descriptor emitters
- * use the same ownership rules.
+struct powervr_submit_payload {
+   enum powervr_submit_engine engine;
+   const struct pvr_drm_render_submit *render;
+   const struct pvr_drm_stream *cdm;
+   const struct pvr_drm_syncs *cdm_syncs;
+};
+
+enum powervr_submit_result {
+   POWERVR_SUBMIT_ACCEPTED,
+   /* Definite reject: nothing was submitted and the batch is unchanged. */
+   POWERVR_SUBMIT_REJECTED,
+   /* ioctl outcome unknown: the batch was quarantined and must be retained. */
+   POWERVR_SUBMIT_UNCERTAIN,
+};
+
+/* Snapshot and publish shared BO accesses around the checked ioctl.
+ * An uncertain ioctl quarantines the batch.
+ */
+enum powervr_submit_result
+powervr_submit_batch(struct powervr_context *ctx,
+                     struct powervr_batch *batch,
+                     const struct powervr_submit_payload *payload);
+
+/* Init/release the upload arenas, resource and BO reference lists. Shared with
+ * the transient CDM batch so descriptor emitters use the same ownership rules.
  */
 void powervr_batch_refs_init(struct powervr_batch *batch);
 void powervr_batch_refs_fini(struct powervr_batch *batch);
-bool powervr_batch_add_resource(struct powervr_batch *batch,
-                                struct pipe_resource *res);
+bool powervr_batch_add_resource_access(struct powervr_batch *batch,
+                                       struct pipe_resource *res, bool write);
+
+static inline bool
+powervr_batch_add_resource(struct powervr_batch *batch, struct pipe_resource *res)
+{
+   return powervr_batch_add_resource_access(batch, res, false);
+}
 bool powervr_batch_add_variant(struct powervr_batch *batch,
                                struct powervr_variant *variant);
 bool powervr_batch_add_bo(struct powervr_batch *batch,
@@ -222,8 +287,9 @@ bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          unsigned slot);
 
-/* Seal a nonempty render batch and submit it. On acceptance it moves to
- * submitted; on unproven acceptance it is quarantined instead.
+/* Seal a nonempty render batch and submit it. Acceptance moves it to the
+ * submitted list; uncertain acceptance quarantines it. Otherwise a false
+ * return leaves it for the caller to destroy.
  */
 bool powervr_batch_submit(struct powervr_batch *batch);
 
@@ -255,41 +321,6 @@ bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               uint32_t data_size,
                               struct powervr_pds_upload *upload_out);
 
-struct powervr_pds_raw {
-   struct powervr_pool_alloc alloc;
-   void *map;
-
-   uint32_t data_offset;
-   /* Hardware-visible section sizes are dwords. */
-   uint32_t data_dwords;
-   uint32_t code_offset;
-   uint32_t code_dwords;
-   /* Total bytes of the underlying pool allocation. */
-   uint32_t total_bytes;
-};
-
-/* Section layout of a raw PDS upload. The inputs are byte sizes; the
- * hardware fields are derived in dwords.
- */
-struct powervr_pds_raw_layout {
-   /* Byte offset where the code section starts and total allocation size. */
-   uint32_t code_start;
-   uint32_t total_bytes;
-   /* Dword counts carried in the VDM/PPP records. */
-   uint32_t data_dwords;
-   uint32_t code_dwords;
-};
-
-bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
-                            struct powervr_pds_raw_layout *layout);
-
-/* Shared section placement for pooled long-lived and leased transient PDS
- * uploads: 16-byte sections, optional code placement hint.
- */
-bool powervr_pds_upload_layout(uint32_t data_bytes, uint32_t code_bytes,
-                               uint32_t code_hint,
-                               struct powervr_pds_raw_layout *layout);
-
 /* Pack one 4-dword address-mode constant-buffer record:
  * {va_lo, va_hi, range_B, dynamic_offset_B}. The range is checked against the
  * logical resource size and the VA against the native 40-bit window; a zero
@@ -301,23 +332,15 @@ bool powervr_pack_cb_address_record(uint32_t record[4],
                                     uint64_t offset,
                                     uint32_t range);
 
-/* Dwords of accumulated color stored by the background clear program. */
-uint32_t powervr_clear_color_dwords(enum pipe_format format);
+/* Batch-owned USC image with the required zero guard bytes. */
+bool powervr_batch_upload_usc(struct powervr_batch *batch, const void *code,
+                              uint32_t size, struct powervr_pool_alloc *alloc);
 
-/* Dense register plan for a sparse background load: fills rts[] in attachment
- * order and returns the number of entries. */
-unsigned powervr_bg_load_plan(const struct powervr_attachment *atts,
-                              unsigned nr_atts,
-                              uint32_t load_mask,
-                              struct pvr_rogue_bg_load_rt *rts,
-                              unsigned max_rts);
-
-bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
-                                  const uint32_t *data,
-                                  uint32_t data_size,
-                                  const uint32_t *code,
-                                  uint32_t code_size,
-                                  struct powervr_pds_raw *raw_out);
+/* A NULL section source reserves writable bytes without initializing them. */
+bool powervr_batch_pds_sections(struct powervr_batch *batch,
+                                const void *data, uint32_t data_bytes,
+                                const void *code, uint32_t code_bytes,
+                                uint32_t code_hint, struct powervr_pds_upload *out);
 
 void powervr_usc_cache_init(struct powervr_screen *screen);
 void powervr_usc_cache_fini(struct powervr_screen *screen);

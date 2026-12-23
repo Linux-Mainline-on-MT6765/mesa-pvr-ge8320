@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
@@ -61,7 +62,6 @@ powervr_sync_file_unref(struct powervr_sync_file *file)
       [POWERVR_WAIT_QUERY_PRESSURE] = "query-pressure",
       [POWERVR_WAIT_INDIRECT_DRAW] = "draw-indirect",
       [POWERVR_WAIT_PUBLISH] = "publish-fallback",
-      [POWERVR_WAIT_WRITER_REAP] = "writer-reap",
       [POWERVR_WAIT_PENDING_FENCE] = "pending-fence",
       [POWERVR_WAIT_SERVER_FENCE] = "server-fence",
       [POWERVR_WAIT_BARRIER] = "barrier",
@@ -122,9 +122,6 @@ powervr_sync_init(struct powervr_screen *screen)
    screen->async_chain_enabled =
       debug_get_bool_option("POWERVR_ASYNC_CHAIN", true) &&
       !drmGetCap(file->fd, DRM_CAP_SYNCOBJ_TIMELINE, &supported) && supported;
-   screen->async_cdm = debug_get_bool_option("POWERVR_ASYNC_CDM", false);
-   screen->async_gpu_barrier =
-      debug_get_bool_option("POWERVR_ASYNC_GPU_BARRIER", false);
    return true;
 }
 
@@ -240,6 +237,30 @@ powervr_wait_record(struct powervr_sync_file *file,
       p_atomic_inc(&s->errors);
 }
 
+static int
+powervr_syncobj_wait_once(const struct powervr_fence *f, int64_t deadline)
+{
+   /* libdrm's wait wrappers implicitly loop on EAGAIN/EINTR. Keep the
+    * retry policy here so even a failed nonblocking poll stays bounded.
+    */
+   if (f->point.timeline) {
+      struct drm_syncobj_timeline_wait args = {
+         .handles = (uintptr_t)&f->point.handle,
+         .points = (uintptr_t)&f->point.value,
+         .timeout_nsec = deadline,
+         .count_handles = 1,
+      };
+      return ioctl(f->file->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, (void *)&args) ? -errno : 0;
+   }
+
+   struct drm_syncobj_wait args = {
+      .handles = (uintptr_t)&f->point.handle,
+      .timeout_nsec = deadline,
+      .count_handles = 1,
+   };
+   return ioctl(f->file->fd, DRM_IOCTL_SYNCOBJ_WAIT, (void *)&args) ? -errno : 0;
+}
+
 enum powervr_wait_result
 powervr_fence_wait_status(struct pipe_fence_handle *fence, uint64_t timeout_ns,
                           enum powervr_wait_reason reason)
@@ -252,15 +273,14 @@ powervr_fence_wait_status(struct pipe_fence_handle *fence, uint64_t timeout_ns,
    const int64_t now = (profile || (timeout_ns && timeout_ns != OS_TIMEOUT_INFINITE))
                           ? os_time_get_nano() : 0;
    const int64_t deadline = powervr_fence_deadline(now, timeout_ns);
-   uint32_t handle = f->point.handle;
-   uint64_t value = f->point.value;
-   int ret;
-
-   do {
-      ret = f->point.timeline
-         ? drmSyncobjTimelineWait(f->file->fd, &handle, &value, 1, deadline, 0, NULL)
-         : drmSyncobjWait(f->file->fd, &handle, 1, deadline, 0, NULL);
-   } while (ret == -EINTR);
+   int ret = powervr_syncobj_wait_once(f, deadline);
+   if (unlikely(ret == -ENOMEM || ret == -EAGAIN || ret == -EINTR)) {
+      /* Retrying a query cannot change which work owns the point. Keep
+       * the original absolute deadline, including the zero-time poll.
+       */
+      mesa_logw("powervr: syncobj wait reason %u retry (%d)", reason, ret);
+      ret = powervr_syncobj_wait_once(f, deadline);
+   }
 
    /* The syncobj wait UAPI does not report dma_fence error status. A
     * successful wait proves completion for lifetime, not reset-free data.
@@ -268,12 +288,12 @@ powervr_fence_wait_status(struct pipe_fence_handle *fence, uint64_t timeout_ns,
    const enum powervr_wait_result result = !ret ? POWERVR_WAIT_COMPLETE :
       (ret == -ETIME || ret == -ETIMEDOUT) ? POWERVR_WAIT_PENDING :
                                             POWERVR_WAIT_ERROR;
-   if (profile) {
+   if (profile)
       powervr_wait_record(f->file, reason, f->point.timeline, !timeout_ns,
                            os_time_get_nano() - now, ret);
-      if (result == POWERVR_WAIT_ERROR)
-         mesa_logw("powervr: syncobj wait reason %u failed (%d)", reason, ret);
-   }
+   if (result == POWERVR_WAIT_ERROR ||
+       (result == POWERVR_WAIT_PENDING && timeout_ns == OS_TIMEOUT_INFINITE))
+      mesa_logw("powervr: syncobj wait reason %u failed (%d)", reason, ret);
 
    return result;
 }
