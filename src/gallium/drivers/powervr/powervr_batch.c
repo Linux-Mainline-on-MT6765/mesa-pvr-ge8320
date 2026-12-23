@@ -91,6 +91,9 @@ static bool powervr_usc_cache_use(struct powervr_batch *batch,
                                   uint64_t key,
                                   const struct pvr_rogue_usc_binary *usc,
                                   struct powervr_usc_info *info);
+static bool powervr_usc_cache_fallback(struct powervr_batch *batch,
+                                       const struct pvr_rogue_usc_binary *usc,
+                                       struct powervr_usc_info *info);
 
 void powervr_get_hw_clear_color(enum pipe_format format,
                                const union pipe_color_union *color,
@@ -146,26 +149,10 @@ void powervr_get_hw_clear_color(enum pipe_format format,
          packed.i16[i] = color->i[i];
       break;
 
-   case PVR_PBE_ACCUM_FORMAT_U1010102: {
-      uint32_t v[4];
-
-      if (util_format_is_pure_integer(format)) {
-         memcpy(v, color->ui, sizeof(v));
-      } else {
-         v[0] = _mesa_float_to_unorm(color->f[0], 10);
-         v[1] = _mesa_float_to_unorm(color->f[1], 10);
-         v[2] = _mesa_float_to_unorm(color->f[2], 10);
-         v[3] = _mesa_float_to_unorm(color->f[3], 2);
-      }
-
-      uint32_t p = util_bitpack_uint(v[3] & BITSET_MASK(2), 30, 31);
-
-      p |= util_bitpack_uint(v[0] & BITSET_MASK(10), 20, 29);
-      p |= util_bitpack_uint(v[1] & BITSET_MASK(10), 10, 19);
-      p |= util_bitpack_uint(v[2] & BITSET_MASK(10), 0, 9);
-      packed.u32[0] = p;
+   case PVR_PBE_ACCUM_FORMAT_U1010102:
+      /* The PBE stores a raw U32 here, not four separate components. */
+      util_format_pack_rgba(format, &packed.u32[0], color->ui, 1);
       break;
-   }
 
    case PVR_PBE_ACCUM_FORMAT_F32:
       for (unsigned i = 0; i < 4; i++)
@@ -188,11 +175,10 @@ void powervr_get_hw_clear_color(enum pipe_format format,
    memcpy(packed_out, packed.u32, 4 * sizeof(packed.u32[0]));
 }
 
-bool powervr_batch_add_upload(struct powervr_batch *batch,
-                              const struct powervr_pool_alloc *alloc)
+void powervr_batch_add_pool_ref(struct powervr_batch *batch,
+                                const struct powervr_pool_alloc *alloc)
 {
-   util_dynarray_append(&batch->uploads, *alloc);
-   return true;
+   util_dynarray_append(&batch->pool_refs, *alloc);
 }
 
 /* The reference lists are shared with the transient CDM batch, which is not a
@@ -203,8 +189,9 @@ powervr_batch_refs_init(struct powervr_batch *batch)
 {
    batch->resource_set = (struct powervr_batch_ref_set){ 0 };
    batch->bo_set = (struct powervr_batch_ref_set){ 0 };
+   batch->arena = (struct powervr_batch_arena){ 0 };
 
-   util_dynarray_init(&batch->uploads, NULL);
+   util_dynarray_init(&batch->pool_refs, NULL);
    util_dynarray_init(&batch->resources, NULL);
    util_dynarray_init(&batch->bos, NULL);
 }
@@ -212,9 +199,11 @@ powervr_batch_refs_init(struct powervr_batch *batch)
 void
 powervr_batch_refs_fini(struct powervr_batch *batch)
 {
-   util_dynarray_foreach (&batch->uploads, struct powervr_pool_alloc, alloc)
+   powervr_batch_arena_release(batch);
+
+   util_dynarray_foreach (&batch->pool_refs, struct powervr_pool_alloc, alloc)
       powervr_pool_alloc_unref(alloc);
-   util_dynarray_fini(&batch->uploads);
+   util_dynarray_fini(&batch->pool_refs);
 
    util_dynarray_foreach (&batch->resources, struct pipe_resource *, res)
       pipe_resource_reference(res, NULL);
@@ -356,6 +345,23 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
    return true;
 }
 
+static bool
+powervr_pool_to_arena(struct powervr_screen *screen,
+                      struct powervr_pool *pool,
+                      enum powervr_arena_heap *heap)
+{
+   if (pool == &screen->general_pool)
+      *heap = POWERVR_ARENA_GENERAL;
+   else if (pool == &screen->pds_pool)
+      *heap = POWERVR_ARENA_PDS;
+   else if (pool == &screen->usc_pool)
+      *heap = POWERVR_ARENA_USC;
+   else
+      return false;
+
+   return true;
+}
+
 void *
 powervr_batch_upload(struct powervr_batch *batch,
                      struct powervr_pool *pool,
@@ -363,15 +369,52 @@ powervr_batch_upload(struct powervr_batch *batch,
                      uint64_t alignment,
                      struct powervr_pool_alloc *alloc_out)
 {
+   enum powervr_arena_heap heap;
    struct powervr_pool_alloc alloc;
 
-   if (!powervr_pool_alloc(pool, size, alignment, &alloc))
+   if (!powervr_pool_to_arena(batch->ctx->screen, pool, &heap))
       return NULL;
 
-   powervr_batch_add_upload(batch, &alloc);
+   if (!powervr_batch_arena_alloc(batch, heap, size, alignment, &alloc))
+      return NULL;
+
    *alloc_out = alloc;
 
    return alloc.map;
+}
+
+bool powervr_pack_cb_address_record(uint32_t record[4],
+                                    pvr_dev_addr_t resource_base,
+                                    uint64_t resource_size,
+                                    uint64_t offset,
+                                    uint32_t range)
+{
+   uint64_t va;
+
+   if (!record || !range)
+      return false;
+
+   /* Subtraction form: the active range must be inside the logical buffer. */
+   if (offset > resource_size || range > resource_size - offset)
+      return false;
+
+   if (resource_base.addr > UINT64_MAX - offset)
+      return false;
+
+   va = resource_base.addr + offset;
+
+   /* The record holds a native GPU VA: dword aligned and inside the 40-bit
+    * device virtual address space.
+    */
+   if ((va & (sizeof(uint32_t) - 1)) || va >> 40)
+      return false;
+
+   record[0] = (uint32_t)va;
+   record[1] = (uint32_t)(va >> 32);
+   record[2] = range;
+   record[3] = 0;
+
+   return true;
 }
 
 bool powervr_batch_pds_upload(struct powervr_batch *batch,
@@ -381,15 +424,43 @@ bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               uint32_t data_size,
                               struct powervr_pds_upload *upload_out)
 {
-   if (!powervr_pool_upload_pds(&batch->ctx->screen->pds_pool,
-                                program,
-                                code_offset,
-                                data,
-                                data_size,
-                                upload_out))
+   const uint32_t code_size = program ? pdsc_program_code_size(program) : 0;
+   struct powervr_pds_raw_layout layout;
+   pvr_dev_addr_t heap_base;
+   struct powervr_pool_alloc alloc;
+   uint8_t *map;
+
+   if (!powervr_pds_upload_layout(data_size, code_size, code_offset, &layout))
       return false;
 
-   powervr_batch_add_upload(batch, &upload_out->alloc);
+   map = powervr_batch_upload(batch,
+                              &batch->ctx->screen->pds_pool,
+                              layout.total_bytes,
+                              64,
+                              &alloc);
+   if (!map)
+      return false;
+
+   /* Zero the data-section rounding and any placement gap before patching. */
+   memset(map, 0, layout.total_bytes);
+   if (data_size)
+      memcpy(map, data, data_size);
+   if (code_size)
+      memcpy(map + layout.code_start, pdsc_program_code(program), code_size);
+
+   heap_base = pvr_drm_heap_base_addr(
+      pvr_drm_heap(batch->ctx->screen->drm, DRM_PVR_HEAP_PDS_CODE_DATA));
+
+   *upload_out = (struct powervr_pds_upload){
+      .alloc = alloc,
+      .map = map,
+      .data_offset = alloc.dev_addr.addr - heap_base.addr,
+      .data_size = layout.data_dwords,
+      .code_offset = code_size ? (alloc.dev_addr.addr + layout.code_start) -
+                                    heap_base.addr
+                               : 0,
+      .code_size = layout.code_dwords,
+   };
 
    return true;
 }
@@ -397,22 +468,7 @@ bool powervr_batch_pds_upload(struct powervr_batch *batch,
 bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
                             struct powervr_pds_raw_layout *layout)
 {
-   const uint32_t alignment = 16;
-   const uint32_t code_start = ALIGN_POT(data_size, alignment);
-   const uint32_t code_aligned = ALIGN_POT(code_size, alignment);
-   const uint32_t total = code_start + code_aligned;
-
-   if (!total)
-      return false;
-
-   *layout = (struct powervr_pds_raw_layout){
-      .code_start = code_start,
-      .total_bytes = total,
-      .data_dwords = code_start / sizeof(uint32_t),
-      .code_dwords = code_size / sizeof(uint32_t),
-   };
-
-   return true;
+   return powervr_pds_upload_layout(data_size, code_size, 0, layout);
 }
 
 bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
@@ -440,7 +496,14 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
 
    /* The size pass passes NULL for both sources: it only reserves space and
     * reports the offsets, and the caller writes the code in a later pass.
+    * Zero only the section padding; caller-owned regions stay writable.
     */
+   if (data_size < layout.code_start)
+      memset(map + data_size, 0, layout.code_start - data_size);
+   if (code_size && layout.code_start + code_size < layout.total_bytes)
+      memset(map + layout.code_start + code_size, 0,
+             layout.total_bytes - layout.code_start - code_size);
+
    if (data && data_size)
       memcpy(map, data, data_size);
    if (code && code_size)
@@ -563,6 +626,7 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    powervr_batch_refs_init(batch);
    util_dynarray_init(&batch->variants, NULL);
    util_dynarray_init(&batch->scissor_rows, NULL);
+   util_dynarray_init(&batch->depth_bias_rows, NULL);
 
    return batch;
 }
@@ -596,6 +660,7 @@ void powervr_batch_destroy(struct powervr_batch *batch)
 
    util_dynarray_fini(&batch->vdm);
    util_dynarray_fini(&batch->scissor_rows);
+   util_dynarray_fini(&batch->depth_bias_rows);
 
    powervr_dataset_unref(batch->rt);
    powervr_framebuffer_state_unref(batch->fb);
@@ -668,6 +733,34 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
    return index;
 }
 
+uint32_t powervr_batch_add_depth_bias(struct powervr_batch *batch,
+                                      const struct powervr_depth_bias *bias)
+{
+   STATIC_ASSERT(sizeof(struct powervr_depth_bias) == 3 * sizeof(uint32_t));
+   const unsigned index = util_dynarray_num_elements(&batch->depth_bias_rows,
+                                                    struct powervr_depth_bias);
+
+   if (index) {
+      const struct powervr_depth_bias *last =
+         util_dynarray_element(&batch->depth_bias_rows,
+                              struct powervr_depth_bias, index - 1);
+      if (!memcmp(last, bias, sizeof(*bias)))
+         return index - 1;
+   }
+
+   /* The PPP record references the row with a 16-bit index. */
+   if (index > UINT16_MAX)
+      return UINT32_MAX;
+
+   struct powervr_depth_bias *row =
+      util_dynarray_grow(&batch->depth_bias_rows, struct powervr_depth_bias, 1);
+   if (!row)
+      return UINT32_MAX;
+
+   *row = *bias;
+   return index;
+}
+
 static uint32_t
 powervr_zls_format(enum pipe_format format)
 {
@@ -686,6 +779,18 @@ powervr_zls_format(enum pipe_format format)
    }
 }
 
+void
+powervr_batch_note_color(struct powervr_batch *batch,
+                         uint32_t stores,
+                         uint32_t overwrite)
+{
+   const uint32_t newly_stored = stores & ~batch->rt_defined_mask;
+
+   batch->rt_load_mask |= newly_stored & ~overwrite;
+   batch->rt_defined_mask |= stores;
+   batch->rt_store_mask |= stores;
+}
+
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          enum pipe_format format)
@@ -695,8 +800,8 @@ bool powervr_batch_clear(struct powervr_batch *batch,
 
    batch->has_clear = true;
    batch->has_color_writes = true;
-   batch->color_initialized = true;
-   batch->rt_store_mask |= 1u;
+   /* A full-target clear defines RT0 without loading anything. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(0), BITFIELD_BIT(0));
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
@@ -757,7 +862,7 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
       .stride = att->pitch / util_format_get_blocksize(att->format),
       .width = att->phys_width,
       .height = att->phys_height,
-      .depth = 1,
+      .depth = MAX2(att->phys_depth, 1),
       .swizzle = {
          desc->swizzle[0],
          desc->swizzle[1],
@@ -766,8 +871,10 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
       },
       .pbe_packmode = powervr_format_pbe_packmode(format),
       .source_format = powervr_pbe_source_format(format),
-      .mem_layout = att->twiddled ? PVR_ROGUE_MEMLAYOUT_TWIDDLED
-                                 : PVR_ROGUE_MEMLAYOUT_LINEAR,
+      .mem_layout = att->phys_depth
+                       ? PVR_ROGUE_MEMLAYOUT_3DTWIDDLED
+                       : att->twiddled ? PVR_ROGUE_MEMLAYOUT_TWIDDLED
+                                       : PVR_ROGUE_MEMLAYOUT_LINEAR,
       .down_scale = 0,
       .nr_components = util_format_get_nr_components(att->format),
       .is_normalized = !util_format_is_pure_integer(att->format),
@@ -781,7 +888,7 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
       .min_y_clip = 0,
       .max_y_clip = MAX2(base->height, 1) - 1,
       .source_start = PVR_ROGUE_PBE_STARTPOS_BIT0,
-      .slice = 0,
+      .slice = att->phys_depth ? att->first_layer : 0,
       .mrt_index = mrt_index,
       .z_only_render = false,
    };
@@ -805,6 +912,42 @@ uint32_t powervr_clear_color_dwords(enum pipe_format format)
  * USC program, constants record and shared-register minimum differ, and the
  * two keys stay distinct (bit 63 marks a clear program).
  */
+/* Dense register plan for a sparse background load mask. Present attachments
+ * consume accumulator dwords in order even when they are not loaded, so a
+ * target's output register range is its prefix sum among present targets.
+ */
+unsigned
+powervr_bg_load_plan(const struct powervr_attachment *atts,
+                     unsigned nr_atts,
+                     uint32_t load_mask,
+                     struct pvr_rogue_bg_load_rt *rts,
+                     unsigned max_rts)
+{
+   uint32_t reg = 0;
+   unsigned count = 0;
+
+   for (unsigned i = 0; i < nr_atts; i++) {
+      const struct powervr_attachment *att = &atts[i];
+
+      if (!att->present)
+         continue;
+
+      if ((load_mask & BITFIELD_BIT(i)) && count < max_rts) {
+         rts[count] = (struct pvr_rogue_bg_load_rt){
+            .format = powervr_fs_output_format(att->format),
+            .reg = reg,
+            .dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1),
+            .is_3d = att->phys_depth != 0,
+         };
+         count++;
+      }
+
+      reg += powervr_pbe_accum_dwords(att->format);
+   }
+
+   return count;
+}
+
 static bool
 powervr_batch_setup_background(struct powervr_batch *batch,
                                uint64_t bgnd_words[3],
@@ -816,58 +959,112 @@ powervr_batch_setup_background(struct powervr_batch *batch,
    struct powervr_screen *screen = batch->ctx->screen;
    struct powervr_framebuffer_state *fb = batch->fb;
    const bool load = !batch->has_clear;
+   struct pvr_rogue_bg_load_rt rts[PVR_MAX_COLOR_ATTACHMENTS];
    struct powervr_usc_info bg;
    struct powervr_pds_upload kick, tex;
    enum pipe_format format = PIPE_FORMAT_NONE;
    uint64_t constants_addr;
-   uint32_t min_shareds, dwords;
+   uint32_t min_shareds, dwords = 0;
+   unsigned load_count = 0;
    bool msaa = false;
-   uint64_t key;
+   bool cacheable = false;
+   uint64_t key = 0;
    pdsc_program *p;
 
    if (load) {
       const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
-      struct powervr_sampler_view view = { 0 };
+      const struct pipe_sampler_state templ = {
+         .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+         .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .max_lod = 0.0f,
+      };
       struct powervr_sampler_state sampler = { 0 };
       struct powervr_pool_alloc const_alloc;
-      const struct powervr_attachment *att = NULL;
-      struct pipe_resource *texture = NULL;
+      unsigned count = 0;
       uint32_t *constants;
       void *map;
 
-      /* The load program writes the first pixel-output register set, which
-       * the PBE maps to the first present attachment: RT0 may be a hole.
-       */
-      for (unsigned i = 0; i < fb->nr_atts; i++) {
-         if (fb->att[i].present && fb->base.cbufs[i].texture) {
-            att = &fb->att[i];
-            texture = fb->base.cbufs[i].texture;
-            break;
+      powervr_pack_sampler(&sampler, &templ);
+
+      /* Dense list of the sparse load mask, in attachment order. */
+      {
+         uint32_t mask = batch->rt_load_mask;
+
+         for (unsigned i = 0; i < fb->nr_atts; i++) {
+            if (!fb->base.cbufs[i].texture)
+               mask &= ~BITFIELD_BIT(i);
          }
+
+         count = powervr_bg_load_plan(fb->att, fb->nr_atts, mask, rts,
+                                      ARRAY_SIZE(rts));
       }
 
-      if (!att)
+      if (!count || count > PVR_MAX_COLOR_ATTACHMENTS)
          return false;
 
-      {
-         const struct pipe_sampler_view templ = {
-            .format = att->format,
-            .target = texture->target,
-            .swizzle_r = PIPE_SWIZZLE_X,
-            .swizzle_g = PIPE_SWIZZLE_Y,
-            .swizzle_b = PIPE_SWIZZLE_Z,
-            .swizzle_a = PIPE_SWIZZLE_W,
-            .u.tex = {
-               .first_level = att->level,
-               .last_level = att->level,
-            },
-         };
+      load_count = count;
 
-         if (!powervr_pack_image_view(&view, texture, &templ, dev_info))
-            return false;
+      map = powervr_batch_upload(batch,
+                                 &screen->general_pool,
+                                 28 * count * sizeof(uint32_t),
+                                 16,
+                                 &const_alloc);
+      if (!map)
+         return false;
 
-         /* Select the attached layer by adjusting the base address. */
-         if (att->first_layer) {
+      constants = map;
+
+      unsigned slot = 0;
+
+      for (unsigned i = 0; i < fb->nr_atts; i++) {
+         const struct powervr_attachment *att = &fb->att[i];
+         struct powervr_sampler_view view = { 0 };
+         struct pipe_resource *texture;
+
+         if (!att->present)
+            continue;
+
+         if (!(batch->rt_load_mask & BITFIELD_BIT(i)) ||
+             !fb->base.cbufs[i].texture) {
+            continue;
+         }
+
+         if (slot >= count)
+            break;
+
+         texture = fb->base.cbufs[i].texture;
+
+         {
+            const struct pipe_sampler_view view_templ = {
+               .format = att->format,
+               .target = texture->target,
+               .swizzle_r = PIPE_SWIZZLE_X,
+               .swizzle_g = PIPE_SWIZZLE_Y,
+               .swizzle_b = PIPE_SWIZZLE_Z,
+               .swizzle_a = PIPE_SWIZZLE_W,
+               .u.tex = {
+                  .first_level = att->level,
+                  .last_level = att->level,
+               },
+            };
+
+            if (!powervr_pack_image_view(&view, texture, &view_templ, dev_info))
+               return false;
+         }
+
+         /* Sample cube attachments as ordinary 2D faces, even face zero. */
+         if (texture->target == PIPE_TEXTURE_CUBE ||
+             texture->target == PIPE_TEXTURE_CUBE_ARRAY)
+            memcpy(view.words, view.face_words, sizeof(view.words));
+
+         /* Keep the mip-chain base for a 3D sample; select Z in the USC. */
+         if (att->phys_depth) {
+            view.meta[PCO_IMAGE_META_Z_SLICE] = fui((float)att->first_layer);
+         } else if (att->first_layer) {
             const uint64_t layer_offset =
                (uint64_t)att->first_layer * att->layer_size;
             uint32_t w1[2];
@@ -888,45 +1085,29 @@ powervr_batch_setup_background(struct powervr_batch *batch,
             }
             memcpy(&view.words[1], w1, sizeof(w1));
          }
+
+         powervr_fill_image_record(&constants[28 * slot], &view);
+         powervr_fill_sampler_record(&constants[28 * slot + 12], &sampler);
+         slot++;
       }
-
-      {
-         const struct pipe_sampler_state templ = {
-            .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .min_img_filter = PIPE_TEX_FILTER_NEAREST,
-            .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
-            .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
-            .max_lod = 0.0f,
-         };
-
-         powervr_pack_sampler(&sampler, &templ);
-      }
-
-      /* Image record (12 DW) followed by the sampler record (16 DW). */
-      map = powervr_batch_upload(batch,
-                                 &screen->general_pool,
-                                 28 * sizeof(uint32_t),
-                                 16,
-                                 &const_alloc);
-      if (!map)
-         return false;
-
-      constants = map;
-      powervr_fill_image_record(constants, &view);
-      powervr_fill_sampler_record(&constants[12], &sampler);
 
       constants_addr = const_alloc.dev_addr.addr;
-      min_shareds = 28;
-      format = powervr_fs_output_format(att->format);
-      dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1);
+      min_shareds = 28 * count;
       msaa = MAX2(fb->base.samples, 1) > 1;
-      /* Bit 63 is clear for load programs; bit 31 marks the multisample
-       * variant, the format and output width fill the rest.
-       */
-      key = ((uint64_t)format << 32) |
-            (msaa ? BITFIELD_BIT(31) : 0) | dwords;
+
+      /* Only the single reg-0 load keeps the existing cache key; anything
+       * else is generated privately to avoid a truncated key. */
+      if (count == 1 && rts[0].reg == 0) {
+         cacheable = true;
+         format = powervr_fs_output_format(rts[0].format);
+         dwords = rts[0].dwords;
+         /* Bit 63 is clear for load programs. Bits 31 and 30 mark the
+          * multisample and 3D variants; Z is not part of the key.
+          */
+         key = ((uint64_t)format << 32) |
+               (msaa ? BITFIELD_BIT(31) : 0) |
+               (rts[0].is_3d ? BITFIELD_BIT(30) : 0) | dwords;
+      }
    } else {
       struct powervr_pool_alloc color_alloc;
       uint32_t *color;
@@ -949,19 +1130,27 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       min_shareds = dwords;
       /* Bit 63 separates clear programs from load programs. */
       key = BITFIELD64_BIT(63) | dwords;
+      cacheable = true;
    }
 
-   if (!powervr_usc_cache_get(batch, POWERVR_USC_CACHE_BG, key, &bg)) {
+   if (cacheable &&
+       powervr_usc_cache_get(batch, POWERVR_USC_CACHE_BG, key, &bg)) {
+      /* cached */
+   } else {
       struct pvr_rogue_usc_binary usc;
       bool ok = load
-                   ? pvr_rogue_uscgen_background_load(screen->pco, format,
-                                                     dwords, msaa, &usc)
+                   ? pvr_rogue_uscgen_background_load_multi(screen->pco, rts,
+                                                           load_count, msaa,
+                                                           &usc)
                    : pvr_rogue_uscgen_background_clear(screen->pco, dwords,
                                                       &usc);
       if (!ok)
          return false;
 
-      ok = powervr_usc_cache_use(batch, POWERVR_USC_CACHE_BG, key, &usc, &bg);
+      ok = cacheable
+              ? powervr_usc_cache_use(batch, POWERVR_USC_CACHE_BG, key, &usc,
+                                      &bg)
+              : powervr_usc_cache_fallback(batch, &usc, &bg);
       ralloc_free(usc.shader);
       if (!ok)
          return false;
@@ -1108,7 +1297,8 @@ powervr_usc_cache_victim(const struct powervr_usc_cache *cache)
 /* One pin per batch and slot: the batch's PDS may reference the program until
  * the batch completes, and a second draw in the same batch does not add a
  * second reason to keep it. The appended upload reference keeps the code
- * alive; the returned allocation is owned by batch->uploads.
+ * alive; the returned allocation is a long-lived pool reference held by the
+ * batch until completion.
  */
 static void
 powervr_usc_cache_pin(struct powervr_batch *batch,
@@ -1122,7 +1312,7 @@ powervr_usc_cache_pin(struct powervr_batch *batch,
    }
 
    powervr_pool_alloc_ref(&entry->code);
-   util_dynarray_append(&batch->uploads, entry->code);
+   powervr_batch_add_pool_ref(batch, &entry->code);
 
    *info = (struct powervr_usc_info){
       .code = entry->code,
@@ -1391,7 +1581,10 @@ powervr_batch_submit(struct powervr_batch *batch,
    {
       unsigned output_reg = 0;
       unsigned emit = 0;
-      const uint32_t live = batch->rt_store_mask | batch->rt_load_mask;
+      /* Only attachments that store have anything for the PBE to write
+       * back; loaded but untouched tile contents are discarded.
+       */
+      const uint32_t live = batch->rt_store_mask;
 
       for (unsigned i = 0; i < fb->nr_atts; i++) {
          const struct powervr_attachment *att = &fb->att[i];
@@ -1535,6 +1728,24 @@ powervr_batch_submit(struct powervr_batch *batch,
       }
       frag.scissor_addr = scissor_alloc.dev_addr;
    }
+
+   if (batch->depth_bias_rows.size) {
+      struct powervr_pool_alloc alloc;
+      void *map = powervr_batch_upload(batch, &screen->general_pool,
+                                      batch->depth_bias_rows.size,
+                                      pvr_get_slc_cache_line_size(dev_info),
+                                      &alloc);
+      if (!map)
+         return false;
+
+      memcpy(map, batch->depth_bias_rows.data, batch->depth_bias_rows.size);
+      frag.depth_bias_addr = alloc.dev_addr;
+      frag.depth_bias_is_int =
+         (PVR_HAS_ENHANCEMENT(dev_info, 42307) ||
+          PVR_HAS_FEATURE(dev_info, dbias_int)) &&
+         (frag.zls.zstore_format == ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT ||
+          frag.zls.zstore_format == ROGUE_CR_ZLS_FORMAT_TYPE_24BITINT);
+   }
    frag.border_table_addr = PVR_DEV_ADDR(ctx->job.border_addr);
    frag.oclqry_addr = powervr_query_batch_has_visibility(batch)
                          ? powervr_query_vis_addr(ctx)
@@ -1544,7 +1755,7 @@ powervr_batch_submit(struct powervr_batch *batch,
    memcpy(frag.pbe_reg_words[0], pbe_reg_words,
           nr_pbe * ROGUE_NUM_PBESTATE_REG_WORDS * sizeof(uint64_t));
 
-   if (batch->has_clear || batch->needs_color_load) {
+   if (batch->has_clear || batch->rt_load_mask) {
       if (!powervr_batch_setup_background(batch, bgnd_words, &kick, &tex,
                                           &shareds, &temps))
          return false;

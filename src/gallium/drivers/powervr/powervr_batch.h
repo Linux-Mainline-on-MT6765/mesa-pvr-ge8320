@@ -17,10 +17,13 @@
 #include "pvr_types.h"
 #include "winsys/pvr_drm.h"
 
+#include "pco/pvr_rogue_usc.h"
+
 #include "powervr_pool.h"
 #include "powervr_screen.h"
 
 struct powervr_context;
+struct powervr_attachment;
 struct powervr_dataset;
 struct powervr_query;
 struct powervr_framebuffer_state;
@@ -54,6 +57,13 @@ struct powervr_batch_ref_set {
    uintptr_t next_index;
 };
 
+/* ISP depth-bias table ABI: three consecutive float32 values. */
+struct powervr_depth_bias {
+   float constant_factor;
+   float slope_factor;
+   float clamp;
+};
+
 struct powervr_batch {
    struct powervr_context *ctx;
 
@@ -63,8 +73,10 @@ struct powervr_batch {
 
    /* VDM control stream words. */
    struct util_dynarray vdm;
-   /* Pool allocations kept alive until completion. */
-   struct util_dynarray uploads;
+   /* Bump-allocated transient upload spans, leased for this batch. */
+   struct powervr_batch_arena arena;
+   /* Long-lived pool spans referenced by this batch (pinned USC code). */
+   struct util_dynarray pool_refs;
    /* Resources kept alive until completion. */
    struct util_dynarray resources;
    /* Shader variants referenced by the recorded geometry, held until the
@@ -87,15 +99,16 @@ struct powervr_batch {
     * draw. Controls the PBE z-only render bit independently of draws.
     */
    bool has_color_writes;
-   /* A recorded draw blends (or applies a logic op): the shaded result
-    * depends on the destination, so pixels from different primitives must
-    * not be merged before the PBE write.
+   /* Blending, logic ops and masked color writes read the destination,
+    * so pixels from different primitives must not be merged before the
+    * PBE write.
     */
    bool has_blend;
-   /* RT0 tile contents must be loaded from memory before shading. */
-   bool needs_color_load;
-   /* RT0 tile contents are known to be fully defined (a full clear). */
-   bool color_initialized;
+   /* Color tile contents that are known to be defined (a full clear or a
+    * draw that stored them) and that must be loaded from memory before
+    * shading. Indexed by Gallium color buffer slot.
+    */
+   uint32_t rt_defined_mask;
    /* Which render targets received writes / need their stored contents
     * loaded, indexed by Gallium color buffer slot. */
    uint32_t rt_store_mask;
@@ -106,6 +119,7 @@ struct powervr_batch {
     * the PPP record that references them.
     */
    struct util_dynarray scissor_rows;
+   struct util_dynarray depth_bias_rows;
 
    uint32_t max_shared_regs;
 
@@ -125,10 +139,14 @@ struct powervr_batch {
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
 void powervr_batch_destroy(struct powervr_batch *batch);
 
-bool powervr_batch_add_upload(struct powervr_batch *batch,
-                              const struct powervr_pool_alloc *alloc);
-/* Init/release the upload, resource and BO reference lists. Shared with the
- * transient CDM batch so descriptor emitters use the same ownership rules.
+/* Keep a long-lived pool allocation alive until the batch completes. Arena
+ * spans are owned by batch->arena and must never be added here.
+ */
+void powervr_batch_add_pool_ref(struct powervr_batch *batch,
+                                const struct powervr_pool_alloc *alloc);
+/* Init/release the upload arenas, pool reference list, resource and BO
+ * reference lists. Shared with the transient CDM batch so descriptor emitters
+ * use the same ownership rules.
  */
 void powervr_batch_refs_init(struct powervr_batch *batch);
 void powervr_batch_refs_fini(struct powervr_batch *batch);
@@ -139,6 +157,15 @@ bool powervr_batch_add_variant(struct powervr_batch *batch,
 bool powervr_batch_add_bo(struct powervr_batch *batch,
                           struct pvr_drm_bo *bo,
                           bool write);
+
+/* Record a color operation that stored `stores` attachments. `overwrite` is a
+ * subset whose previous contents provably do not matter (full-surface
+ * overwrite): those bits request no load. A load requested by an earlier
+ * operation is never retracted.
+ */
+void powervr_batch_note_color(struct powervr_batch *batch,
+                              uint32_t stores,
+                              uint32_t overwrite);
 
 /* Record a full-target color clear. Returns false if the batch already has
  * geometry and the caller must flush first.
@@ -173,6 +200,8 @@ void *powervr_batch_upload(struct powervr_batch *batch,
 /* Append an ISP scissor box and return its table row index. */
 uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
                                    const struct pipe_scissor_state *box);
+uint32_t powervr_batch_add_depth_bias(struct powervr_batch *batch,
+                                      const struct powervr_depth_bias *bias);
 bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               pdsc_program *program,
                               uint32_t code_offset,
@@ -208,8 +237,34 @@ struct powervr_pds_raw_layout {
 bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
                             struct powervr_pds_raw_layout *layout);
 
+/* Shared section placement for pooled long-lived and leased transient PDS
+ * uploads: 16-byte sections, optional code placement hint.
+ */
+bool powervr_pds_upload_layout(uint32_t data_bytes, uint32_t code_bytes,
+                               uint32_t code_hint,
+                               struct powervr_pds_raw_layout *layout);
+
+/* Pack one 4-dword address-mode constant-buffer record:
+ * {va_lo, va_hi, range_B, dynamic_offset_B}. The range is checked against the
+ * logical resource size and the VA against the native 40-bit window; a zero
+ * range is unbound and rejected here (callers leave an all-zero record).
+ */
+bool powervr_pack_cb_address_record(uint32_t record[4],
+                                    pvr_dev_addr_t resource_base,
+                                    uint64_t resource_size,
+                                    uint64_t offset,
+                                    uint32_t range);
+
 /* Dwords of accumulated color stored by the background clear program. */
 uint32_t powervr_clear_color_dwords(enum pipe_format format);
+
+/* Dense register plan for a sparse background load: fills rts[] in attachment
+ * order and returns the number of entries. */
+unsigned powervr_bg_load_plan(const struct powervr_attachment *atts,
+                              unsigned nr_atts,
+                              uint32_t load_mask,
+                              struct pvr_rogue_bg_load_rt *rts,
+                              unsigned max_rts);
 
 bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
                                   const uint32_t *data,

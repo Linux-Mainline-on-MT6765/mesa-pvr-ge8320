@@ -158,17 +158,10 @@ powervr_set_vertex_buffers(struct pipe_context *pctx,
 {
    struct powervr_context *ctx = powervr_context(pctx);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->vbufs); i++)
-      pipe_resource_reference(&ctx->vbufs[i].buffer.resource, NULL);
-
-   for (unsigned i = 0; i < num_buffers; i++) {
-      /* Reference before assigning: assigning first would make dst == src
-       * and pipe_resource_reference() would not take a reference.
-       */
-      pipe_resource_reference(&ctx->vbufs[i].buffer.resource,
-                              buffers[i].buffer.resource);
-      ctx->vbufs[i] = buffers[i];
-   }
+   for (unsigned i = 0; i < num_buffers; i++)
+      pipe_vertex_buffer_reference(&ctx->vbufs[i], &buffers[i]);
+   for (unsigned i = num_buffers; i < ctx->num_vbufs; i++)
+      pipe_vertex_buffer_unreference(&ctx->vbufs[i]);
 
    ctx->num_vbufs = num_buffers;
    /* Addresses only: the variant and the recipe key are unchanged, and the
@@ -184,10 +177,12 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
                              const struct pipe_constant_buffer *buf)
 {
    struct powervr_context *ctx = powervr_context(pctx);
-   struct pipe_constant_buffer *dst = &ctx->stage[shader].const_bufs[index];
+   struct pipe_constant_buffer *dst;
 
    if (index >= PIPE_MAX_CONSTANT_BUFFERS)
       return;
+
+   dst = &ctx->stage[shader].const_bufs[index];
 
    pipe_resource_reference(&dst->buffer, buf ? buf->buffer : NULL);
    if (buf) {
@@ -273,6 +268,14 @@ powervr_set_sample_mask(struct pipe_context *pctx, unsigned mask)
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->sample_mask = mask;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_SAMPLE_STATE | POWERVR_DIRTY_FS_META);
+}
+
+static void
+powervr_set_min_samples(struct pipe_context *pctx, unsigned min_samples)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+   ctx->min_samples = min_samples;
    powervr_dirty_mark(ctx, POWERVR_DIRTY_SAMPLE_STATE | POWERVR_DIRTY_FS_META);
 }
 
@@ -382,17 +385,27 @@ powervr_memory_barrier(struct pipe_context *pctx, unsigned flags)
     * waiting for it orders every producer before the next consumer. A
     * full wait also covers a following CPU map of the same buffer.
     */
-   if (ctx->recording) {
-      struct pipe_fence_handle *fence = NULL;
+   if (!ctx->recording)
+      return;
 
-      if (powervr_context_flush(ctx, &fence, 0) && fence) {
-         ctx->base.screen->fence_finish(ctx->base.screen,
-                                       NULL,
-                                       fence,
-                                       OS_TIMEOUT_INFINITE);
-         ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
-      }
+   struct pipe_fence_handle *fence = NULL;
+
+   if (!powervr_context_flush(ctx, &fence, 0)) {
+      mesa_loge("powervr: barrier flush failed; latching the error");
+      powervr_context_mark_sync_failed(ctx);
+      return;
    }
+
+   if (!fence)
+      return;
+
+   if (!ctx->base.screen->fence_finish(ctx->base.screen, NULL, fence,
+                                      OS_TIMEOUT_INFINITE)) {
+      mesa_loge("powervr: barrier wait failed; latching the error");
+      powervr_context_mark_sync_failed(ctx);
+   }
+
+   ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
 }
 
 void powervr_state_init(struct pipe_context *pctx)
@@ -424,6 +437,7 @@ void powervr_state_init(struct pipe_context *pctx)
    pctx->set_polygon_stipple = powervr_set_polygon_stipple;
    pctx->set_stencil_ref = powervr_set_stencil_ref;
    pctx->set_sample_mask = powervr_set_sample_mask;
+   pctx->set_min_samples = powervr_set_min_samples;
    pctx->set_sample_coverage = powervr_set_sample_coverage;
 
    pctx->set_shader_buffers = powervr_set_shader_buffers;

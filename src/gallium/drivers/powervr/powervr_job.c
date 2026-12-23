@@ -6,6 +6,7 @@
 #include "powervr_job.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1093,6 +1094,7 @@ powervr_cdm_kernel(uint32_t **dw,
                    enum ROGUE_CDMCTRL_USC_TARGET usc_target,
                    enum ROGUE_CDMCTRL_SD_TYPE sd_type,
                    bool common_shared,
+                   bool fence,
                    const uint32_t grid[3],
                    const uint32_t local[3],
                    uint32_t max_instances,
@@ -1115,7 +1117,7 @@ powervr_cdm_kernel(uint32_t **dw,
          DIV_ROUND_UP(data_dw * 4,
                       ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
       v.usc_target = usc_target;
-      v.fence = false;
+      v.fence = fence;
    }
 
    POWERVR_CDM_PACK(*dw, KERNEL1) {
@@ -1159,6 +1161,26 @@ powervr_cdm_kernel(uint32_t **dw,
       v.workgroup_size_y = local[1] - 1;
       v.workgroup_size_z = local[2] - 1;
    }
+}
+
+void
+powervr_cdm_emit_end(uint32_t **dw, const struct powervr_pds_upload *fence)
+{
+   const uint32_t one[3] = { 1, 1, 1 };
+
+   /* A zero-size shared allocation releases the dispatch's shareds.
+    * With no coefficients and one work-item, the slot fits the CDM limit.
+    */
+   powervr_cdm_kernel(dw,
+                      PVR_DEV_ADDR(fence->data_offset),
+                      PVR_DEV_ADDR(fence->code_offset),
+                      0, 0, 0, fence->data_size,
+                      ROGUE_CDMCTRL_USC_TARGET_ANY,
+                      ROGUE_CDMCTRL_SD_TYPE_PDS,
+                      true, true, one, one,
+                      ROGUE_CDM_MAX_PACKED_WORKGROUPS_PER_TASK,
+                      PVR_DEV_ADDR_INVALID);
+   POWERVR_CDM_PACK(*dw, STREAM_TERMINATE) {}
 }
 
 static uint32_t
@@ -1365,6 +1387,7 @@ powervr_compute_desc_kernel(struct powervr_context *ctx,
                          ROGUE_CDMCTRL_USC_TARGET_ALL,
                          ROGUE_CDMCTRL_SD_TYPE_NONE,
                          true,
+                         false,
                          grid,
                          local,
                          max_instances,
@@ -1412,6 +1435,60 @@ powervr_compute_ctx_drain(struct powervr_context *ctx)
    }
 
    powervr_writer_records_prune(ctx->screen);
+}
+
+/* Non-blocking variant for resident-pressure recovery: release only owners
+ * whose completion is already signalled.
+ */
+void
+powervr_compute_ctx_reap(struct powervr_context *ctx)
+{
+   struct powervr_compute_ctx *compute = &ctx->compute;
+
+   while (compute->pending &&
+          powervr_fence_wait(ctx->screen, compute->pending->fence, 0)) {
+      struct powervr_compute_pending *pending = compute->pending;
+
+      compute->pending = pending->next;
+      powervr_compute_batch_fini(&pending->batch);
+      powervr_variant_unref(ctx, pending->variant);
+      ctx->screen->base.fence_reference(&ctx->screen->base,
+                                        &pending->fence, NULL);
+      free(pending);
+   }
+}
+
+bool
+powervr_compute_ctx_wait_oldest(struct powervr_context *ctx)
+{
+   struct powervr_compute_ctx *compute = &ctx->compute;
+   struct powervr_compute_pending **link = &compute->pending;
+   struct powervr_compute_pending *pending;
+
+   if (!compute->pending)
+      return true;
+
+   /* The retained list is LIFO, so the oldest owner is its tail. */
+   while ((*link)->next)
+      link = &(*link)->next;
+
+   pending = *link;
+
+   if (!powervr_fence_wait(ctx->screen, pending->fence,
+                          OS_TIMEOUT_INFINITE)) {
+      mesa_loge("powervr: retained compute completion wait failed");
+      powervr_context_mark_sync_failed(ctx);
+      return false;
+   }
+
+   *link = pending->next;
+   powervr_compute_batch_fini(&pending->batch);
+   powervr_variant_unref(ctx, pending->variant);
+   ctx->screen->base.fence_reference(&ctx->screen->base,
+                                     &pending->fence, NULL);
+   free(pending);
+
+   return true;
 }
 
 bool
@@ -1475,7 +1552,7 @@ powervr_launch_grid(struct pipe_context *pctx,
    bool prevent_overlap = false;
    uint32_t fw_stream[20] = { 0 };
    uint32_t fw_len;
-   uint32_t cdm_bytes;
+   uint64_t cdm_bytes;
    int ret;
 
    if (!ctx->cs || !compute->ctx)
@@ -1616,6 +1693,10 @@ powervr_launch_grid(struct pipe_context *pctx,
       if (!cdm_map)
          goto err_cs_pds;
 
+      /* The whole reservation stays zeroed: the terminate block must not sit
+       * in the guard tail and a reused arena span carries stale bytes.
+       */
+      memset(cdm_map, 0, POWERVR_CDM_STREAM_SIZE);
       dw = cdm_map;
 
       /* PCO may lower shared accesses to global memory. Allocate the backing
@@ -1736,21 +1817,38 @@ powervr_launch_grid(struct pipe_context *pctx,
                                ? ROGUE_CDMCTRL_SD_TYPE_USC
                                : ROGUE_CDMCTRL_SD_TYPE_NONE,
                             false,
+                            false,
                             grid,
                             (const uint32_t[]){ local_size, 1, 1 },
                             max_instances,
                             indirect_addr);
       }
 
-      POWERVR_CDM_PACK(dw, STREAM_TERMINATE) {}
+      /* The static context's fence_terminate program is not this task. */
+      {
+         struct powervr_pds_upload fence;
+         pdsc_program *p = pdsc_precomp_fence_variant(NULL, 0);
+         if (!p)
+            goto err_cs_pds;
+
+         if (!powervr_batch_pds_upload(&batch, p, 0, pdsc_program_data(p),
+                                       pdsc_program_data_size(p), &fence)) {
+            ralloc_free(p);
+            goto err_cs_pds;
+         }
+         pdsc_patch_fence(p, fence.map);
+         ralloc_free(p);
+         powervr_cdm_emit_end(&dw, &fence);
+      }
 
       cdm_bytes = (uint8_t *)dw - (uint8_t *)cdm_map;
       /* Keep the terminate block out of the guard tail of the reserved
        * stream. A checked error, not an assert: the guard rule is a hardware
        * requirement and release builds must enforce it too.
        */
-      if (cdm_bytes > POWERVR_CDM_STREAM_SIZE - POWERVR_CDM_GUARD_SIZE) {
-         mesa_loge("powervr: CDM stream uses %u bytes, past the guard",
+      if (cdm_bytes >
+          (uint64_t)POWERVR_CDM_STREAM_SIZE - POWERVR_CDM_GUARD_SIZE) {
+         mesa_loge("powervr: CDM stream uses %" PRIu64 " bytes, past the guard",
                    cdm_bytes);
          goto err_cs_pds;
       }

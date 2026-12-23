@@ -103,16 +103,12 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                                      templat->nr_samples, templat->bind))
       return false;
 
-   if (!powervr_layout_init(&res->layout,
-                            templat->format,
-                            templat->width0,
-                            templat->height0,
-                            templat->depth0,
-                            templat->array_size,
-                            templat->last_level,
-                            twiddled,
-                            page_size,
-                            templat->nr_samples))
+   if (!powervr_layout_init_target(&res->layout, templat->format,
+                                   templat->width0, templat->height0,
+                                   templat->depth0, templat->array_size,
+                                   templat->last_level, twiddled, page_size,
+                                   templat->nr_samples,
+                                   templat->target == PIPE_TEXTURE_3D))
       return false;
 
    /* ZLS works on 32x32 pixel tiles, so depth/stencil storage must cover a
@@ -219,11 +215,6 @@ powervr_resource_adopt_linear_handle(struct powervr_resource *res,
 
    rounded = ALIGN_POT(in_page + res->size, page_size);
    if (rounded > bo_size - page_offset)
-      return false;
-
-   /* Until the winsys stops truncating the physical page offset, reject a
-    * resource whose VM map would not fit its 32-bit UAPI field. */
-   if (page_offset > UINT32_MAX)
       return false;
 
    return true;

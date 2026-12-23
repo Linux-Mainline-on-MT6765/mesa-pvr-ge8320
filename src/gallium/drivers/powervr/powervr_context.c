@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "indices/u_primconvert.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/os_time.h"
@@ -33,18 +34,31 @@ static void
 powervr_context_destroy(struct pipe_context *pctx)
 {
    struct powervr_context *ctx = powervr_context(pctx);
+   bool retain = false;
 
-   /* If completion cannot be proven, the batches stay allocated: freeing
-    * storage the GPU may still read is worse than leaking it at teardown.
+   /* If completion cannot be proven, freeing storage the GPU may still read
+    * is worse than retaining it at teardown.
     */
-   if (!powervr_context_wait_idle(ctx))
-      mesa_loge("powervr: teardown could not prove the GPU is idle; leaking "
-                "in-flight batches");
+   if (!powervr_context_wait_idle(ctx)) {
+      mesa_loge("powervr: teardown could not prove the GPU is idle; "
+                "retaining in-flight ownership");
+      retain = true;
+   }
 
    /* A compute submission whose completion wait failed is only released
     * once a later wait can prove the GPU is done with it.
     */
    powervr_compute_ctx_drain(ctx);
+   if (ctx->compute.pending) {
+      mesa_loge("powervr: teardown could not prove retained compute "
+                "completion; retaining in-flight ownership");
+      retain = true;
+   }
+
+   if (retain) {
+      p_atomic_set(&ctx->screen->retain_on_teardown, 1);
+      return;
+   }
 
    powervr_batch_destroy(ctx->recording);
 
@@ -84,7 +98,7 @@ powervr_context_destroy(struct pipe_context *pctx)
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->vbufs); i++)
-      pipe_resource_reference(&ctx->vbufs[i].buffer.resource, NULL);
+      pipe_vertex_buffer_unreference(&ctx->vbufs[i]);
 
    for (unsigned s = 0; s < ARRAY_SIZE(ctx->sampler_views); s++) {
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->sampler_views[s]); i++)
@@ -99,6 +113,8 @@ powervr_context_destroy(struct pipe_context *pctx)
    powervr_job_ctx_fini(&ctx->job);
 
    powervr_compute_ctx_fini(&ctx->compute);
+
+   util_primconvert_destroy(ctx->primconvert);
 
    if (pctx->stream_uploader)
       u_upload_destroy(pctx->stream_uploader);
@@ -458,6 +474,40 @@ bool powervr_context_wait_idle(struct powervr_context *ctx)
    return powervr_context_retire(ctx, NULL);
 }
 
+unsigned powervr_context_submitted_count(const struct powervr_context *ctx)
+{
+   unsigned count = 0;
+
+   list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link)
+      count++;
+
+   return count;
+}
+
+bool powervr_context_wait_oldest(struct powervr_context *ctx)
+{
+   struct powervr_batch *batch;
+
+   if (list_is_empty(&ctx->submitted))
+      return true;
+
+   batch = list_first_entry(&ctx->submitted, struct powervr_batch, link);
+
+   if (!powervr_fence_wait(ctx->screen, batch->fence, OS_TIMEOUT_INFINITE)) {
+      mesa_loge("powervr: oldest submission completion wait failed; "
+                "keeping it pinned");
+      powervr_context_mark_sync_failed(ctx);
+      return false;
+   }
+
+   list_del(&batch->link);
+   powervr_batch_destroy(batch);
+
+   powervr_writer_records_prune(ctx->screen);
+
+   return true;
+}
+
 static void
 powervr_context_init_dummy_texture(struct powervr_context *ctx)
 {
@@ -542,6 +592,13 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       u_upload_clone(&ctx->base, ctx->base.stream_uploader);
    if (!ctx->base.const_uploader)
       goto err_destroy_stream_uploader;
+
+   ctx->primconvert = util_primconvert_create(
+      &ctx->base, BITFIELD_MASK(MESA_PRIM_TRIANGLE_FAN + 1));
+   if (!ctx->primconvert) {
+      u_upload_destroy(ctx->base.const_uploader);
+      goto err_destroy_stream_uploader;
+   }
 
    ctx->base.set_framebuffer_state = powervr_framebuffer_state_set;
 

@@ -268,6 +268,14 @@ powervr_setup_fs_sysvals(pco_data *data, nir_shader *nir)
       .start = data->common.shareds++,
       .count = 1,
    };
+
+   if (data->fs.uses.sample_locations) {
+      data->fs.sample_locations = (pco_range){
+         .start = data->common.shareds,
+         .count = 2, /* 2x and 4x, contiguous with meta for one DMA */
+      };
+      data->common.shareds += 2;
+   }
 }
 
 /* Highest dword end reached by a constant inline-UBO access in the final NIR.
@@ -672,6 +680,10 @@ powervr_desc_set_init(pco_data *data, bool inline_ubo)
    set->bindings =
       rzalloc_array(NULL, pco_binding_data, set->binding_count);
    set->bindings[0].is_inline_ubo = inline_ubo;
+   /* Address-mode CB0 relies on Gallium lane guarding, so PCO must not widen
+    * the checked scalar loads back into an unguarded vector access.
+    */
+   set->bindings[0].no_ubo_vectorize = !inline_ubo;
    set->bindings[0].is_img_smp = false;
    set->bindings[1].is_inline_ubo = false;
    set->bindings[1].is_img_smp = false;

@@ -44,6 +44,9 @@ struct powervr_blit {
 
    /* Linear texel fetch with a varying coordinate (framebuffer blits). */
    void *fs_blit[PIPE_MAX_TEXTURE_TYPES];
+   void *fs_nearest_2d;
+   /* Indexed by source target and 2x/4x. */
+   void *fs_resolve[PIPE_MAX_TEXTURE_TYPES][2];
    /* Exact 2x2 box filter with texel fetch (mipmap generation). */
    void *fs_mipmap[PIPE_MAX_TEXTURE_TYPES];
 
@@ -120,11 +123,9 @@ powervr_blit_create_vs(bool with_tex)
    return nir;
 }
 
-/* Linear texel fetch for scaled/copied blits: the coordinate is interpolated
- * across the destination rectangle.
- */
 static nir_shader *
-powervr_blit_create_fs_blit(enum pipe_texture_target target)
+powervr_blit_create_fs_blit(enum pipe_texture_target target, unsigned samples,
+                            bool affine)
 {
    const bool is_array = target == PIPE_TEXTURE_2D_ARRAY;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -136,7 +137,7 @@ powervr_blit_create_fs_blit(enum pipe_texture_target target)
    tex_in = nir_variable_create(nir, nir_var_shader_in, glsl_vec4_type(),
                                  "tex");
    tex_in->data.location = VARYING_SLOT_VAR0;
-   tex_in->data.interpolation = INTERP_MODE_SMOOTH;
+   tex_in->data.interpolation = affine ? INTERP_MODE_FLAT : INTERP_MODE_SMOOTH;
 
    color_out = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(),
                                     "color");
@@ -144,14 +145,45 @@ powervr_blit_create_fs_blit(enum pipe_texture_target target)
 
    b.cursor = nir_after_cf_list(&nir_shader_get_entrypoint(b.shader)->body);
    nir_def *coord = nir_load_var(&b, tex_in);
-   nir_def *tex = nir_tex(&b,
-                         is_array ? nir_channels(&b, coord, 0x7)
-                                  : nir_channels(&b, coord, 0x3),
-                         .dim = GLSL_SAMPLER_DIM_2D,
-                         .is_array = is_array,
-                         .dest_type = nir_type_float32,
-                         .texture_index = 0,
-                         .sampler_index = 0);
+   nir_def *uv = nir_channels(&b, coord, is_array ? 0x7 : 0x3);
+   nir_def *tex;
+   if (samples > 1) {
+      /* XY is in texels, not normalized. Layer is constant across the quad. */
+      nir_def *xy = nir_f2i32(&b, nir_channels(&b, uv, 0x3));
+      if (is_array)
+         xy = nir_vec3(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
+                       nir_f2i32_rtne(&b, nir_channel(&b, uv, 2)));
+      nir_def *sum = NULL;
+      for (unsigned s = 0; s < samples; s++) {
+         nir_def *tap = nir_txf_ms(&b, xy, nir_imm_int(&b, s),
+                                   .dim = GLSL_SAMPLER_DIM_MS,
+                                   .is_array = is_array,
+                                   .dest_type = nir_type_float32,
+                                   .texture_index = 0);
+         sum = sum ? nir_fadd(&b, sum, tap) : tap;
+      }
+      tex = nir_fmul_imm(&b, sum, 1.0f / samples);
+   } else if (affine) {
+      /* Resolve texel-edge ties independently of the triangle and other axis. */
+      nir_variable *pos = nir_variable_create(nir, nir_var_shader_in,
+                                               glsl_vec4_type(), "pos");
+      pos->data.location = VARYING_SLOT_POS;
+      pos->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+      nir_def *pixel = nir_channels(&b, nir_load_var(&b, pos), 0x3);
+      nir_def *edge = nir_ffma(&b, pixel, uv, nir_channels(&b, coord, 0xc));
+      nir_def *xy = nir_f2i32(&b, nir_ffloor(&b, edge));
+      nir_def *size = nir_txs(&b, .dim = GLSL_SAMPLER_DIM_2D,
+                              .texture_index = 0, .sampler_index = 0);
+      xy = nir_imax(&b, xy, nir_imm_int(&b, 0));
+      xy = nir_imin(&b, xy, nir_iadd_imm(&b, size, -1));
+      tex = nir_txf(&b, xy, .dim = GLSL_SAMPLER_DIM_2D,
+                    .dest_type = nir_type_float32,
+                    .texture_index = 0, .sampler_index = 0);
+   } else {
+      tex = nir_tex(&b, uv, .dim = GLSL_SAMPLER_DIM_2D,
+                    .is_array = is_array, .dest_type = nir_type_float32,
+                    .texture_index = 0, .sampler_index = 0);
+   }
 
    nir_store_var(&b, color_out, tex, 0xf);
    nir_jump(&b, nir_jump_return);
@@ -348,10 +380,13 @@ powervr_blit_init(struct pipe_context *pctx)
 
    blit->fs_blit[PIPE_TEXTURE_2D] =
       powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
-                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D));
+                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D, 1, false));
    blit->fs_blit[PIPE_TEXTURE_2D_ARRAY] =
       powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
-                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D_ARRAY));
+                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D_ARRAY, 1, false));
+   blit->fs_nearest_2d =
+      powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
+                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D, 1, true));
 
    blit->fs_mipmap[PIPE_TEXTURE_2D] =
       powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
@@ -376,12 +411,18 @@ powervr_blit_destroy(struct pipe_context *pctx)
       pctx->delete_vs_state(pctx, blit->vs_pos);
    if (blit->vs_tex)
       pctx->delete_vs_state(pctx, blit->vs_tex);
+   if (blit->fs_nearest_2d)
+      pctx->delete_fs_state(pctx, blit->fs_nearest_2d);
 
    for (unsigned i = 0; i < ARRAY_SIZE(blit->fs_blit); i++) {
       if (blit->fs_blit[i])
          pctx->delete_fs_state(pctx, blit->fs_blit[i]);
       if (blit->fs_mipmap[i])
          pctx->delete_fs_state(pctx, blit->fs_mipmap[i]);
+      for (unsigned j = 0; j < 2; j++) {
+         if (blit->fs_resolve[i][j])
+            pctx->delete_fs_state(pctx, blit->fs_resolve[i][j]);
+      }
    }
 
    if (blit->blend)
@@ -564,9 +605,11 @@ powervr_blit_render(struct pipe_context *pctx,
    if (!dst_fmt || !(dst_fmt->bind & PVR_BIND_RENDER_TARGET))
       return false;
 
-   /* Depth/stencil, integer color and multisample sources use dedicated
-    * paths that do not exist yet; the caller falls back.
-    */
+   const unsigned samples = MAX2(src->nr_samples, 1);
+   void *resolve_fs = NULL;
+   if (dst->nr_samples > 1)
+      return false;
+
    if ((mask & (PIPE_MASK_Z | PIPE_MASK_S)) ||
        util_format_is_depth_or_stencil(src_format) ||
        util_format_is_depth_or_stencil(dst_format) ||
@@ -594,11 +637,54 @@ powervr_blit_render(struct pipe_context *pctx,
 
    sw = MAX2(u_minify(src->width0, src_level), 1);
    sh = MAX2(u_minify(src->height0, src_level), 1);
+   const bool affine = !mipmap && !is_array && samples == 1 &&
+                       filter == PIPE_TEX_FILTER_NEAREST &&
+                       ((src_box->width != dst_box->width &&
+                         src_box->width != -dst_box->width) ||
+                        (src_box->height != dst_box->height &&
+                         src_box->height != -dst_box->height));
 
-   u0 = (float)src_box->x / (float)sw;
-   v0 = (float)src_box->y / (float)sh;
-   u1 = (float)(src_box->x + src_box->width) / (float)sw;
-   v1 = (float)(src_box->y + src_box->height) / (float)sh;
+   if (samples > 1) {
+      const int64_t y1 = (int64_t)src_box->y + src_box->height;
+      if ((samples != 2 && samples != 4) || mipmap || src_level ||
+          dst_level > dst->last_level || filter != PIPE_TEX_FILTER_NEAREST ||
+          alpha_blend || swizzle_enable || ctx->query.active || powervr_xfb_active(ctx) ||
+          powervr_resource(src)->bo == powervr_resource(dst)->bo ||
+          src_box->depth != 1 || dst_box->depth != 1 || dst_box->z ||
+          src_box->z < 0 || (unsigned)src_box->z >= src->array_size ||
+          src_box->width != dst_box->width ||
+          (src_box->height != dst_box->height && src_box->height != -dst_box->height) ||
+          src_box->x < 0 || (int64_t)src_box->x + src_box->width > sw ||
+          src_box->y < 0 || (unsigned)src_box->y > sh || y1 < 0 || y1 > sh ||
+          dst_box->x < 0 || dst_box->y < 0 ||
+          (int64_t)dst_box->x + dst_box->width > u_minify(dst->width0, dst_level) ||
+          (int64_t)dst_box->y + dst_box->height > u_minify(dst->height0, dst_level))
+         return false;
+
+      void **slot = &blit->fs_resolve[src->target][samples == 4];
+      if (!*slot)
+         *slot = powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
+                    powervr_blit_create_fs_blit(src->target, samples, false));
+      if (!*slot)
+         return false;
+      resolve_fs = *slot;
+      u0 = src_box->x;
+      v0 = src_box->y;
+      u1 = src_box->x + src_box->width;
+      v1 = y1;
+   } else if (affine) {
+      if (!blit->fs_nearest_2d)
+         return false;
+      u0 = (float)src_box->width / dst_box->width;
+      v0 = (float)src_box->height / dst_box->height;
+      u1 = src_box->x - dst_box->x * u0;
+      v1 = src_box->y - dst_box->y * v0;
+   } else {
+      u0 = (float)src_box->x / (float)sw;
+      v0 = (float)src_box->y / (float)sh;
+      u1 = (float)(src_box->x + src_box->width) / (float)sw;
+      v1 = (float)(src_box->y + src_box->height) / (float)sh;
+   }
 
    const float layer = (float)CLAMP(src_box->z, 0,
                                    (int)MAX2(src->array_size, 1) - 1);
@@ -627,6 +713,11 @@ powervr_blit_render(struct pipe_context *pctx,
    };
 
    memcpy(verts, quad, sizeof(quad));
+   if (affine) {
+      const float transform[4] = { u0, v0, u1, v1 };
+      for (unsigned i = 0; i < ARRAY_SIZE(quad); i++)
+         memcpy(verts + 6 * i + 2, transform, sizeof(transform));
+   }
 
    /* Destination surface. */
    fb.width = MAX2(u_minify(dst->width0, dst_level), 1);
@@ -641,9 +732,16 @@ powervr_blit_render(struct pipe_context *pctx,
    };
 
    pctx->set_framebuffer_state(pctx, &fb);
+   if (resolve_fs && (ctx->sync_failed || !ctx->fb ||
+                      ctx->fb->base.nr_cbufs != 1 ||
+                      ctx->fb->base.cbufs[0].texture != dst ||
+                      ctx->fb->base.cbufs[0].format != dst_format ||
+                      ctx->fb->base.cbufs[0].level != dst_level))
+      goto done;
 
    /* Source view restricted to the source level. */
    struct pipe_sampler_view templ = {
+      .target = src->target,
       .format = src_format,
       .swizzle_r = swizzle_enable ? swizzle[0] : PIPE_SWIZZLE_X,
       .swizzle_g = swizzle_enable ? swizzle[1] : PIPE_SWIZZLE_Y,
@@ -698,7 +796,8 @@ powervr_blit_render(struct pipe_context *pctx,
       pctx->bind_fs_state(pctx, blit->fs_mipmap[src->target]);
    } else {
       pctx->bind_vs_state(pctx, blit->vs_tex);
-      pctx->bind_fs_state(pctx, blit->fs_blit[src->target]);
+      pctx->bind_fs_state(pctx, affine ? blit->fs_nearest_2d :
+                          resolve_fs ? resolve_fs : blit->fs_blit[src->target]);
    }
 
    viewport = (struct pipe_viewport_state){
@@ -722,7 +821,8 @@ powervr_blit_render(struct pipe_context *pctx,
        dst_box->width == (int)fb.width && dst_box->height == (int)fb.height &&
        !alpha_blend && !scissor_enable && (mask & 0xf) == 0xf &&
        powervr_batch_ensure(ctx))
-      ctx->recording->color_initialized = true;
+      powervr_batch_note_color(ctx->recording, BITFIELD_BIT(0),
+                               BITFIELD_BIT(0));
 
    info.mode = MESA_PRIM_TRIANGLE_STRIP;
    info.instance_count = 1;

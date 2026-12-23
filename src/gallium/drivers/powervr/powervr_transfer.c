@@ -625,8 +625,14 @@ powervr_transfer_unmap(struct pipe_context *pctx,
          /* Explicit unmap performs zero dirty uploads: only the flushed
           * regions were promised to the resource.
           */
-         if (!(trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT))
-            ok = powervr_transfer_upload_box(ctx, trans, &trans->base.box);
+         if (!(trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+            const struct pipe_box full = {
+               .width = trans->base.box.width,
+               .height = trans->base.box.height,
+               .depth = MAX2(trans->base.box.depth, 1),
+            };
+            ok = powervr_transfer_upload_box(ctx, trans, &full);
+         }
 
          if (!ok) {
             mesa_loge("powervr: staged transfer unmap could not upload");
@@ -710,6 +716,50 @@ powervr_buffer_subdata(struct pipe_context *pctx,
    pctx->buffer_unmap(pctx, trans);
 }
 
+static bool
+powervr_u64_mul(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (a && b > UINT64_MAX / a)
+      return false;
+
+   *out = a * b;
+   return true;
+}
+
+static bool
+powervr_u64_add(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (b > UINT64_MAX - a)
+      return false;
+
+   *out = a + b;
+   return true;
+}
+
+/* Does the source byte span [src, src+span) overlap the mapped backing?
+ * Conservative: the whole resource BO span counts, not only the copied texels.
+ */
+static bool
+powervr_source_aliases_bo(const void *src,
+                          uint64_t span,
+                          const void *map,
+                          uint64_t cpu_offset,
+                          uint64_t bo_span)
+{
+   const uintptr_t s = (uintptr_t)src;
+   const uintptr_t m = (uintptr_t)map;
+
+   if (m > UINTPTR_MAX - cpu_offset)
+      return true;
+
+   const uintptr_t origin = m + cpu_offset;
+
+   if (origin <= s)
+      return s - origin < bo_span;
+
+   return origin - s < span;
+}
+
 static void
 powervr_texture_subdata(struct pipe_context *pctx,
                         struct pipe_resource *pres,
@@ -720,26 +770,109 @@ powervr_texture_subdata(struct pipe_context *pctx,
                         unsigned stride,
                         uintptr_t layer_stride)
 {
+   struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_resource *res = powervr_resource(pres);
+   const struct powervr_layout *layout = &res->layout;
+   struct powervr_block_box block;
+   const uint8_t *src = data;
+   uint64_t row_bytes, src_stride, src_layer_stride, per_layer, last;
    struct pipe_transfer *trans;
    uint8_t *map;
-   const struct powervr_layout *layout = &powervr_resource(pres)->layout;
-   unsigned row_bytes =
-      DIV_ROUND_UP(box->width + box->x % layout->block_w, layout->block_w) *
-      layout->block_bytes;
-   unsigned nblocksy =
-      DIV_ROUND_UP(box->height + box->y % layout->block_h, layout->block_h);
 
+   /* Normalize and validate the box once; the direct and staged paths share
+    * the same block geometry.
+    */
+   if (!powervr_block_box_init(layout, pres, level, box, &block))
+      return;
+
+   if (!block.bw || !block.bh || !block.bd)
+      return;
+
+   row_bytes = (uint64_t)block.bw * layout->block_bytes;
+   src_stride = stride ? stride : row_bytes;
+   src_layer_stride = layer_stride
+                         ? (uint64_t)layer_stride
+                         : (uint64_t)block.bh * src_stride;
+
+   /* Reject short rows and spans that would read past the source instead of
+    * silently clamping.
+    */
+   if (src_stride < row_bytes)
+      return;
+
+   if (!powervr_u64_mul(block.bh - 1, src_stride, &per_layer) ||
+       !powervr_u64_add(per_layer, row_bytes, &per_layer))
+      return;
+
+   if (!powervr_u64_mul(block.bd - 1, src_layer_stride, &last) ||
+       !powervr_u64_add(last, per_layer, &last))
+      return;
+
+   /* The final source byte must be representable. */
+   if ((uintptr_t)src > UINTPTR_MAX - last)
+      return;
+
+   /* Legal direct write: single-sample storage we can map, with the source
+    * span already validated. Compressed boxes are fine here because the block
+    * geometry is exact; misalignment was rejected above.
+    */
+   if (layout->samples == 1) {
+      bool ordered = !(usage & PIPE_MAP_UNSYNCHRONIZED);
+
+      if (ordered && !powervr_context_sync_bo(ctx, res->bo, true, false))
+         ordered = false;
+
+      if (ordered) {
+         struct powervr_cpu_access cpu;
+
+         if (powervr_cpu_begin(&cpu, res->bo, PIPE_MAP_WRITE, true)) {
+            if (powervr_source_aliases_bo(src, last, cpu.map,
+                                          res->cpu_offset,
+                                          layout->total_size)) {
+               /* Staging snapshots the source before any destination write. */
+               powervr_cpu_end(&cpu);
+               powervr_cpu_fini(&cpu);
+            } else {
+               powervr_layout_copy_in(layout,
+                                      (uint8_t *)cpu.map + res->cpu_offset,
+                                      level,
+                                      block.layer,
+                                      block.bx,
+                                      block.by,
+                                      block.z,
+                                      block.bw,
+                                      block.bh,
+                                      block.bd,
+                                      src,
+                                      src_stride,
+                                      src_layer_stride);
+
+               /* A failed END is a real failure: there is no fallback after
+                * the destination was written.
+                */
+               if (!powervr_cpu_end(&cpu)) {
+                  mesa_loge("powervr: direct subdata end-of-access failed");
+                  powervr_context_mark_sync_failed(ctx);
+               }
+               powervr_cpu_fini(&cpu);
+               return;
+            }
+         }
+      }
+   }
+
+   /* Staged fallback: only reached before any destination write. */
    map = powervr_texture_map(pctx, pres, level, usage | PIPE_MAP_WRITE, box,
                              &trans);
    if (!map)
       return;
 
-   for (unsigned z = 0; z < MAX2(box->depth, 1); z++) {
-      for (unsigned y = 0; y < nblocksy; y++) {
+   for (unsigned z = 0; z < block.bd; z++) {
+      for (unsigned y = 0; y < block.bh; y++) {
          memcpy(map + (uint64_t)z * trans->layer_stride +
                    (uint64_t)y * trans->stride,
-                (const uint8_t *)data + (uint64_t)z * layer_stride +
-                   (uint64_t)y * stride,
+                src + (uint64_t)z * src_layer_stride +
+                   (uint64_t)y * src_stride,
                 row_bytes);
       }
    }
@@ -1075,11 +1208,43 @@ powervr_generate_mipmap(struct pipe_context *pctx,
 /* CPU multisample resolve                                                */
 /* ---------------------------------------------------------------------- */
 
-/* Resolve a multisampled color source into a single-sample destination on the
- * CPU. The MS storage is a linear allocation of interleaved sample planes (the
- * layout accounts for the sample count), so each sample is read at its own
- * interleaved offset and averaged. Only used until the PBE downscale resolve
- * path covers blits.
+/* Copy sample zero without converting depth through float. On Rogue the
+ * stencil byte follows the depth bytes in both packed Z/S formats.
+ */
+bool
+powervr_copy_zs_row(enum pipe_format format, unsigned mask,
+                    unsigned samples, unsigned width,
+                    uint8_t *dst, const uint8_t *src)
+{
+   const unsigned aspects = util_format_get_mask(format);
+   const unsigned bs = util_format_get_blocksize(format);
+   unsigned offset = 0, bytes = bs;
+
+   if (!(mask & PIPE_MASK_ZS) || (mask & ~aspects))
+      return false;
+
+   if (mask != aspects) {
+      unsigned depth_bytes;
+      if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+         depth_bytes = 3;
+      else if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+         depth_bytes = 4;
+      else
+         return false;
+
+      offset = mask == PIPE_MASK_S ? depth_bytes : 0;
+      bytes = mask == PIPE_MASK_S ? 1 : depth_bytes;
+   }
+
+   for (unsigned x = 0; x < width; x++)
+      memcpy(dst + (uint64_t)x * bs + offset,
+             src + (uint64_t)x * samples * bs + offset, bytes);
+
+   return true;
+}
+
+/* Linear CPU resolve. Average non-integer color unless sample zero was
+ * requested. Integer color and Z/S use one sample verbatim.
  */
 static bool
 powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
@@ -1094,6 +1259,7 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
     */
    const unsigned samples = MAX2(src->nr_samples, 1);
    const unsigned bs = util_format_get_blocksize(src->format);
+   const bool zs = util_format_is_depth_or_stencil(src->format);
    const unsigned sw = info->src.box.width;
    /* A negative source height means the image is flipped: the region starts
     * at box.y and extends downwards.
@@ -1120,10 +1286,18 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (dst->nr_samples > 1)
       return false;
 
-   /* A single-sample flip is still a copy; anything else is left to the
-    * GPU blit.
+   if ((samples > 1 || zs) &&
+       (info->src.box.width <= 0 || info->filter != PIPE_TEX_FILTER_NEAREST ||
+        info->alpha_blend || info->swizzle_enable ||
+        info->src.format != src->format || info->dst.format != dst->format ||
+        ((info->sample0_only || util_format_is_pure_integer(src->format) ||
+          util_format_is_pure_integer(dst->format)) && src->format != dst->format)))
+      return false;
+
+   /* Leave unflipped single-sample color to the GPU. Its blitter cannot
+    * write depth or stencil, even for a one-to-one copy.
     */
-   if (samples <= 1 && !flip)
+   if (samples <= 1 && !flip && !zs)
       return false;
 
    if (!sw || info->src.box.height == 0 || info->src.box.depth != 1 ||
@@ -1136,7 +1310,7 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (info->src.box.z || info->dst.box.z)
       return false;
 
-   if (info->scissor_enable || info->mask != PIPE_MASK_RGBA)
+   if (info->scissor_enable || (!zs && info->mask != PIPE_MASK_RGBA))
       return false;
 
    if (src_res->layout.twiddled || dst_res->layout.twiddled)
@@ -1146,9 +1320,16 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
        dst_res->layout.block_w != 1 || dst_res->layout.block_h != 1)
       return false;
 
-   if (util_format_is_depth_or_stencil(src->format) ||
-       util_format_is_depth_or_stencil(dst->format))
+   if (zs) {
+      if ((samples != 1 && samples != 2 && samples != 4) ||
+          src->format != dst->format || src->target != PIPE_TEXTURE_2D ||
+          dst->target != PIPE_TEXTURE_2D || src_level || dst_level ||
+          info->dst_sample || info->num_window_rectangles ||
+          ctx->query.render_cond_query)
+         return false;
+   } else if (util_format_is_depth_or_stencil(dst->format)) {
       return false;
+   }
 
    if (util_format_get_blocksize(dst->format) != bs)
       return false;
@@ -1191,8 +1372,12 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
 
    ordered = true;
 
+   unsigned dst_usage = PIPE_MAP_WRITE;
+   if (zs && info->mask != util_format_get_mask(src->format))
+      dst_usage |= PIPE_MAP_READ;
+
    if (!powervr_cpu_begin(&src_cpu, src_res->bo, PIPE_MAP_READ, ordered) ||
-       !powervr_cpu_begin(&dst_cpu, dst_res->bo, PIPE_MAP_WRITE, ordered))
+       !powervr_cpu_begin(&dst_cpu, dst_res->bo, dst_usage, ordered))
       goto out;
 
    const uint64_t src_row_stride = (uint64_t)src_mip->pitch * samples;
@@ -1210,7 +1395,20 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
                          (uint64_t)(info->dst.box.y + y) * dst_mip->pitch +
                          (uint64_t)info->dst.box.x * bs;
 
+      if (zs) {
+         if (!powervr_copy_zs_row(src->format, info->mask, samples, sw,
+                                  dst_row, src_row))
+            goto out;
+         continue;
+      }
+
       for (unsigned x = 0; x < sw; x++) {
+         if (samples > 1 &&
+             (info->sample0_only || util_format_is_pure_integer(src->format))) {
+            memcpy(dst_row + (uint64_t)x * bs,
+                   src_row + (uint64_t)x * samples * bs, bs);
+            continue;
+         }
          float sum[4] = { 0 };
          float rgba[4];
 
@@ -1230,7 +1428,8 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
       }
    }
 
-   ok = powervr_cpu_end(&src_cpu) & powervr_cpu_end(&dst_cpu);
+   ok = powervr_cpu_end(&src_cpu);
+   ok = powervr_cpu_end(&dst_cpu) && ok;
 
 out:
    powervr_cpu_fini(&src_cpu);
@@ -1239,19 +1438,29 @@ out:
    return ok;
 }
 
-/* R32/RG32 integer surfaces read back into RGBA32 of the same signedness:
- * the GPU blit rejects integer formats and the generic path below silently
- * returns for a format mismatch, leaving the staging buffer unwritten. */
+/* ReadPixels can stage a narrower integer surface into RGBA32 of the same
+ * signedness. The GPU blitter doesn't handle integer conversion.
+ */
 static bool
 powervr_integer_rgba_pair(enum pipe_format src, enum pipe_format dst)
 {
    switch (src) {
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
    case PIPE_FORMAT_R32_UINT:
-      return dst == PIPE_FORMAT_R32G32B32A32_UINT;
-   case PIPE_FORMAT_R32_SINT:
-      return dst == PIPE_FORMAT_R32G32B32A32_SINT;
    case PIPE_FORMAT_R32G32_UINT:
       return dst == PIPE_FORMAT_R32G32B32A32_UINT;
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R32_SINT:
    case PIPE_FORMAT_R32G32_SINT:
       return dst == PIPE_FORMAT_R32G32B32A32_SINT;
    default:
@@ -1272,8 +1481,10 @@ powervr_blit_integer_convert(struct pipe_context *pctx,
    if (!powervr_integer_rgba_pair(info->src.format, info->dst.format))
       return false;
 
-   /* Only the plain 1:1, single-layer, single-sample, nearest copy. */
-   if (src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
+   /* ReadPixels stages one layer into a 2D texture. The texture map
+    * validates src.box.z and detiles the selected layer, face or 3D slice.
+    */
+   if (src->target == PIPE_BUFFER || dst->target != PIPE_TEXTURE_2D ||
        MAX2(src->nr_samples, 1) != 1 || MAX2(dst->nr_samples, 1) != 1 ||
        info->filter != PIPE_TEX_FILTER_NEAREST ||
        info->mask != PIPE_MASK_RGBA || info->scissor_enable ||
@@ -1285,7 +1496,7 @@ powervr_blit_integer_convert(struct pipe_context *pctx,
 
    if (sbox->width != dbox->width || sbox->height != dbox->height ||
        sbox->width <= 0 || sbox->height <= 0 || sbox->depth != 1 ||
-       dbox->depth != 1 || sbox->z != 0 || dbox->z != 0)
+       dbox->depth != 1 || dbox->z != 0)
       return false;
 
    struct pipe_transfer *src_trans = NULL, *dst_trans = NULL;
@@ -1306,26 +1517,14 @@ powervr_blit_integer_convert(struct pipe_context *pctx,
       return false;
    }
 
-   /* Raw integer words, never through floats. Alpha is integer 1. The
-    * mapped pointers are relative to each box origin.
+   /* Unpack to 32-bit integers directly, including sign extension and
+    * the integer default components, without rounding via floats.
     */
-   const unsigned src_dwords = util_format_get_blocksize(info->src.format) / 4;
-   const unsigned dst_dwords = util_format_get_blocksize(info->dst.format) / 4;
-
    for (unsigned y = 0; y < (unsigned)sbox->height; y++) {
-      const uint32_t *src_row =
-         (const uint32_t *)(src_map + (uint64_t)y * src_trans->stride);
-      uint32_t *dst_row = (uint32_t *)(dst_map + (uint64_t)y * dst_trans->stride);
-
-      for (unsigned x = 0; x < (unsigned)sbox->width; x++) {
-         const uint32_t *s = src_row + (uint64_t)x * src_dwords;
-         uint32_t *d = dst_row + (uint64_t)x * dst_dwords;
-
-         d[0] = s[0];
-         d[1] = src_dwords > 1 ? s[1] : 0;
-         d[2] = 0;
-         d[3] = 1;
-      }
+      util_format_unpack_rgba(info->src.format,
+                              dst_map + (uint64_t)y * dst_trans->stride,
+                              src_map + (uint64_t)y * src_trans->stride,
+                              sbox->width);
    }
 
    ok = true;
@@ -1340,6 +1539,24 @@ static void
 powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
    struct pipe_box src_box = info->src.box;
+
+   if (!info->src.resource || !info->dst.resource)
+      return;
+   if (info->src.resource->nr_samples > 1 && info->dst.resource->nr_samples <= 1) {
+      struct powervr_context *ctx = powervr_context(pctx);
+      if (ctx->sync_failed)
+         return;
+      if (info->dst_sample || info->num_window_rectangles ||
+          ctx->query.render_cond_query || info->src.level ||
+          info->dst.level > info->dst.resource->last_level) {
+         mesa_loge("powervr: unsupported MS resolve state");
+         return;
+      }
+      if ((info->sample0_only || !powervr_blit_gpu(pctx, info)) &&
+          !powervr_resolve_ms(pctx, info))
+         mesa_loge("powervr: unsupported or failed MS resolve; refusing raw copy");
+      return;
+   }
 
    if (powervr_resolve_ms(pctx, info))
       return;

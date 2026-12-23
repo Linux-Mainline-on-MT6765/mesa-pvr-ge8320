@@ -78,6 +78,9 @@ struct powervr_compute_ctx {
  */
 uint32_t powervr_cdm_pds_data_units(uint32_t data_dw);
 
+/* Emit the ordinary PDS fence kernel followed by STREAM_TERMINATE. */
+void powervr_cdm_emit_end(uint32_t **dw, const struct powervr_pds_upload *fence);
+
 /* Byte lengths of the CDM firmware stream: main (before the extended header)
  * and total submitted size.
  */
@@ -95,6 +98,11 @@ bool powervr_compute_ctx_init(struct powervr_screen *screen,
                               struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_fini(struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_drain(struct powervr_context *ctx);
+/* Non-blocking reap of retained compute submissions whose fence signalled. */
+void powervr_compute_ctx_reap(struct powervr_context *ctx);
+/* Checked wait on the oldest retained compute submission and release it.
+ * Returns false (and retains it) when completion cannot be proven. */
+bool powervr_compute_ctx_wait_oldest(struct powervr_context *ctx);
 /* Does any retained (failed-wait) compute submission touch bo with a
  * conflicting access? */
 bool powervr_compute_ctx_accesses_bo(struct powervr_context *ctx,

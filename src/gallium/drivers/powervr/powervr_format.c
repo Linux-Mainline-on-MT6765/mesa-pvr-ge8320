@@ -166,6 +166,19 @@ static const struct pvr_format powervr_a8r8g8b8_unorm_format = {
    .bind = PVR_BIND_SAMPLER_VIEW | PVR_BIND_RENDER_TARGET,
 };
 
+/* Sampling-only A8_UNORM for util_pstipple_create_stipple_texture(): the
+ * desktop GL state tracker always creates a 32x32 A8 stipple texture when
+ * polygon stipple is emulated, and st_update_polygon_stipple() passes a NULL
+ * texture into create_sampler_view() when allocation fails (causing SIGSEGV
+ * at NULL+0x4e in glxgears, glxheads, eglgears_x11, supertux2 and Xwayland).
+ */
+static const struct pvr_format powervr_a8_unorm_format = {
+   .tex_format = ROGUE_TEXSTATE_FORMAT_U8,
+   .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+   .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+   .bind = PVR_BIND_SAMPLER_VIEW,
+};
+
 /* Stencil-aspect sampler views of a packed depth/stencil resource. These are
  * sampling-only aliases: ST asks for them when GL_DEPTH_STENCIL_TEXTURE_MODE
  * selects the stencil aspect, and the TPU needs the stencil-only format
@@ -201,6 +214,9 @@ powervr_rogue_format(enum pipe_format format)
 
    if (format == PIPE_FORMAT_A8R8G8B8_UNORM)
       return &powervr_a8r8g8b8_unorm_format;
+
+   if (format == PIPE_FORMAT_A8_UNORM)
+      return &powervr_a8_unorm_format;
 
    if (format < ARRAY_SIZE(powervr_stencil_formats) &&
        powervr_stencil_formats[format].bind)
@@ -362,6 +378,8 @@ powervr_format_is_renderable(enum pipe_format format)
    case PIPE_FORMAT_A8B8G8R8_SRGB:
    case PIPE_FORMAT_R8_UNORM:
    case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
    case PIPE_FORMAT_B10G10R10A2_UNORM:
@@ -372,6 +390,21 @@ powervr_format_is_renderable(enum pipe_format format)
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   /* These integer formats have native TPU encodings and matching PBE
+    * packing/accumulator entries in the shared Rogue table.
+    */
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
    /* Integer 32-bit targets: the PBE accumulator has UINT32/SINT32
     * elements and the EOT source format follows the RT format, so these
     * are ordinary renderable formats (ES 3.0 requires at least R32UI).
