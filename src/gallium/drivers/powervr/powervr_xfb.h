@@ -13,11 +13,12 @@
 #include "pipe/p_state.h"
 
 #include "pvr_limits.h"
+#include "pvr_types.h"
 
 struct pipe_context;
 struct powervr_batch;
 struct powervr_context;
-struct powervr_ppp_params;
+struct powervr_ppp_stream_out;
 struct powervr_variant;
 
 /* Driver-private transform feedback state (targets, counter buffer and the
@@ -62,19 +63,15 @@ bool powervr_xfb_plan_draw(struct powervr_context *ctx,
                           uint64_t generated,
                           struct powervr_xfb_draw *plan);
 
-/* Whether the current plan has a programmed stream-out with capacity. */
-bool powervr_xfb_active_for_draw(struct powervr_context *ctx);
+bool powervr_xfb_query_active(struct powervr_context *ctx);
 
-/* Plan of the draw currently being emitted, or NULL. */
-const struct powervr_xfb_draw *
-powervr_xfb_current_plan(struct powervr_context *ctx);
-
-/* Emit the stream-out PDS program and fill the PPP stream-out fields.
- * Registers every nonempty capture range as a GPU write first.
+/* Prepare the one-shot init packet and the draw's stream-out program.
+ * Registers every capture range as a GPU write before publishing packets.
  */
-bool powervr_xfb_emit_draw(struct powervr_batch *batch,
-                          const struct powervr_xfb_draw *plan,
-                          struct powervr_ppp_params *ppp);
+bool powervr_xfb_prepare_draw(struct powervr_batch *batch,
+                             const struct powervr_xfb_draw *plan,
+                             pvr_dev_addr_t *init_packet,
+                             struct powervr_ppp_stream_out *so);
 
 /* Commit a successfully emitted (or deliberately skipped) draw: advances the
  * segment counters and the active XFB query from the same plan values.
@@ -83,12 +80,9 @@ void powervr_xfb_commit_draw(struct powervr_context *ctx,
                             const struct powervr_xfb_draw *plan);
 
 /* Transform feedback query delegation. */
-bool powervr_xfb_query_begin(struct powervr_context *ctx,
-                            unsigned type,
-                            unsigned index);
-void powervr_xfb_query_end(struct powervr_context *ctx);
-bool powervr_xfb_query_result(struct powervr_context *ctx,
-                             unsigned type,
-                             union pipe_query_result *result);
+bool powervr_xfb_query_begin(struct powervr_context *ctx);
+bool powervr_xfb_query_end(struct powervr_context *ctx,
+                           unsigned type,
+                           union pipe_query_result *result);
 
 #endif /* POWERVR_XFB_H */

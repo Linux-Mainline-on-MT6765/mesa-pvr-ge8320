@@ -50,6 +50,9 @@ struct powervr_shader_state {
    mesa_shader_stage stage;
    nir_shader *nir;
    uint64_t serial;
+   uint32_t filtered_units;
+   bool digest_valid;
+   blake3_hash digest;
 };
 
 struct powervr_blend_rt_key {
@@ -81,6 +84,8 @@ struct powervr_variant_key {
    uint8_t fs_ubo_inline;
    uint8_t cs_ubo_inline;
    uint8_t fs_meta;
+   uint8_t fs_skip_filtered;
+   uint8_t fs_1x_no_a2c;
    uint8_t logicop_enable;
    uint8_t logicop_func;
 
@@ -121,6 +126,9 @@ struct powervr_variant {
    uint32_t cs_entry;
 };
 
+bool powervr_cb0_key_changed(const struct pipe_constant_buffer *a,
+                             const struct pipe_constant_buffer *b);
+
 void powervr_shader_context_init(struct pipe_context *pctx);
 
 struct powervr_variant *
@@ -138,12 +146,6 @@ void powervr_variant_ref(struct powervr_variant *variant);
 void powervr_variant_unref(struct powervr_context *ctx,
                            struct powervr_variant *variant);
 
-struct powervr_variant *
-powervr_program_compile(struct powervr_context *ctx,
-                        struct powervr_shader_state *vs,
-                        struct powervr_shader_state *fs,
-                        struct powervr_shader_state *cs,
-                        struct powervr_variant_key *key);
 void powervr_program_destroy(struct powervr_variant *variant);
 
 #endif /* POWERVR_SHADER_H */

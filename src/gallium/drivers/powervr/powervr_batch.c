@@ -6,6 +6,7 @@
 #include "powervr_batch.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -121,11 +122,11 @@ void powervr_get_hw_clear_color(enum pipe_format format,
       break;
    case PVR_PBE_ACCUM_FORMAT_UINT8:
       for (unsigned i = 0; i < 4; i++)
-         packed.u8[i] = color->ui[i];
+         packed.u8[i] = MIN2(color->ui[i], UINT8_MAX);
       break;
    case PVR_PBE_ACCUM_FORMAT_SINT8:
       for (unsigned i = 0; i < 4; i++)
-         packed.i8[i] = color->i[i];
+         packed.i8[i] = CLAMP(color->i[i], INT8_MIN, INT8_MAX);
       break;
 
    case PVR_PBE_ACCUM_FORMAT_U16:
@@ -142,11 +143,11 @@ void powervr_get_hw_clear_color(enum pipe_format format,
       break;
    case PVR_PBE_ACCUM_FORMAT_UINT16:
       for (unsigned i = 0; i < 4; i++)
-         packed.u16[i] = color->ui[i];
+         packed.u16[i] = MIN2(color->ui[i], UINT16_MAX);
       break;
    case PVR_PBE_ACCUM_FORMAT_SINT16:
       for (unsigned i = 0; i < 4; i++)
-         packed.i16[i] = color->i[i];
+         packed.i16[i] = CLAMP(color->i[i], INT16_MIN, INT16_MAX);
       break;
 
    case PVR_PBE_ACCUM_FORMAT_U1010102:
@@ -294,7 +295,9 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
    struct pipe_resource *ref = NULL;
    uintptr_t index;
 
-   if (!res)
+   /* Reserve both pins before publishing a resource dedup hit. */
+   if (!res || !powervr_reserve(&batch->resources, sizeof(ref)) ||
+       !powervr_batch_add_bo(batch, powervr_resource(res)->bo, false))
       return false;
 
    if (!powervr_batch_ref_set_add(&batch->resource_set, res, &index))
@@ -303,17 +306,18 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
    pipe_resource_reference(&ref, res);
    util_dynarray_append(&batch->resources, ref);
 
-   /* A synchronized CPU map waits on the BOs of in-flight batches. A GPU
-    * use registered only as a resource would leave the CPU free to rewrite
-    * the storage while the GPU still reads it, so record the canonical BO
-    * access as well.
-    */
-   return powervr_batch_add_bo(batch, powervr_resource(res)->bo, false);
+   return true;
 }
 
 bool powervr_batch_add_variant(struct powervr_batch *batch,
                                struct powervr_variant *variant)
 {
+   util_dynarray_foreach (&batch->variants, struct powervr_variant *, pin) {
+      if (*pin == variant)
+         return true;
+   }
+   if (!powervr_reserve(&batch->variants, sizeof(variant)))
+      return false;
    powervr_variant_ref(variant);
    util_dynarray_append(&batch->variants, variant);
    return true;
@@ -325,7 +329,7 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
 {
    uintptr_t index;
 
-   if (!bo)
+   if (!bo || !powervr_reserve(&batch->bos, sizeof(struct powervr_batch_bo_ref)))
       return false;
 
    if (!powervr_batch_ref_set_add(&batch->bo_set, bo, &index)) {
@@ -628,7 +632,26 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    util_dynarray_init(&batch->scissor_rows, NULL);
    util_dynarray_init(&batch->depth_bias_rows, NULL);
 
+   /* The retained FB owns the resources. Register hazards up front, even
+    * for a clear-only batch and before a CPU map can race recording.
+    */
+   const struct pipe_framebuffer_state *fb = &batch->fb->base;
+   for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
+      if (batch->fb->att[i].present &&
+          (!fb->cbufs[i].texture ||
+           !powervr_batch_add_bo(batch, powervr_resource(fb->cbufs[i].texture)->bo,
+                                 true)))
+         goto fail;
+   }
+   if (batch->fb->has_zs && fb->zsbuf.texture &&
+       !powervr_batch_add_bo(batch, powervr_resource(fb->zsbuf.texture)->bo, true))
+      goto fail;
+
    return batch;
+
+fail:
+   powervr_batch_destroy(batch);
+   return NULL;
 }
 
 void powervr_batch_destroy(struct powervr_batch *batch)
@@ -676,6 +699,8 @@ void powervr_batch_destroy(struct powervr_batch *batch)
 
 bool powervr_batch_ensure(struct powervr_context *ctx)
 {
+   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+      return false;
    if (ctx->recording)
       return true;
 
@@ -703,8 +728,9 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
        */
       powervr_vdm_pack_scissor(words, batch->fb->base.width,
                               batch->fb->base.height);
-      util_dynarray_append(&batch->scissor_rows, words[0]);
-      util_dynarray_append(&batch->scissor_rows, words[1]);
+      if (!powervr_reserve(&batch->scissor_rows, sizeof(words)))
+         return UINT32_MAX;
+      util_dynarray_append_array(&batch->scissor_rows, uint32_t, words, 2);
    }
 
    /* util_dynarray sizes are bytes; a scissor row is two dwords. */
@@ -727,8 +753,9 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
    if (index > UINT16_MAX)
       return UINT32_MAX;
 
-   util_dynarray_append(&batch->scissor_rows, words[0]);
-   util_dynarray_append(&batch->scissor_rows, words[1]);
+   if (!powervr_reserve(&batch->scissor_rows, sizeof(words)))
+      return UINT32_MAX;
+   util_dynarray_append_array(&batch->scissor_rows, uint32_t, words, 2);
 
    return index;
 }
@@ -793,15 +820,18 @@ powervr_batch_note_color(struct powervr_batch *batch,
 
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
-                         enum pipe_format format)
+                         unsigned slot)
 {
    if (batch->has_draws)
       return false;
 
+   assert(batch->fb->nr_present == 1 && batch->fb->att[slot].present);
+   const enum pipe_format format = batch->fb->att[slot].format;
    batch->has_clear = true;
    batch->has_color_writes = true;
-   /* A full-target clear defines RT0 without loading anything. */
-   powervr_batch_note_color(batch, BITFIELD_BIT(0), BITFIELD_BIT(0));
+   batch->clear_dwords = powervr_clear_color_dwords(format);
+   /* The sole attachment uses PIXOUT0 regardless of its Gallium slot. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(slot), BITFIELD_BIT(slot));
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
@@ -1124,9 +1154,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       color = map;
       memcpy(color, batch->clear_color, sizeof(batch->clear_color));
       constants_addr = color_alloc.dev_addr.addr;
-      dwords = powervr_clear_color_dwords(fb->att[0].present
-                                            ? fb->att[0].format
-                                            : PIPE_FORMAT_R8G8B8A8_UNORM);
+      dwords = batch->clear_dwords;
       min_shareds = dwords;
       /* Bit 63 separates clear programs from load programs. */
       key = BITFIELD64_BIT(63) | dwords;
@@ -1518,9 +1546,54 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
    return true;
 }
 
+static bool
+powervr_zls_eligible(const struct powervr_batch *batch)
+{
+   const struct powervr_framebuffer_state *fb = batch->fb;
+   const struct powervr_attachment *zs = &fb->zs;
+   const struct powervr_resource *res = powervr_resource(fb->base.zsbuf.texture);
+
+   /* Only independent native single-sample, single-slice attachments.
+    * Keep packed siblings, reinterpretation and external storage unchanged.
+    */
+   if (zs->format != PIPE_FORMAT_Z16_UNORM &&
+       zs->format != PIPE_FORMAT_Z32_FLOAT && zs->format != PIPE_FORMAT_S8_UINT)
+      return false;
+
+   if (fb->base.samples > 1 || fb->base.layers > 1 ||
+       fb->base.width != zs->width || fb->base.height != zs->height ||
+       zs->level || zs->first_layer || zs->last_layer || zs->twiddled ||
+       res->base.format != zs->format || res->base.target != PIPE_TEXTURE_2D ||
+       res->base.last_level || res->base.depth0 != 1 || res->base.array_size != 1 ||
+       res->layout.samples != 1 || res->scanout || res->cpu_offset ||
+       (res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                         PIPE_BIND_DISPLAY_TARGET)) || pvr_drm_bo_is_shared(res->bo))
+      return false;
+
+   const uint64_t row = (uint64_t)align(zs->width, 32) *
+                        util_format_get_blocksize(zs->format);
+   if (zs->pitch != row || row * align(zs->height, 32) > zs->layer_size ||
+       zs->layer_size > res->size || zs->addr.addr != res->dev_addr.addr)
+      return false;
+
+   /* Attachment references live in fb, not resources. Check other color
+    * attachments and the BOs pinned through descriptors or other inputs,
+    * including feedback through a sampler view of this storage.
+    */
+   for (unsigned i = 0; i < fb->nr_atts; i++) {
+      struct pipe_resource *color = fb->base.cbufs[i].texture;
+      if (color && powervr_resource(color)->bo == res->bo)
+         return false;
+   }
+   util_dynarray_foreach (&batch->resources, struct pipe_resource *, pin) {
+      if (powervr_resource(*pin)->bo == res->bo)
+         return false;
+   }
+   return true;
+}
+
 bool
-powervr_batch_submit(struct powervr_batch *batch,
-                     struct pipe_fence_handle **fence_out)
+powervr_batch_submit(struct powervr_batch *batch)
 {
    struct powervr_context *ctx = batch->ctx;
    struct powervr_screen *screen = ctx->screen;
@@ -1544,36 +1617,10 @@ powervr_batch_submit(struct powervr_batch *batch,
    uint32_t *scissor;
    uint8_t *frag_stream;
    uint32_t frag_stream_len;
-   struct pvr_drm_point signal = { 0 }, wait = { 0 };
    struct pvr_drm_point waits[1 + POWERVR_MAX_PENDING_WAITS];
-   unsigned wait_count = 0;
-   uint32_t syncobj = 0;
    uint32_t ppp_terminate_words[3];
-   const bool chained = screen->async_chain_enabled;
-   int ret;
 
-   assert(fb && batch->rt);
-
-   if (!batch->has_draws && !batch->has_clear) {
-      if (fence_out)
-         *fence_out = NULL;
-      return true;
-   }
-
-   /* The attachments are written (and possibly loaded) by this batch even
-    * when it only clears: record their BOs so a synchronized CPU map waits
-    * for completion instead of racing the GPU.
-    */
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (fb->att[i].present && fb->base.cbufs[i].texture)
-         powervr_batch_add_bo(batch,
-                              powervr_resource(fb->base.cbufs[i].texture)->bo,
-                              true);
-   }
-   if (fb->has_zs && fb->base.zsbuf.texture)
-      powervr_batch_add_bo(batch,
-                           powervr_resource(fb->base.zsbuf.texture)->bo,
-                           true);
+   assert(fb && batch->rt && (batch->has_draws || batch->has_clear));
 
    tx = DIV_ROUND_UP(fb->base.width, 16);
    ty = DIV_ROUND_UP(fb->base.height, 16);
@@ -1664,15 +1711,9 @@ powervr_batch_submit(struct powervr_batch *batch,
       const bool has_depth = util_format_has_depth(zs_desc);
       const bool has_stencil = util_format_has_stencil(zs_desc);
 
-      /* A batch that neither draws nor clears depth/stencil leaves both
-       * aspects untouched in memory: don't load or store them, which also
-       * keeps a color-only background object from rewriting depth. Clear
-       * draws count as draws, so has_draws covers them too.
-       */
-      const bool zs_touched = batch->has_draws;
       uint32_t zls_tiles_x, zls_tiles_y;
 
-      /* The ZLS backing extent depends on the sample count: mulitsample
+      /* The ZLS backing extent depends on the sample count: multisample
        * modes expand the ISP tile X/Y by (1,2)/(2,2).
        */
       rogue_get_isp_num_tiles_xy(dev_info,
@@ -1692,10 +1733,6 @@ powervr_batch_submit(struct powervr_batch *batch,
          .zstore_format = powervr_zls_format(zs->format),
          .load_twiddled = zs->twiddled,
          .store_twiddled = zs->twiddled,
-         .zload = has_depth && zs_touched,
-         .zstore = has_depth && zs_touched,
-         .sload = has_stencil && zs_touched,
-         .sstore = has_stencil && zs_touched,
          .zload_addr = zs->addr,
          .sload_addr = zs->addr,
          /* Byte layer sizes, zero for an absent aspect. Packed depth/stencil
@@ -1704,6 +1741,9 @@ powervr_batch_submit(struct powervr_batch *batch,
          .zls_stride = has_depth ? (uint32_t)zs->layer_size : 0,
          .sls_stride = has_stencil ? (uint32_t)zs->layer_size : 0,
       };
+      powervr_zls_plan(&frag.zls, batch->zs_usage, batch->has_draws,
+                       screen->attachment_zls && batch->has_draws &&
+                       powervr_zls_eligible(batch));
    }
 
    {
@@ -1868,75 +1908,10 @@ powervr_batch_submit(struct powervr_batch *batch,
       frag_stream = frag_map;
    }
 
-   /* Writer records: one per accepted submission with write entries. Count
-    * first so an allocation failure is not mistaken for "nothing to record".
-    */
-   unsigned writer_bos = 0;
-
-   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-      if (ref->write)
-         writer_bos++;
-   }
-
-   /* Submission preparation is finished: serialize point reservation,
-    * completion ownership and the ioctl/record insertion order under the
-    * writer lock (lock order writer -> timeline).
-    */
-   simple_mtx_lock(&screen->writer_lock);
-
-   if (chained) {
-      /* One timeline point per submit. The GPU waits for the previous point
-       * of this context, so back-to-back frames stay ordered without any CPU
-       * wait, and no sync object is created or destroyed per batch.
-       */
-      simple_mtx_lock(&screen->timeline_lock);
-      signal = (struct pvr_drm_point){
-         .handle = screen->timeline_handle,
-         .timeline = true,
-         .value = ++screen->timeline_next,
-      };
-      simple_mtx_unlock(&screen->timeline_lock);
-
-      wait = (struct pvr_drm_point){
-         .handle = screen->timeline_handle,
-         .timeline = true,
-         .value = ctx->timeline_tail,
-      };
-   } else {
-      ret = drmSyncobjCreate(pvr_drm_fd(screen->drm), 0, &syncobj);
-      if (ret) {
-         simple_mtx_unlock(&screen->writer_lock);
-         return false;
-      }
-
-      signal = (struct pvr_drm_point){
-         .handle = syncobj,
-         .timeline = false,
-      };
-   }
-
-   /* Own the completion record before the job can be accepted. Allocating it
-    * afterwards would leave accepted work whose only completion record is a
-    * raw sync object, with no safe way to publish it.
-    */
-   struct pipe_fence_handle *completion =
-      powervr_fence_create(screen, signal);
-
-   if (!completion) {
-      if (!chained)
-         drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
-      simple_mtx_unlock(&screen->writer_lock);
+   batch->fence = powervr_fence_create(ctx, false);
+   struct powervr_writer_record *writer;
+   if (!batch->fence || !powervr_writer_record_create(screen, batch, &writer))
       return false;
-   }
-
-   struct powervr_writer_record *writer =
-      powervr_writer_record_create(screen, batch, completion);
-
-   if (writer_bos && !writer) {
-      screen->base.fence_reference(&screen->base, &completion, NULL);
-      simple_mtx_unlock(&screen->writer_lock);
-      return false;
-   }
 
    submit.hwrt = batch->rt->hwrt;
    submit.data_index = batch->rt_data_index;
@@ -1974,97 +1949,40 @@ powervr_batch_submit(struct powervr_batch *batch,
       .flags = frag_flags,
    };
 
-   {
-      if (chained && wait.value) {
-         /* The previous point is signalled by its final fragment job; waiting
-          * before this geometry starts serializes whole submissions.
-          */
-         waits[wait_count++] = wait;
-      }
+   const struct powervr_fence *completion = (const struct powervr_fence *)batch->fence;
+   submit.geom_syncs.waits = waits;
+   submit.geom_syncs.wait_count = powervr_context_submit_waits(ctx, waits);
+   submit.frag_syncs.signals = &completion->point;
+   submit.frag_syncs.signal_count = 1;
 
-      /* Cross-context points queued by fence_server_sync: the geometry job
-       * waits for them before touching the buffers they protect.
-       */
-      for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
-         const struct powervr_fence *f =
-            (const struct powervr_fence *)ctx->pending_waits[i];
-
-         if (f->point.handle)
-            waits[wait_count++] = f->point;
-      }
-
-      submit.geom_syncs.waits = waits;
-      submit.geom_syncs.wait_count = wait_count;
-
-      submit.frag_syncs.signals = &signal;
-      submit.frag_syncs.signal_count = 1;
-
-      ret = pvr_drm_render_submit(ctx->job.ctx, &submit);
-   }
-
+   /* Serialize acceptance with the writer snapshot used by dma-buf export. */
+   simple_mtx_lock(&screen->writer_lock);
+   bool uncertain = false;
+   const int ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
+      pvr_drm_render_submit_once(ctx->job.ctx, &submit, &uncertain);
    if (ret) {
-      mesa_loge("powervr: render submit failed (%d)", ret);
+      if (uncertain)
+         powervr_context_quarantine(ctx, batch);
       simple_mtx_unlock(&screen->writer_lock);
       powervr_writer_record_destroy(screen, writer);
-      /* The fence owns the binary signal object: dropping it destroys it.
-       * A queued cross-context wait was not consumed by a rejected job, so
-       * keep its references for the next submission (or a checked drain).
-       */
-      screen->base.fence_reference(&screen->base, &completion, NULL);
+      mesa_loge("powervr: render submit failed (%d), unproven=%d", ret, uncertain);
       return false;
    }
-
    if (writer)
       powervr_writer_record_insert(screen, writer);
-
    simple_mtx_unlock(&screen->writer_lock);
 
-   /* Accepted: the kernel holds the queued waits now. */
-   for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
-      screen->base.fence_reference(&screen->base,
-                                   &ctx->pending_waits[i], NULL);
-   }
-   ctx->num_pending_waits = 0;
-
-   /* The submit was accepted with a final fragment job: rotate the dataset
-    * slot now, not at completion.
-    */
    batch->rt->rt_data_index = (batch->rt_data_index + 1) % 2;
 
-   if (chained)
-      ctx->timeline_tail = signal.value;
-
-   batch->fence = completion;
-   completion = NULL;
-
-   /* A BO that is already observable outside this process gets its implicit
-    * fence published now. A failure is latched, never turned into a rejected
-    * submit: the kernel already accepted the work.
+   /* The query segment owns the visibility slot until its result is read
+    * (or discarded after completion), independently of batch retirement.
     */
-   {
-      bool published = true;
-
-      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-         if (ref->write && pvr_drm_bo_is_shared(ref->bo))
-            published = powervr_publish_bo_writers(screen, ref->bo) && published;
-      }
-
-      if (!published) {
-         mesa_loge("powervr: writer publication failed after an accepted "
-                   "submit");
-         powervr_context_mark_sync_failed(ctx);
-      }
-   }
-
    powervr_query_batch_submitted(ctx, batch);
    batch->vis_slot = UINT32_MAX;
    batch->vis_query = NULL;
 
-   if (fence_out) {
-      screen->base.fence_reference(&screen->base, fence_out, batch->fence);
-   }
-
-   list_addtail(&batch->link, &ctx->submitted);
+   ctx->barrier_needs_wait |= batch->non_pbe_write;
+   powervr_context_accept(ctx, batch);
 
    return true;
 }

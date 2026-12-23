@@ -99,10 +99,8 @@ powervr_query_fold_prefix(struct powervr_context *ctx,
       if (!seg->fence)
          break;
 
-      struct powervr_fence *f = (struct powervr_fence *)seg->fence;
-
-      if (!powervr_fence_wait(f->screen, seg->fence,
-                              wait ? OS_TIMEOUT_INFINITE : 0))
+      if (!powervr_fence_wait(seg->fence, wait ? OS_TIMEOUT_INFINITE : 0,
+                              POWERVR_WAIT_QUERY))
          break;
 
       value += powervr_vis_slot_read(ctx, seg->slot);
@@ -376,7 +374,7 @@ powervr_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
    powervr_query_flush(ctx);
 
    if (powervr_query_is_xfb(q->type)) {
-      if (!powervr_xfb_query_begin(ctx, q->type, 0))
+      if (!powervr_xfb_query_begin(ctx))
          return false;
    } else {
       /* A new begin before the previous result was fetched keeps the old
@@ -402,13 +400,11 @@ powervr_end_query(struct pipe_context *pctx, struct pipe_query *pq)
 
    powervr_query_flush(ctx);
 
-   if (powervr_query_is_xfb(q->type))
-      powervr_xfb_query_end(ctx);
-   else
-      ctx->query.active = NULL;
-
    q->active = false;
+   if (powervr_query_is_xfb(q->type))
+      return powervr_xfb_query_end(ctx, q->type, &q->xfb_result);
 
+   ctx->query.active = NULL;
    return true;
 }
 
@@ -425,8 +421,10 @@ powervr_get_query_result(struct pipe_context *pctx,
    if (q->active)
       return false;
 
-   if (powervr_query_is_xfb(q->type))
-      return powervr_xfb_query_result(ctx, q->type, result);
+   if (powervr_query_is_xfb(q->type)) {
+      *result = q->xfb_result;
+      return true;
+   }
 
    gen = powervr_query_current_generation(q);
    if (!gen)
@@ -466,7 +464,7 @@ powervr_set_active_query_state(struct pipe_context *pctx, bool enable)
    struct powervr_context *ctx = powervr_context(pctx);
 
    powervr_query_set_active(ctx, enable);
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_QUERY);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
 }
 
 static void
@@ -485,7 +483,7 @@ powervr_render_condition(struct pipe_context *pctx,
     * must be submitted first.
     */
    powervr_query_flush(ctx);
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_QUERY);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
 }
 
 void
@@ -534,7 +532,7 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
 
    *slot_out = UINT32_MAX;
 
-   if (!q || qs->paused)
+   if (!q || qs->paused || ctx->internal_draw)
       return true;
 
    if (batch->vis_slot != UINT32_MAX) {
@@ -556,7 +554,7 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
       slot = powervr_vis_slot_alloc(ctx);
 
       if (slot == UINT32_MAX) {
-         if (!powervr_context_wait_idle(ctx))
+         if (!powervr_context_wait_idle(ctx, POWERVR_WAIT_QUERY_PRESSURE))
             return false;
 
          powervr_query_sweep(ctx);
@@ -570,15 +568,19 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
    /* The visibility bank is written by the fragment job, so it belongs to
     * this batch's BO list.
     */
-   if (!powervr_batch_add_bo(batch, ctx->query.vis_bo, true)) {
+   if (ctx->recording != batch ||
+       !powervr_batch_add_bo(batch, ctx->query.vis_bo, true)) {
       powervr_vis_slot_free(ctx, slot);
       return false;
    }
 
-   struct powervr_query_segment seg = {
-      .slot = slot,
-   };
-   util_dynarray_append(&gen->segments, seg);
+   struct powervr_query_segment *seg =
+      util_dynarray_grow(&gen->segments, struct powervr_query_segment, 1);
+   if (!seg) {
+      powervr_vis_slot_free(ctx, slot);
+      return false;
+   }
+   *seg = (struct powervr_query_segment){ .slot = slot };
 
    batch->vis_slot = slot;
    batch->vis_query = q;
@@ -735,7 +737,7 @@ powervr_query_fini(struct pipe_context *pctx)
    /* Only drop the bank mapping and its owners once the render is confirmed
     * idle; otherwise retain them rather than unmap live memory.
     */
-   const bool idle = powervr_context_wait_idle(ctx);
+   const bool idle = powervr_context_wait_idle(ctx, POWERVR_WAIT_IDLE);
 
    /* A last chance to prove orphaned completions. */
    powervr_query_reap_orphans(ctx);

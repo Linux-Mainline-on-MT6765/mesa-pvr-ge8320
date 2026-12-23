@@ -1,0 +1,579 @@
+/* Copyright © 2026 Yassin Rezai
+ * SPDX-License-Identifier: MIT
+ */
+
+/* Exercise draw_vbo, the real PDS generators, packers and batch pins without
+ * a DRM device. Give every upload a distinct address and count L1 probes.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <xf86drm.h>
+
+#include "util/os_time.h"
+#include "common/pvr_device_info.h"
+#include "nir_xfb_info.h"
+#include "pdsc/pdsc_isa_pack.h"
+#include "powervr_batch.h"
+#include "powervr_context.h"
+#include "powervr_draw.h"
+#include "powervr_fence.h"
+#include "powervr_ppp.h"
+#include "powervr_resource.h"
+#include "powervr_shader.h"
+#include "powervr_state.h"
+#include "powervr_xfb.h"
+#include "util/u_math.h"
+#include "util/u_inlines.h"
+
+#define __pvr_address_type pvr_dev_addr_t
+#define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
+#define __pvr_make_address(addr_u64) PVR_DEV_ADDR(addr_u64)
+#include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/vdm.h"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); abort(); } } while (0)
+#define WRAP(name) extern __typeof__(name) __wrap_##name
+
+static struct pvr_device_info dev;
+static struct powervr_variant shader;
+static unsigned probes, uploads, cursor, fail_at, bo_refs;
+static alignas(64) uint8_t arena[65536];
+static int mock_fd, wait_ret;
+static unsigned handles, live_handles, waits;
+static uint64_t waited_point, waited_deadline;
+
+WRAP(pvr_drm_fd);
+int __wrap_pvr_drm_fd(const struct pvr_drm *drm) { return mock_fd; }
+WRAP(drmGetCap);
+int __wrap_drmGetCap(int fd, uint64_t cap, uint64_t *value)
+{
+   CHECK(cap == DRM_CAP_SYNCOBJ_TIMELINE && fd != mock_fd);
+   CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+   *value = 1;
+   return 0;
+}
+WRAP(drmSyncobjCreate);
+int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
+{
+   *handle = ++handles;
+   ++live_handles;
+   return 0;
+}
+WRAP(drmSyncobjDestroy);
+int __wrap_drmSyncobjDestroy(int fd, uint32_t handle)
+{
+   CHECK(live_handles);
+   --live_handles;
+   return 0;
+}
+WRAP(drmSyncobjTimelineWait);
+int __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
+                                 unsigned count, int64_t deadline, unsigned flags,
+                                 uint32_t *first)
+{
+   CHECK(count == 1 && fcntl(fd, F_GETFD) != -1);
+   ++waits;
+   waited_deadline = deadline;
+   waited_point = points[0];
+   return wait_ret;
+}
+WRAP(drmSyncobjWait);
+int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
+                         int64_t deadline, unsigned flags, uint32_t *first)
+{
+   const uint64_t point = 0;
+   return __wrap_drmSyncobjTimelineWait(fd, handles, (uint64_t *)&point,
+                                       count, deadline, flags, first);
+}
+
+WRAP(pvr_drm_info);
+const struct pvr_device_info *__wrap_pvr_drm_info(const struct pvr_drm *drm)
+{
+   return &dev;
+}
+
+WRAP(pvr_drm_heap);
+struct pvr_drm_heap *__wrap_pvr_drm_heap(struct pvr_drm *drm, enum drm_pvr_heap_id id)
+{
+   return NULL;
+}
+
+WRAP(pvr_drm_heap_base_addr);
+pvr_dev_addr_t __wrap_pvr_drm_heap_base_addr(const struct pvr_drm_heap *heap)
+{
+   return PVR_DEV_ADDR(0);
+}
+
+WRAP(pvr_drm_heap_size);
+uint64_t __wrap_pvr_drm_heap_size(const struct pvr_drm_heap *heap)
+{
+   return 1 << 20;
+}
+
+WRAP(pvr_drm_bo_ref);
+void __wrap_pvr_drm_bo_ref(struct pvr_drm_bo *bo) { bo_refs++; }
+WRAP(pvr_drm_bo_unref);
+void __wrap_pvr_drm_bo_unref(struct pvr_drm_bo *bo) { bo_refs--; }
+
+WRAP(powervr_batch_arena_alloc);
+bool __wrap_powervr_batch_arena_alloc(struct powervr_batch *batch,
+                                     enum powervr_arena_heap heap,
+                                     uint64_t bytes, uint64_t alignment,
+                                     struct powervr_pool_alloc *out)
+{
+   if (++uploads == fail_at)
+      return false;
+   cursor = align64(cursor, alignment);
+   CHECK(cursor + bytes <= sizeof(arena));
+   *out = (struct powervr_pool_alloc){
+      .dev_addr = PVR_DEV_ADDR(cursor), .map = arena + cursor, .size = bytes,
+   };
+   cursor += bytes;
+   return true;
+}
+
+WRAP(powervr_variant_get);
+struct powervr_variant *
+__wrap_powervr_variant_get(struct powervr_context *ctx,
+                           struct powervr_shader_state *vs,
+                           struct powervr_shader_state *fs, bool halfz)
+{
+   probes++;
+   powervr_variant_ref(&shader);
+   return &shader;
+}
+
+static const uint32_t *
+ppp_record(const uint32_t *words, unsigned *word_count)
+{
+   struct ROGUE_VDMCTRL_PPP_STATE0 state0;
+   struct ROGUE_VDMCTRL_PPP_STATE1 state1;
+   ROGUE_VDMCTRL_PPP_STATE0_unpack(words, &state0);
+   ROGUE_VDMCTRL_PPP_STATE1_unpack(words + 1, &state1);
+   const uint64_t addr = state0.addrmsb.addr | state1.addrlsb.addr;
+   CHECK(state0.block_type == ROGUE_VDMCTRL_BLOCK_TYPE_PPP_STATE_UPDATE);
+   CHECK(addr + state0.word_count * sizeof(uint32_t) <= sizeof(arena));
+   *word_count = state0.word_count;
+   return (const uint32_t *)(arena + addr);
+}
+
+static const uint32_t *
+stream_out_program(const uint32_t *words, bool init, bool rasterize,
+                   const uint64_t **data)
+{
+   struct ROGUE_TA_STATE_STREAM_OUT0 so0;
+   struct ROGUE_TA_STATE_STREAM_OUT1 so1;
+   struct ROGUE_TA_STATE_STREAM_OUT2 so2;
+   ROGUE_TA_STATE_STREAM_OUT0_unpack(words, &so0);
+   ROGUE_TA_STATE_STREAM_OUT1_unpack(words + 1, &so1);
+   ROGUE_TA_STATE_STREAM_OUT2_unpack(words + 2, &so2);
+   CHECK(so1.sync == init && so0.stream0_mem_output == !init);
+   CHECK(so0.stream0_ta_output == rasterize);
+   const unsigned bytes =
+      so1.pds_data_size * ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE;
+   CHECK(bytes && so2.pds_data_addr.addr + bytes < sizeof(arena));
+   *data = (const uint64_t *)(arena + so2.pds_data_addr.addr);
+   return (const uint32_t *)(arena + so2.pds_data_addr.addr + bytes);
+}
+
+static void
+test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
+                 struct powervr_resource *res)
+{
+   const struct pipe_draw_info info = { .mode = MESA_PRIM_LINES, .instance_count = 1 };
+   const struct pipe_draw_start_count_bias draw = { .count = 4 };
+   const struct pipe_vertex_buffer vb = { .buffer.resource = &res->base };
+   const unsigned offset = 4;
+   const uint64_t base = res->dev_addr.addr + 256 + offset;
+   nir_xfb_info *xfb_info = rzalloc_size(NULL, nir_xfb_info_size(1));
+   CHECK(xfb_info);
+   xfb_info->output_count = 1;
+   xfb_info->buffers[0].stride = 4;
+   xfb_info->outputs[0] = (nir_xfb_output_info){
+      .location = VARYING_SLOT_VAR0,
+      .component_mask = 1,
+   };
+   shader.vs_data.vs.xfb_info = xfb_info;
+   shader.vs_data.vs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 4, .count = 1 };
+   shader.vs_data.vs.vtxouts = 5;
+
+   powervr_xfb_init(&ctx->base);
+   powervr_fence_screen_init(&ctx->screen->base);
+   ctx->base.screen = &ctx->screen->base;
+   res->base.width0 = 512;
+   struct pipe_stream_output_target *target =
+      ctx->base.create_stream_output_target(&ctx->base, &res->base, 256, 64);
+   CHECK(target);
+   ctx->recording = NULL;
+   ctx->base.set_stream_output_targets(&ctx->base, 1, &target, &offset, info.mode);
+   powervr_query_init(&ctx->base);
+   struct pipe_query *a = ctx->base.create_query(&ctx->base, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
+   struct pipe_query *b = ctx->base.create_query(&ctx->base, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
+   CHECK(a && b && ctx->base.begin_query(&ctx->base, a));
+   ctx->recording = batch;
+   ctx->base.set_vertex_buffers(&ctx->base, 1, &vb);
+   CHECK(powervr_xfb_active(ctx));
+
+   struct powervr_rasterizer_state discard = { .base.rasterizer_discard = true };
+   CHECK(!batch->fb->nr_atts);
+   pdsc_program *decode = pdsc_program_create(NULL, 0, "xfb_test");
+   for (unsigned i = 0; i < 2; i++) {
+      ctx->base.bind_rasterizer_state(&ctx->base, i ? &discard : NULL);
+      const unsigned start = batch->vdm.size;
+      ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+      CHECK(batch->vdm.size > start);
+      const uint32_t *vdm = (const uint32_t *)((uint8_t *)batch->vdm.data + start);
+      struct ROGUE_VDMCTRL_PDS_STATE1 descriptor;
+      ROGUE_VDMCTRL_PDS_STATE1_unpack(vdm + 1, &descriptor);
+      CHECK(descriptor.sd_next_type == ROGUE_VDMCTRL_SD_TYPE_PDS);
+
+      unsigned count;
+      const uint32_t *init = ppp_record(vdm + 3, &count);
+      CHECK(count == POWERVR_PPP_XFB_INIT_WORDS);
+      const uint64_t *data;
+      const uint32_t *code = stream_out_program(init + 1, true, false, &data);
+      CHECK(pdsc_op_decode(code[0]) == PDSC_OP_LD64);
+      CHECK(pdsc_op_decode(code[1]) == PDSC_OP_WDF);
+      CHECK(pdsc_op_decode(code[2]) == PDSC_OP_STMC);
+      CHECK(pdsc_op_decode(code[3]) == PDSC_OP_HALT);
+      struct pdsc_ld64_src0 ld;
+      pdsc_ld64_src0_unpack(decode, &ld, data[0]);
+      CHECK(ld.count8 == 3 && ld.srcadd + 24 <= sizeof(arena));
+      const uint64_t *ptemps = (const uint64_t *)(arena + ld.srcadd);
+      struct pdsc_stm_src0 src0;
+      struct pdsc_stm_src3 src3;
+      pdsc_stm_src0_unpack(decode, &src0, ptemps[0]);
+      pdsc_stm_src3_unpack(decode, &src3, ptemps[2]);
+      CHECK(src0.address == base + 16 * i);
+      CHECK(src3.limit == base + 16 * (i + 1));
+      CHECK(src3.primtype == PDSC_PRIMTYPE_LINE && src3.vosize == 1);
+
+      const uint32_t *ppp = ppp_record(vdm + 5, &count);
+      CHECK(count > 3);
+      code = stream_out_program(ppp + count - 3, false, i == 0, &data);
+      CHECK(pdsc_op_decode(code[0]) == PDSC_OP_LIMM);
+      CHECK(pdsc_op_decode(code[3]) == PDSC_OP_STM);
+      CHECK(pdsc_op_decode(code[5]) == PDSC_OP_HALT);
+      struct pdsc_stm_src2 src2;
+      pdsc_stm_src2_unpack(decode, &src2, (uint32_t)data[0]);
+      CHECK(src2.vioff == 4 && src2.dmasize == 1 && src2.vooff == 0);
+   }
+
+   ctx->recording = NULL;
+   CHECK(ctx->base.end_query(&ctx->base, a));
+   CHECK(ctx->base.begin_query(&ctx->base, b));
+   CHECK(ctx->base.end_query(&ctx->base, b));
+   union pipe_query_result result;
+   CHECK(ctx->base.get_query_result(&ctx->base, b, true, &result) && result.u64 == 0);
+   CHECK(ctx->base.get_query_result(&ctx->base, a, true, &result) && result.u64 == 4);
+   ctx->base.destroy_query(&ctx->base, b);
+   ctx->base.destroy_query(&ctx->base, a);
+   powervr_query_fini(&ctx->base);
+   ctx->recording = batch;
+
+   ralloc_free(decode);
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+   powervr_xfb_fini(&ctx->base);
+   pipe_so_target_reference(&target, NULL);
+   ctx->base.set_vertex_buffers(&ctx->base, 0, NULL);
+   ctx->base.screen->fence_reference(ctx->base.screen, &ctx->last_submit, NULL);
+   shader.vs_data.vs.xfb_info = NULL;
+   ralloc_free(xfb_info);
+}
+
+static void
+test_stencil_facing(struct powervr_context *ctx, struct powervr_batch *batch)
+{
+   struct powervr_rasterizer_state rast = { .base.cull_face = PIPE_FACE_FRONT };
+   struct powervr_dsa_state dsa = {
+      .base.stencil = {
+         { .enabled = true, .func = PIPE_FUNC_ALWAYS, .valuemask = 0xff },
+         { .enabled = true, .func = PIPE_FUNC_NEVER, .valuemask = 0xff },
+      },
+   };
+   const struct pipe_stencil_ref ref = { .ref_value = { 12, 34 } };
+   const struct pipe_draw_start_count_bias draw = { .count = 6 };
+   const enum mesa_prim modes[] = {
+      MESA_PRIM_TRIANGLES, MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_TRIANGLES,
+   };
+
+   ctx->base.bind_rasterizer_state(&ctx->base, &rast);
+   ctx->base.bind_depth_stencil_alpha_state(&ctx->base, &dsa);
+   ctx->base.set_stencil_ref(&ctx->base, ref);
+   for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
+      const struct pipe_draw_info info = { .mode = modes[i], .instance_count = 1 };
+      const unsigned start = batch->vdm.size;
+      ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+      CHECK(batch->vdm.size > start);
+      const uint32_t *ppp = (const uint32_t *)(arena + batch->prepared.ppp.addr);
+      struct ROGUE_TA_STATE_ISPA fa;
+      struct ROGUE_TA_STATE_ISPB fb;
+      ROGUE_TA_STATE_ISPA_unpack(ppp + 2, &fa);
+      ROGUE_TA_STATE_ISPB_unpack(ppp + 3, &fb);
+      const bool front = modes[i] != MESA_PRIM_TRIANGLES;
+      CHECK(fa.sref == (front ? 12 : 34));
+      CHECK(fb.scmpmode == (front ? ROGUE_TA_CMPMODE_ALWAYS : ROGUE_TA_CMPMODE_NEVER));
+   }
+   ctx->base.bind_depth_stencil_alpha_state(&ctx->base, NULL);
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+}
+
+static void
+test_late_clear(struct powervr_context *ctx, struct powervr_batch *batch)
+{
+   struct powervr_rasterizer_state rast = { .base.scissor = true };
+   const struct pipe_draw_info info = { .mode = MESA_PRIM_TRIANGLES, .instance_count = 1 };
+   const struct pipe_draw_start_count_bias draw = { .count = 3 };
+   const struct pipe_scissor_state a = { .minx = 0, .miny = 0, .maxx = 12, .maxy = 12 };
+   const struct pipe_scissor_state b = { .minx = 16, .miny = 32, .maxx = 24, .maxy = 48 };
+   const struct pipe_scissor_state c = { .minx = 36, .miny = 12, .maxx = 60, .maxy = 32 };
+   struct ROGUE_TA_STATE_ISPCTL ispctl;
+
+   ctx->fb->has_zs = true;
+   ctx->base.bind_rasterizer_state(&ctx->base, &rast);
+   ctx->base.set_scissor_states(&ctx->base, 0, 1, &a);
+   ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+   const unsigned start = batch->vdm.size;
+   const unsigned rows = batch->scissor_rows.size;
+   const unsigned vertex_offset = align(cursor, 4);
+
+   ctx->base.clear(&ctx->base, PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL,
+                   0, 0x7f, &b, NULL, 0.5, 0x3c);
+   CHECK(ctx->recording == batch && batch->vdm.size > start);
+   CHECK(batch->scissor_rows.size == rows && ctx->draw_dirty == POWERVR_DIRTY_ALL);
+   const float vertices[4][3] = {
+      {16, 32, 0.5}, {16, 48, 0.5}, {24, 32, 0.5}, {24, 48, 0.5},
+   };
+   CHECK(!memcmp(arena + vertex_offset, vertices, sizeof(vertices)));
+   const uint32_t *vdm = (const uint32_t *)((uint8_t *)batch->vdm.data + start);
+   unsigned count;
+   const uint32_t *clear = ppp_record(vdm, &count);
+   CHECK(count > 2);
+   ROGUE_TA_STATE_ISPCTL_unpack(clear + 1, &ispctl);
+   CHECK(!ispctl.scenable && !ispctl.vistest && ispctl.tagwritedisable);
+
+   ctx->base.set_scissor_states(&ctx->base, 0, 1, &c);
+   ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+   CHECK(ctx->recording == batch && batch->scissor_rows.size == rows + 8);
+   const uint32_t *ppp = (const uint32_t *)(arena + batch->prepared.ppp.addr);
+   ROGUE_TA_STATE_ISPCTL_unpack(ppp + 1, &ispctl);
+   CHECK(ispctl.scenable);
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+   ctx->fb->has_zs = false;
+}
+
+static void
+test_sparse_full_clear(struct powervr_screen *screen)
+{
+   struct powervr_framebuffer_state fb = {
+      .base = { .width = 64, .height = 64 },
+      .nr_atts = 2,
+      .nr_present = 1,
+      .att[1] = { .present = true, .format = PIPE_FORMAT_R32G32_FLOAT },
+   };
+   struct powervr_batch batch = { .fb = &fb };
+   struct powervr_context ctx = { .screen = screen, .fb = &fb, .recording = &batch };
+   batch.ctx = &ctx;
+   powervr_draw_init(&ctx.base);
+
+   const union pipe_color_union color = { .f = { 0.25, 0.5 } };
+   ctx.base.clear(&ctx.base, PIPE_CLEAR_COLOR1, 0xf0, 0, NULL, &color, 0, 0);
+   CHECK(batch.has_clear && !batch.has_draws && !batch.vdm.size);
+   CHECK(batch.clear_dwords == 2 && batch.clear_color[0] == fui(0.25f) &&
+         batch.clear_color[1] == fui(0.5f));
+   CHECK(batch.rt_defined_mask == BITFIELD_BIT(1) &&
+         batch.rt_store_mask == BITFIELD_BIT(1) && !batch.rt_load_mask);
+}
+
+static struct powervr_batch *
+accept_mock_batch(struct powervr_context *ctx)
+{
+   struct powervr_batch *batch = CALLOC_STRUCT(powervr_batch);
+   CHECK(batch);
+   batch->ctx = ctx;
+   batch->vis_slot = UINT32_MAX;
+   powervr_batch_refs_init(batch);
+   batch->fence = powervr_fence_create(ctx, false);
+   CHECK(batch->fence);
+   powervr_context_accept(ctx, batch);
+   return batch;
+}
+
+static void
+test_completion(struct powervr_screen *screen)
+{
+   struct powervr_context a = { .screen = screen }, b = { .screen = screen };
+   a.base.screen = b.base.screen = &screen->base;
+   screen->async_chain_enabled = true;
+   list_inithead(&a.submitted);
+   list_inithead(&b.submitted);
+   a.timeline = powervr_timeline_create(screen);
+   b.timeline = powervr_timeline_create(screen);
+   CHECK(a.timeline && b.timeline);
+   struct powervr_batch *first = accept_mock_batch(&a);
+   struct powervr_batch *other = accept_mock_batch(&b);
+   CHECK(((struct powervr_fence *)first->fence)->point.handle !=
+         ((struct powervr_fence *)other->fence)->point.handle);
+   CHECK(((struct powervr_fence *)other->fence)->point.value == 1);
+
+   struct powervr_batch *last = accept_mock_batch(&a);
+   wait_ret = -ETIME;
+   CHECK(!powervr_context_wait_through(&a, last, true, POWERVR_WAIT_MAP_READ));
+   CHECK(waits == 1 && waited_point == 2 && waited_deadline == 0);
+   CHECK(powervr_context_submitted_count(&a) == 2);
+   wait_ret = 0;
+   CHECK(powervr_context_wait_through(&a, last, true, POWERVR_WAIT_MAP_READ));
+   CHECK(waits == 2 && waited_deadline == 0 && list_is_empty(&a.submitted));
+   CHECK(powervr_context_submitted_count(&b) == 1);
+   CHECK(powervr_context_wait_idle(&b, POWERVR_WAIT_IDLE));
+   CHECK(waits == 3 && waited_point == 1 && waited_deadline == INT64_MAX);
+
+   powervr_timeline_unref(a.timeline);
+   powervr_timeline_unref(b.timeline);
+   a.timeline = NULL;
+   CHECK(powervr_fence_wait(a.last_submit, 0, POWERVR_WAIT_CLIENT));
+   CHECK(waits == 4 && waited_point == 2);
+   screen->base.fence_reference(&screen->base, &b.last_submit, NULL);
+
+   accept_mock_batch(&a);
+   accept_mock_batch(&a);
+   CHECK(powervr_context_wait_idle(&a, POWERVR_WAIT_IDLE));
+   CHECK(waits == 6 && waited_point == 0);
+   screen->base.fence_reference(&screen->base, &a.last_submit, NULL);
+   CHECK(!live_handles);
+}
+
+static void
+test_internal_draw_visibility(void)
+{
+   struct powervr_query q = { 0 };
+   struct powervr_context ctx = { .query.active = &q, .internal_draw = true };
+   struct powervr_batch batch = { .vis_slot = 7 };
+   uint32_t slot;
+
+   CHECK(powervr_query_prepare_batch(&ctx, &batch, &slot) && slot == UINT32_MAX);
+   ctx.internal_draw = false;
+   CHECK(powervr_query_prepare_batch(&ctx, &batch, &slot) && slot == 7);
+}
+
+int main(void)
+{
+   test_internal_draw_visibility();
+   static struct powervr_screen screen;
+   static struct powervr_context ctx;
+   static nir_shader nir;
+   struct powervr_shader_state state = { .nir = &nir };
+   struct powervr_dataset rt = { 0 };
+   struct powervr_framebuffer_state fb = {
+      .rt = &rt, .base = { .width = 64, .height = 64 },
+   };
+   struct powervr_batch batch = { .ctx = &ctx, .fb = &fb, .vis_slot = UINT32_MAX };
+   struct powervr_resource res = { .dev_addr = PVR_DEV_ADDR(0x12fffffff0ull) };
+   res.bo = (void *)&res;
+   pipe_reference_init(&res.base.reference, 1);
+   struct pipe_vertex_buffer vb = { .buffer.resource = &res.base };
+   struct powervr_vertex_elements_state elems = {
+      .count = 1,
+      .elements = { { .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 16 } },
+   };
+   struct pipe_draw_info info = { .mode = MESA_PRIM_TRIANGLES, .instance_count = 1 };
+   struct pipe_draw_start_count_bias draws[100];
+   for (unsigned i = 0; i < ARRAY_SIZE(draws); i++)
+      draws[i] = (struct pipe_draw_start_count_bias){ .count = 3 };
+
+   CHECK(!pvr_device_info_init(&dev, PVR_BVNC_PACK(22, 87, 104, 18)));
+   test_sparse_full_clear(&screen);
+   simple_mtx_init(&screen.program_lock, mtx_plain);
+   simple_mtx_init(&screen.writer_lock, mtx_plain);
+   list_inithead(&screen.writers);
+   mock_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   CHECK(mock_fd >= 0 && powervr_sync_init(&screen));
+   powervr_fence_screen_init(&screen.base);
+   test_completion(&screen);
+   ctx.screen = &screen;
+   list_inithead(&ctx.submitted);
+   ctx.recording = &batch;
+   ctx.fb = &fb;
+   ctx.vs = ctx.fs = &state;
+   ctx.velems = &elems;
+   ctx.viewport.scale[0] = ctx.viewport.scale[1] = 64;
+   shader.key.perf_options = pco_get_perf_options();
+   shader.refcount = 1;
+   shader.vs_usc.dev_addr = PVR_DEV_ADDR(0x1000);
+   shader.fs_usc.dev_addr = PVR_DEV_ADDR(0x2000);
+   shader.vs_data.vs.attribs[VERT_ATTRIB_GENERIC0].count = 4;
+   shader.vs_data.common.vtxins = 4;
+   shader.vs_data.vs.vtxouts = 4;
+   shader.fs_data.fs.uses.z = true;
+   shader.fs_data.common.coeffs = 4;
+   cursor = 64;
+   powervr_draw_init(&ctx.base);
+   powervr_state_init(&ctx.base);
+   powervr_batch_refs_init(&batch);
+   ctx.base.set_vertex_buffers(&ctx.base, 1, &vb);
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   const unsigned packet = batch.vdm.size;
+   const unsigned cold = uploads;
+   const struct powervr_prepared_draw *p = &batch.prepared;
+   CHECK(packet && p->valid == BITFIELD_MASK(6) && cold >= 5);
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 100);
+   CHECK(batch.vdm.size == packet * 101 && probes == 1 && uploads == cold);
+   for (unsigned i = 1; i <= 100; i++)
+      CHECK(!memcmp(batch.vdm.data, (uint8_t *)batch.vdm.data + i * packet, packet));
+
+   const struct powervr_prepared_draw old = *p;
+   vb.buffer_offset = 64;
+   ctx.base.set_vertex_buffers(&ctx.base, 1, &vb);
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(probes == 1 && uploads == cold + 1);
+   CHECK(p->bases[0].addr == 0x1300000030ull && p->vs.data_offset != old.vs.data_offset);
+   CHECK(!memcmp(&p->fs, &old.fs, sizeof(p->fs)) && p->ppp.addr == old.ppp.addr);
+   CHECK(batch.vdm.size == packet * 102);
+
+   /* A failed PPP allocation after appending a new row publishes nothing. */
+   const unsigned rows = batch.scissor_rows.size;
+   ctx.scissor_enabled = true;
+   ctx.scissor.maxx = ctx.scissor.maxy = 16;
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_PPP_MISC);
+   fail_at = uploads + 1;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size == packet * 102 && batch.scissor_rows.size == rows);
+   CHECK(!p->valid && ctx.draw_dirty == POWERVR_DIRTY_ALL);
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(probes == 2 && !ctx.draw_dirty && batch.scissor_rows.size == rows + 8);
+   ctx.base.set_vertex_buffers(&ctx.base, 0, NULL);
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size == packet * 103 && !p->valid);
+
+   struct powervr_rasterizer_state discard = { .base.rasterizer_discard = true };
+   ctx.base.set_vertex_buffers(&ctx.base, 1, &vb);
+   ctx.base.bind_rasterizer_state(&ctx.base, &discard);
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size == packet * 103);
+   nir.info.writes_memory = true;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size > packet * 103);
+   nir.info.writes_memory = false;
+   ctx.base.bind_rasterizer_state(&ctx.base, NULL);
+
+   test_stencil_facing(&ctx, &batch);
+   test_late_clear(&ctx, &batch);
+   test_xfb_packets(&ctx, &batch, &res);
+   powervr_batch_refs_fini(&batch);
+   CHECK(!bo_refs && res.base.reference.count == 1 && shader.refcount == 2);
+   powervr_variant_unref(&ctx, &shader);
+   util_dynarray_fini(&batch.variants);
+   util_dynarray_fini(&batch.vdm);
+   util_dynarray_fini(&batch.scissor_rows);
+   powervr_vs_pds_cache_fini(&ctx.vs_pds_cache);
+   for (unsigned k = 0; k < POWERVR_PDS_TEMPLATE_KINDS; k++)
+      for (unsigned i = 0; i < POWERVR_PDS_TEMPLATE_SHAPES; i++)
+         ralloc_free(screen.pds_templates[k][i]);
+   simple_mtx_destroy(&screen.program_lock);
+   simple_mtx_destroy(&screen.writer_lock);
+   powervr_sync_fini(&screen);
+   close(mock_fd);
+   return 0;
+}

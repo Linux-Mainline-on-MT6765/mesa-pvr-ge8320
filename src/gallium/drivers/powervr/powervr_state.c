@@ -13,6 +13,8 @@
 #include "util/u_memory.h"
 
 #include "powervr_context.h"
+#include "powervr_screen.h"
+#include "powervr_shader.h"
 
 static void *
 powervr_create_blend_state(struct pipe_context *pctx,
@@ -39,7 +41,7 @@ powervr_bind_blend_state(struct pipe_context *pctx, void *state)
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->blend = state;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_FS_KEY | POWERVR_DIRTY_FS_META);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY | POWERVR_DIRTY_FS_DYNAMIC);
 }
 
 static void
@@ -68,7 +70,7 @@ powervr_bind_dsa_state(struct pipe_context *pctx, void *state)
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->dsa = state;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_DSA);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
 }
 
 static void
@@ -97,10 +99,11 @@ powervr_bind_rasterizer_state(struct pipe_context *pctx, void *state)
 {
    struct powervr_context *ctx = powervr_context(pctx);
 
+   const bool halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
    ctx->rasterizer = state;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_KEY | POWERVR_DIRTY_FS_KEY |
-                            POWERVR_DIRTY_VDM_VS |
-                            POWERVR_DIRTY_VIEWPORT_SCISSOR);
+   if (halfz != (ctx->rasterizer && ctx->rasterizer->base.clip_halfz))
+      powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_FS_DYNAMIC | POWERVR_DIRTY_PPP_MISC);
    /* Scissor enable is rasterizer state, not the presence of a box: the
     * state tracker may keep sending the same stale box after a disable.
     */
@@ -142,7 +145,7 @@ powervr_bind_vertex_elements_state(struct pipe_context *pctx, void *state)
    /* Formats are variant inputs; offsets/strides/bindings feed the vertex
     * PDS recipe, which is re-keyed and repatched per draw.
     */
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_KEY | POWERVR_DIRTY_VERTEX_FETCH);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY | POWERVR_DIRTY_VSHAPE);
 }
 
 static void
@@ -167,7 +170,7 @@ powervr_set_vertex_buffers(struct pipe_context *pctx,
    /* Addresses only: the variant and the recipe key are unchanged, and the
     * PDS patch step picks the new addresses up.
     */
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_VERTEX_FETCH);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_VFETCH);
 }
 
 static void
@@ -183,6 +186,10 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
       return;
 
    dst = &ctx->stage[shader].const_bufs[index];
+   if (!index && (shader == MESA_SHADER_VERTEX || shader == MESA_SHADER_FRAGMENT) &&
+       powervr_cb0_key_changed(dst, buf))
+      powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
+   powervr_dirty_descriptor(ctx, shader);
 
    pipe_resource_reference(&dst->buffer, buf ? buf->buffer : NULL);
    if (buf) {
@@ -194,14 +201,6 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
       dst->buffer_size = 0;
       dst->user_buffer = NULL;
    }
-
-   /* UBO size class is part of the variant key; contents are not. */
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_STAGE_DESC0 |
-                            (shader == MESA_SHADER_VERTEX
-                                ? POWERVR_DIRTY_VS_KEY
-                                : shader == MESA_SHADER_FRAGMENT
-                                     ? POWERVR_DIRTY_FS_KEY
-                                     : POWERVR_DIRTY_CS_KEY));
 }
 
 static void
@@ -214,7 +213,7 @@ powervr_set_viewport_states(struct pipe_context *pctx,
 
    if (start_slot == 0 && num_viewports) {
       ctx->viewport = vps[0];
-      powervr_dirty_mark(ctx, POWERVR_DIRTY_VIEWPORT_SCISSOR);
+      powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
    }
 }
 
@@ -231,7 +230,7 @@ powervr_set_scissor_states(struct pipe_context *pctx,
     */
    if (start_slot == 0 && num_scissors) {
       ctx->scissor = scissors[0];
-      powervr_dirty_mark(ctx, POWERVR_DIRTY_VIEWPORT_SCISSOR);
+      powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
    }
 }
 
@@ -242,7 +241,7 @@ powervr_set_blend_color(struct pipe_context *pctx,
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->blend_color = *color;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_BLEND_COLOR);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_FS_DYNAMIC);
 }
 
 static void
@@ -259,7 +258,7 @@ powervr_set_stencil_ref(struct pipe_context *pctx,
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->stencil_ref = ref;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_STENCIL_REF | POWERVR_DIRTY_PPP_DSA);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
 }
 
 static void
@@ -268,7 +267,7 @@ powervr_set_sample_mask(struct pipe_context *pctx, unsigned mask)
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->sample_mask = mask;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_SAMPLE_STATE | POWERVR_DIRTY_FS_META);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_FS_DYNAMIC);
 }
 
 static void
@@ -276,7 +275,7 @@ powervr_set_min_samples(struct pipe_context *pctx, unsigned min_samples)
 {
    struct powervr_context *ctx = powervr_context(pctx);
    ctx->min_samples = min_samples;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_SAMPLE_STATE | POWERVR_DIRTY_FS_META);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_FS_DYNAMIC);
 }
 
 static void
@@ -286,7 +285,7 @@ powervr_set_sample_coverage(struct pipe_context *pctx, float value, bool invert)
 
    ctx->sample_coverage = CLAMP(value, 0.0f, 1.0f);
    ctx->sample_coverage_invert = invert;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_SAMPLE_STATE | POWERVR_DIRTY_FS_META);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_FS_DYNAMIC);
 }
 
 static void
@@ -326,7 +325,7 @@ powervr_set_shader_buffers(struct pipe_context *pctx,
 
    stage->num_shader_buffers =
       MAX2(stage->num_shader_buffers, start_slot + num_buffers);
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_STAGE_DESC1);
+   powervr_dirty_descriptor(ctx, shader);
 }
 
 static void
@@ -372,7 +371,7 @@ powervr_set_shader_images(struct pipe_context *pctx,
 
    stage->num_images =
       MAX2(stage->num_images, start_slot + num_images);
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_STAGE_DESC3);
+   powervr_dirty_descriptor(ctx, shader);
 }
 
 static void
@@ -380,32 +379,19 @@ powervr_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
    struct powervr_context *ctx = powervr_context(pctx);
 
-   /* Shader writes must be visible to later GPU work. Submissions of this
-    * context are ordered on one timeline, so ending the recording batch and
-    * waiting for it orders every producer before the next consumer. A
-    * full wait also covers a following CPU map of the same buffer.
+   /* Only framebuffer -> framebuffer is covered by the final PBE/ZLS
+    * store and subsequent tile reload. A dependency is not a cache flush
+    * for shader storage, texture sampling or CPU access.
     */
-   if (!ctx->recording)
-      return;
-
-   struct pipe_fence_handle *fence = NULL;
-
-   if (!powervr_context_flush(ctx, &fence, 0)) {
-      mesa_loge("powervr: barrier flush failed; latching the error");
-      powervr_context_mark_sync_failed(ctx);
-      return;
-   }
-
-   if (!fence)
-      return;
-
-   if (!ctx->base.screen->fence_finish(ctx->base.screen, NULL, fence,
-                                      OS_TIMEOUT_INFINITE)) {
-      mesa_loge("powervr: barrier wait failed; latching the error");
+   if (powervr_context_flush(ctx, NULL, 0) &&
+       ((ctx->screen->async_gpu_barrier && ctx->timeline &&
+         flags == PIPE_BARRIER_FRAMEBUFFER && !ctx->barrier_needs_wait) ||
+        powervr_context_wait_idle(ctx, POWERVR_WAIT_BARRIER))) {
+      ctx->barrier_needs_wait = false;
+   } else {
+      mesa_loge("powervr: barrier completion unproven; latching the error");
       powervr_context_mark_sync_failed(ctx);
    }
-
-   ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
 }
 
 void powervr_state_init(struct pipe_context *pctx)

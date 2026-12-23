@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,7 @@
 #include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
+#include "powervr_disk_cache.h"
 #include "powervr_public.h"
 #include "powervr_resource.h"
 #include "powervr_screen.h"
@@ -403,6 +405,9 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_render_targets = 4;
    caps->max_viewports = 1;
 
+   /* Preserve the original gl_Position for XFB before lowering clip Z. */
+   caps->viewport_transform_lowered = true;
+
    /* Every attachment is addressed with its own extent and stride, so a
     * framebuffer may mix sizes. */
    caps->mixed_framebuffer_sizes = true;
@@ -528,10 +533,10 @@ powervr_writer_record_has_bo(const struct powervr_writer_record *record,
    return false;
 }
 
-struct powervr_writer_record *
+bool
 powervr_writer_record_create(struct powervr_screen *screen,
                              struct powervr_batch *batch,
-                             struct pipe_fence_handle *fence)
+                             struct powervr_writer_record **out)
 {
    struct powervr_writer_record *record;
    unsigned count = 0, i = 0;
@@ -541,13 +546,14 @@ powervr_writer_record_create(struct powervr_screen *screen,
          count++;
    }
 
+   *out = NULL;
    if (!count)
-      return NULL;
+      return true;
 
    record = CALLOC_VARIANT_LENGTH_STRUCT(
       powervr_writer_record, count * sizeof(record->bo[0]));
    if (!record)
-      return NULL;
+      return false;
 
    util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
       if (!ref->write)
@@ -557,9 +563,9 @@ powervr_writer_record_create(struct powervr_screen *screen,
       record->bo[i++] = ref->bo;
    }
    record->count = i;
-   screen->base.fence_reference(&screen->base, &record->fence, fence);
-
-   return record;
+   screen->base.fence_reference(&screen->base, &record->fence, batch->fence);
+   *out = record;
+   return true;
 }
 
 void
@@ -587,10 +593,9 @@ powervr_writer_record_insert(struct powervr_screen *screen,
  * writer is a valid publication; a failed wait keeps the record pinned.
  */
 static bool
-powervr_publish_wait(struct powervr_screen *screen,
-                     struct pipe_fence_handle *fence)
+powervr_publish_wait(struct pipe_fence_handle *fence)
 {
-   if (powervr_fence_wait(screen, fence, OS_TIMEOUT_INFINITE))
+   if (powervr_fence_wait(fence, OS_TIMEOUT_INFINITE, POWERVR_WAIT_PUBLISH))
       return true;
 
    mesa_loge("powervr: writer completion wait failed; keeping ownership");
@@ -607,7 +612,8 @@ powervr_writer_records_prune(struct powervr_screen *screen)
    simple_mtx_lock(&screen->writer_lock);
    list_for_each_entry_safe (struct powervr_writer_record, record,
                              &screen->writers, link) {
-      if (record->fence && !powervr_fence_wait(screen, record->fence, 0))
+      if (record->fence &&
+          !powervr_fence_wait(record->fence, 0, POWERVR_WAIT_WRITER_REAP))
          continue;
 
       list_del(&record->link);
@@ -634,25 +640,34 @@ powervr_publish_bo_writers(struct powervr_screen *screen,
    list_inithead(&done);
 
    /* Snapshot under the lock: a first-time export must not miss a write that
-    * was accepted just before it.
+    * was accepted just before it, or report a fence for unproven work.
     */
    simple_mtx_lock(&screen->writer_lock);
+   if (p_atomic_read(&screen->submit_unproven)) {
+      simple_mtx_unlock(&screen->writer_lock);
+      ok = false;
+      goto out;
+   }
    list_for_each_entry_safe (struct powervr_writer_record, record,
                              &screen->writers, link) {
       if (!powervr_writer_record_has_bo(record, bo))
          continue;
 
-      if (record->fence && powervr_fence_wait(screen, record->fence, 0)) {
+      if (record->fence &&
+          powervr_fence_wait(record->fence, 0, POWERVR_WAIT_PUBLISH)) {
          list_del(&record->link);
          list_addtail(&record->link, &done);
          continue;
       }
 
-      struct pipe_fence_handle *fence = NULL;
-
-      screen->base.fence_reference(&screen->base, &fence, record->fence);
-      if (fence)
-         util_dynarray_append(&fences, fence);
+      struct pipe_fence_handle **fence =
+         util_dynarray_grow(&fences, struct pipe_fence_handle *, 1);
+      if (!fence) {
+         ok = false;
+         break;
+      }
+      *fence = NULL;
+      screen->base.fence_reference(&screen->base, fence, record->fence);
    }
    simple_mtx_unlock(&screen->writer_lock);
 
@@ -661,18 +676,26 @@ powervr_publish_bo_writers(struct powervr_screen *screen,
       powervr_writer_record_destroy(screen, record);
    }
 
-   if (!fences.size)
+   if (!ok || !fences.size)
       goto out;
 
    /* A failed BO export is not an error by itself: the checked wait below is
     * the publication fallback.
     */
-   if (pvr_drm_bo_export(bo, &bo_fd))
+   const int export_ret = pvr_drm_bo_export(bo, &bo_fd);
+   if (export_ret) {
+      if (unlikely(screen->wait_stats))
+         mesa_logi("powervr: publish fallback: BO export failed (%d)", export_ret);
       bo_fd = -1;
+   }
 
    util_dynarray_foreach (&fences, struct pipe_fence_handle *, fence) {
       bool published = false;
-      int fence_fd = screen->base.fence_get_fd(&screen->base, *fence);
+      int fence_fd = bo_fd >= 0
+         ? screen->base.fence_get_fd(&screen->base, *fence) : -1;
+
+      if (bo_fd >= 0 && fence_fd < 0 && unlikely(screen->wait_stats))
+         mesa_logi("powervr: publish fallback: fence export failed (errno %d)", errno);
 
       if (bo_fd >= 0 && fence_fd >= 0) {
          struct dma_buf_import_sync_file import = {
@@ -682,13 +705,15 @@ powervr_publish_bo_writers(struct powervr_screen *screen,
 
          if (ioctl(bo_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import) == 0)
             published = true;
+         else if (unlikely(screen->wait_stats))
+            mesa_logi("powervr: publish fallback: fence import failed (errno %d)", errno);
       }
 
       if (fence_fd >= 0)
          close(fence_fd);
 
       if (!published)
-         ok = powervr_publish_wait(screen, *fence) && ok;
+         ok = powervr_publish_wait(*fence) && ok;
    }
 
 out:
@@ -713,7 +738,8 @@ powervr_writer_records_fini(struct powervr_screen *screen)
    list_for_each_entry_safe (struct powervr_writer_record, record,
                              &screen->writers, link) {
       if (record->fence &&
-          !powervr_fence_wait(screen, record->fence, OS_TIMEOUT_INFINITE)) {
+          !powervr_fence_wait(record->fence, OS_TIMEOUT_INFINITE,
+                              POWERVR_WAIT_IDLE)) {
          /* Cannot prove completion: retain the owners rather than free
           * memory the GPU may still write.
           */
@@ -769,7 +795,6 @@ powervr_resident_recover(struct powervr_context *ctx,
 
    /* (1) Reap signalled render and CDM owners without blocking. */
    powervr_context_reap_completed(ctx);
-   powervr_compute_ctx_reap(ctx);
 
    /* (2) Trim idle arena chunks and unreferenced long-lived pool blocks, then
     * this context's idle framebuffer states.
@@ -780,13 +805,12 @@ powervr_resident_recover(struct powervr_context *ctx,
    powervr_pool_trim(&screen->usc_pool);
    powervr_framebuffer_trim_idle(ctx);
 
-   /* (3) Above the line, wait only the oldest excess render: two accepted
-    * submissions may stay in flight. A real failure may wait one oldest
-    * owner even below the line, but only when something is actually pending.
+   /* (3) Keep at most two excess submissions of either kind in flight.
+    * A real allocation failure can wait for one owner below the line.
     */
-   const unsigned renders = powervr_context_submitted_count(ctx);
+   const unsigned submitted = powervr_context_submitted_count(ctx);
 
-   if ((over && renders > 2) || (alloc_failed && renders > 0)) {
+   if ((over && submitted > 2) || (alloc_failed && submitted > 0)) {
       simple_mtx_lock(&screen->arena_cache.lock);
       screen->arena_cache.pressure_wait_count++;
       simple_mtx_unlock(&screen->arena_cache.lock);
@@ -794,21 +818,11 @@ powervr_resident_recover(struct powervr_context *ctx,
       waited = powervr_context_wait_oldest(ctx);
       if (!waited)
          return false;
-   } else if (!renders && alloc_failed && ctx->compute.pending) {
-      simple_mtx_lock(&screen->arena_cache.lock);
-      screen->arena_cache.pressure_wait_count++;
-      simple_mtx_unlock(&screen->arena_cache.lock);
-
-      /* Only a known accepted CDM owner, never fictional free space. */
-      waited = powervr_compute_ctx_wait_oldest(ctx);
-      if (!waited)
-         return false;
    }
 
    /* (4) One more non-blocking reap/trim after the oldest retired. */
    if (waited) {
       powervr_context_reap_completed(ctx);
-      powervr_compute_ctx_reap(ctx);
       powervr_arena_trim(screen);
       powervr_pool_trim(&screen->general_pool);
       powervr_pool_trim(&screen->pds_pool);
@@ -823,15 +837,53 @@ static bool
 powervr_variant_key_equal(const void *a, const void *b)
 {
    return memcmp(a, b, sizeof(struct powervr_variant_key)) == 0;
-}static uint32_t
+}
+
+static uint32_t
 powervr_variant_key_hash(const void *key)
 {
    return _mesa_hash_data(key, sizeof(struct powervr_variant_key));
 }
 
-static void
+bool
+powervr_screen_programs_init(struct powervr_screen *screen)
+{
+   struct pvr_drm *drm = screen->drm;
+   const struct pvr_device_info *dev_info = pvr_drm_info(drm);
+   const struct nir_shader_compiler_options *nir_opts;
+   simple_mtx_init(&screen->program_lock, mtx_plain);
+   screen->programs = _mesa_hash_table_create(NULL,
+                                             powervr_variant_key_hash,
+                                             powervr_variant_key_equal);
+
+   screen->pco = pco_ctx_create(dev_info, pvr_drm_runtime(drm), screen);
+   if (!screen->pco)
+      return false;
+
+   pco_freeze_perf_options(screen->pco);
+   pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
+                        sizeof(pco_usclib_0_nir));
+
+   nir_opts = pco_nir_options();
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
+      screen->nir_opts[stage] = *nir_opts;
+      screen->nir_opts[stage].lower_uniforms_to_ubo = true;
+      screen->nir_opts[stage].instance_id_includes_base_index = false;
+   }
+   screen->base.nir_options[MESA_SHADER_VERTEX] =
+      &screen->nir_opts[MESA_SHADER_VERTEX];
+   screen->base.nir_options[MESA_SHADER_FRAGMENT] =
+      &screen->nir_opts[MESA_SHADER_FRAGMENT];
+   screen->base.nir_options[MESA_SHADER_COMPUTE] =
+      &screen->nir_opts[MESA_SHADER_COMPUTE];
+
+   return true;
+}
+
+void
 powervr_screen_programs_fini(struct powervr_screen *screen)
 {
+   powervr_disk_fini(screen);
    for (unsigned kind = 0; kind < POWERVR_PDS_TEMPLATE_KINDS; kind++) {
       for (unsigned shape = 0; shape < POWERVR_PDS_TEMPLATE_SHAPES; shape++)
          ralloc_free(screen->pds_templates[kind][shape]);
@@ -841,8 +893,8 @@ powervr_screen_programs_fini(struct powervr_screen *screen)
       hash_table_foreach (screen->programs, entry) {
          struct powervr_variant *variant = entry->data;
 
-         free((void *)entry->key);
-         powervr_program_destroy(variant);
+         _mesa_hash_table_remove(screen->programs, entry);
+         powervr_variant_unref(NULL, variant);
       }
 
       _mesa_hash_table_destroy(screen->programs, NULL);
@@ -861,9 +913,7 @@ powervr_screen_pools_fini(struct powervr_screen *screen)
    /* Writer records own BO references: release them before the DRM device. */
    powervr_writer_records_fini(screen);
 
-   if (screen->timeline_handle)
-      drmSyncobjDestroy(screen->drm_fd, screen->timeline_handle);
-   simple_mtx_destroy(&screen->timeline_lock);
+   powervr_sync_fini(screen);
 
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
@@ -907,7 +957,6 @@ struct pipe_screen *
 powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
                       struct renderonly *ro)
 {
-   const struct nir_shader_compiler_options *nir_opts;
    const struct pvr_device_info *dev_info;
    struct powervr_screen *screen;
    struct pvr_drm *drm;
@@ -984,42 +1033,13 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
 
    powervr_usc_cache_init(screen);
 
-   simple_mtx_init(&screen->timeline_lock, mtx_plain);
-   screen->async_chain_enabled =
-      debug_get_bool_option("POWERVR_ASYNC_CHAIN", true);
-   if (screen->async_chain_enabled &&
-       drmSyncobjCreate(fd, 0, &screen->timeline_handle)) {
-      screen->timeline_handle = 0;
-      screen->async_chain_enabled = false;
-   }
-
+   screen->attachment_zls =
+      debug_get_bool_option("POWERVR_ATTACHMENT_ZLS", false);
    simple_mtx_init(&screen->writer_lock, mtx_plain);
    list_inithead(&screen->writers);
 
-   simple_mtx_init(&screen->program_lock, mtx_plain);
-   screen->programs = _mesa_hash_table_create(NULL,
-                                             powervr_variant_key_hash,
-                                             powervr_variant_key_equal);
-
-   screen->pco = pco_ctx_create(dev_info, pvr_drm_runtime(drm), screen);
-   if (!screen->pco)
+   if (!powervr_screen_programs_init(screen) || !powervr_sync_init(screen))
       goto err_pools;
-
-   pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
-                        sizeof(pco_usclib_0_nir));
-
-   nir_opts = pco_nir_options();
-   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
-      screen->nir_opts[stage] = *nir_opts;
-      screen->nir_opts[stage].lower_uniforms_to_ubo = true;
-      screen->nir_opts[stage].instance_id_includes_base_index = false;
-   }
-   screen->base.nir_options[MESA_SHADER_VERTEX] =
-      &screen->nir_opts[MESA_SHADER_VERTEX];
-   screen->base.nir_options[MESA_SHADER_FRAGMENT] =
-      &screen->nir_opts[MESA_SHADER_FRAGMENT];
-   screen->base.nir_options[MESA_SHADER_COMPUTE] =
-      &screen->nir_opts[MESA_SHADER_COMPUTE];
 
    screen->base.destroy = powervr_screen_destroy;
    screen->base.get_name = powervr_screen_get_name;
@@ -1038,6 +1058,7 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
    u_init_pipe_screen_caps(&screen->base, 1);
    powervr_init_caps(screen);
    powervr_init_shader_caps(&screen->base);
+   powervr_disk_init(screen);
 
    return &screen->base;
 

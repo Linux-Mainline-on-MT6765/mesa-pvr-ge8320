@@ -38,6 +38,8 @@
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_compute.h"
+#include "powervr_disk_cache.h"
+#include "powervr_draw.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
@@ -52,7 +54,9 @@
 #include "powervr_xfb.h"
 #include "powervr_vs_pds.h"
 
+#include "pco/pco.h"
 #include "pco/pco_data.h"
+#include "pco/pvr_rogue_usc.h"
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
@@ -257,6 +261,214 @@ test_clear_color(void)
    color.ui[3] = 5;
    powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
    CHECK_EQ(packed[0], 0xc0300801);
+
+   color = (union pipe_color_union){ .ui = { 256, UINT32_MAX, 42, 0 } };
+   powervr_get_hw_clear_color(PIPE_FORMAT_R8G8B8A8_UINT, &color, packed);
+   CHECK_EQ(packed[0], 0x002affff);
+   color.ui[0] = 65536;
+   powervr_get_hw_clear_color(PIPE_FORMAT_R16G16B16A16_UINT, &color, packed);
+   CHECK_EQ(packed[0], 0xffffffff);
+   CHECK_EQ(packed[1], 42);
+
+   color = (union pipe_color_union){ .i = { -129, 128, -1, 0 } };
+   powervr_get_hw_clear_color(PIPE_FORMAT_R8G8B8A8_SINT, &color, packed);
+   CHECK_EQ(packed[0], 0x00ff7f80);
+   color.i[0] = -32769;
+   color.i[1] = 32768;
+   powervr_get_hw_clear_color(PIPE_FORMAT_R16G16B16A16_SINT, &color, packed);
+   CHECK_EQ(packed[0], 0x7fff8000);
+   CHECK_EQ(packed[1], 0x0000ffff);
+}
+
+static void
+test_integer_clear_shader(const struct pvr_device_info *info)
+{
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+   const struct pvr_clear_rt rt = {
+      .format = PIPE_FORMAT_R10G10B10A2_UINT,
+      .dwords = 1,
+      .colormask = 0xf,
+   };
+   const union pipe_color_union clamped = { .ui = { 11, 777, 1023, 3 } };
+   const union pipe_color_union requested = { .ui = { 11, 777, 1024, 4 } };
+   const union pipe_color_union zero = { 0 };
+   struct pvr_rogue_usc_binary ref = { 0 }, clear = { 0 }, black = { 0 };
+
+   CHECK(pvr_rogue_uscgen_color_clear(pco, &clamped, &rt, 1, &ref));
+   CHECK(pvr_rogue_uscgen_color_clear(pco, &zero, &rt, 1, &black));
+
+   /* The integer inputs have subnormal float bit patterns. The shader must
+    * keep their values under FTZ and clamp overflow before packing.
+    */
+   const unsigned fpstate = util_fpstate_get();
+   util_fpstate_set_denorms_to_zero(fpstate);
+   const bool ok = pvr_rogue_uscgen_color_clear(pco, &requested, &rt, 1, &clear);
+   util_fpstate_set(fpstate);
+   CHECK(ok);
+
+   if (ref.shader && clear.shader) {
+      CHECK_EQ(clear.code_size_B, ref.code_size_B);
+      if (clear.code_size_B == ref.code_size_B)
+         CHECK(!memcmp(clear.code, ref.code, ref.code_size_B));
+   }
+   if (ref.shader && black.shader)
+      CHECK(ref.code_size_B != black.code_size_B ||
+            memcmp(ref.code, black.code, ref.code_size_B));
+
+   ralloc_free(ref.shader);
+   ralloc_free(clear.shader);
+   ralloc_free(black.shader);
+   ralloc_free(pco);
+}
+
+static bool
+use_gallium_abi(nir_shader *nir, pco_data *data, void *unused)
+{
+   return true; /* These fixtures have no descriptors to lower. */
+}
+
+static void
+test_fragment_feedback(const struct pvr_device_info *info)
+{
+   enum { OPAQUE, DISCARD, A2C, SAMPLE_MASK, DEPTH, BLEND, MSAA, VK };
+   const struct {
+      unsigned kind;
+      uint32_t passtype;
+   } cases[] = {
+      { OPAQUE, ROGUE_TA_PASSTYPE_OPAQUE },
+      { DISCARD, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { A2C, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { SAMPLE_MASK, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { DEPTH, ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK },
+      { BLEND, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { MSAA, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { VK, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+   };
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      unsigned kind = cases[i].kind;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      pco_nir_options(),
+                                                      "PPP feedback %u", kind);
+      b.shader->info.internal = false;
+      nir_def *front = nir_load_front_face(&b, 1);
+      nir_def *alpha = nir_bcsel(&b, front, nir_imm_float(&b, 0.25),
+                                          nir_imm_float(&b, 0.75));
+      nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      color->data.location = FRAG_RESULT_DATA0;
+      if (kind == DISCARD)
+         nir_discard_if(&b, front);
+      if (kind == SAMPLE_MASK || kind == DEPTH) {
+         nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out,
+            kind == DEPTH ? glsl_float_type() : glsl_int_type(), "depth or mask");
+         var->data.location = kind == DEPTH ? FRAG_RESULT_DEPTH
+                                            : FRAG_RESULT_SAMPLE_MASK;
+         nir_store_var(&b, var, kind == DEPTH ? alpha : nir_b2i32(&b, front), 1);
+      }
+      nir_store_var(&b, color, nir_vec4(&b, alpha, alpha, alpha, alpha), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      const struct powervr_variant_key key = {
+         .fs_output_format = { PIPE_FORMAT_R8G8B8A8_UNORM },
+         .blend_rt = {{
+            .colormask = 0xf,
+            .blend_enable = kind == BLEND,
+            .rgb_func = PIPE_BLEND_ADD,
+            .alpha_func = PIPE_BLEND_ADD,
+            .rgb_src = PIPE_BLENDFACTOR_ONE,
+            .alpha_src = PIPE_BLENDFACTOR_ONE,
+            .rgb_dst = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+            .alpha_dst = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+         }},
+      };
+      data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
+      powervr_blend_options(&data.fs, &key);
+      const struct pco_lower_nir_opts opts = {
+         .is_vulkan = kind == VK,
+         .fs_1x_no_a2c = kind != A2C && kind != MSAA,
+         .lower_resources = kind == VK ? NULL : use_gallium_abi,
+      };
+      pco_preprocess_nir(pco, b.shader, &data);
+      CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
+      CHECK(pco_postprocess_nir(pco, b.shader, &data));
+
+      unsigned feedback = 0, vm = 0, a2c = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            vm += intr->intrinsic == nir_intrinsic_load_savmsk_vm_pco;
+            a2c += intr->intrinsic == nir_intrinsic_alpha_to_coverage;
+            if (intr->intrinsic == nir_intrinsic_isp_feedback_pco) {
+               CHECK(!nir_src_is_undef(intr->src[0]));
+               CHECK_EQ(!nir_src_is_undef(intr->src[1]), kind == DEPTH);
+               feedback++;
+            }
+         }
+      }
+      CHECK_EQ(feedback, kind != OPAQUE);
+      CHECK_EQ(!!vm, kind != OPAQUE);
+      CHECK_EQ(!!a2c, kind == A2C || kind == MSAA || kind == VK);
+      CHECK_EQ(data.fs.uses.fbfetch, kind == BLEND);
+      CHECK_EQ(data.fs.uses.discard, kind != OPAQUE);
+      CHECK_EQ(data.fs.uses.depth_feedback, kind == DEPTH);
+
+      const struct powervr_ppp_params params = {
+         .objtype = ROGUE_TA_OBJTYPE_TRIANGLE,
+         .fs_passtype = powervr_ppp_fs_passtype(&data.fs),
+         .vtxsize = 4,
+      };
+      uint32_t words[48];
+      struct ROGUE_TA_STATE_ISPA ispa;
+      powervr_ppp_pack_draw(words, &params);
+      ROGUE_TA_STATE_ISPA_unpack(&words[2], &ispa);
+      CHECK_EQ(ispa.objtype, ROGUE_TA_OBJTYPE_TRIANGLE);
+      CHECK_EQ(ispa.passtype, cases[i].passtype);
+      ralloc_free(b.shader);
+   }
+   ralloc_free(pco);
+}
+
+static void
+test_pixel_merge(void)
+{
+   const struct powervr_framebuffer_state fb = {
+      .nr_atts = 2,
+      .nr_present = 1,
+      .att[0].present = true,
+   };
+   struct powervr_variant variant = { 0 };
+   variant.key.blend_rt[1].blend_enable = true;
+   variant.fs_data.fs.blend_opts.rt[0].colormask = 0xf;
+   variant.fs_data.fs.blend_opts.rt[1].colormask = 0xf;
+   variant.fs_rt_mask = BITFIELD_MASK(2);
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* hole */
+
+   variant.key.blend_rt[0].blend_enable = true;
+   variant.fs_rt_mask = BITFIELD_BIT(1);
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* unwritten */
+
+   variant.fs_rt_mask = BITFIELD_BIT(0);
+   variant.fs_data.fs.blend_opts.rt[0].colormask = 0;
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* masked out */
+   variant.fs_data.fs.blend_opts.rt[0].colormask = 0xf;
+   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* live blend */
+
+   variant.key.blend_rt[0].blend_enable = false;
+   variant.key.logicop_enable = true;
+   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* live logic op */
+   variant.fs_rt_mask = 0;
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* colorless */
+
+   variant.key.logicop_enable = false;
+   variant.fs_data.fs.uses.fbfetch = true;
+   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* read-only */
 }
 
 static void
@@ -631,6 +843,68 @@ test_frag_stream(const struct pvr_device_info *info)
 }
 
 static void
+test_zls_plan(const struct pvr_device_info *info)
+{
+   const unsigned z = PIPE_CLEAR_DEPTH, s = PIPE_CLEAR_STENCIL;
+   struct pipe_depth_stencil_alpha_state dsa = {
+      .depth_writemask = true,
+      .stencil[0] = { .enabled = true, .writemask = 0xff },
+      .stencil[1] = { .enabled = true, .zfail_op = PIPE_STENCIL_OP_INCR },
+   };
+   struct powervr_zs_usage usage = powervr_zs_draw_usage(&dsa);
+   CHECK_EQ(usage.read, s);
+   CHECK_EQ(usage.write, 0);
+   dsa.depth_enabled = true;
+   dsa.stencil[1].writemask = 0x10;
+   usage = powervr_zs_draw_usage(&dsa);
+   CHECK_EQ(usage.read, z | s);
+   CHECK_EQ(usage.write, z | s);
+
+   const struct {
+      unsigned present, read, write, load, store;
+      bool drawn, eligible;
+   } cases[] = {
+      { 0,     z | s, z | s, 0,     0,     true,  true },
+      { z,     0,     0,     0,     0,     true,  true },
+      { z,     z,     0,     z,     0,     true,  true },
+      { z,     0,     z,     z,     z,     true,  true },
+      { s,     s,     0,     s,     0,     true,  true },
+      { s,     0,     s,     s,     s,     true,  true },
+      { z,     0,     0,     z,     z,     true,  false },
+      { z | s, z,     s,     z | s, z | s, true,  false },
+      { z | s, 0,     0,     0,     0,     false, false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct powervr_frag_params params = {
+         .zls = {
+            .present = true,
+            .has_depth = cases[i].present & z,
+            .has_stencil = cases[i].present & s,
+            .x_extent = 3,
+            .y_extent = 4,
+            .zload_addr = PVR_DEV_ADDR(0x8000),
+            .sload_addr = PVR_DEV_ADDR(0x8000),
+         },
+      };
+      usage = (struct powervr_zs_usage){ cases[i].read, cases[i].write };
+      powervr_zls_plan(&params.zls, usage, cases[i].drawn, cases[i].eligible);
+      alignas(8) uint8_t stream[POWERVR_FRAG_STREAM_SIZE];
+      CHECK_EQ(powervr_vdm_pack_frag_stream(stream, &params, info), sizeof(stream));
+      struct ROGUE_CR_ISP_ZLSCTL ctl;
+      ROGUE_CR_ISP_ZLSCTL_unpack(stream + 32, &ctl);
+      CHECK_EQ(ctl.zloaden, !!(cases[i].load & z));
+      CHECK_EQ(ctl.sloaden, !!(cases[i].load & s));
+      CHECK_EQ(ctl.zstoreen, !!(cases[i].store & z));
+      CHECK_EQ(ctl.sstoreen, !!(cases[i].store & s));
+      CHECK_EQ(ctl.forcezload, !!cases[i].load);
+      CHECK_EQ(ctl.forcezstore, !!cases[i].store);
+      CHECK_EQ(ctl.zlsextent_x_z, 3);
+      CHECK_EQ(ctl.zlsextent_y_z, 4);
+   }
+}
+
+static void
 test_vs_limits(const struct pvr_device_info *info)
 {
    uint32_t cam_size, max_instances;
@@ -799,6 +1073,31 @@ test_layout(void)
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 1, 1), 12);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 2, 0), 32);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 0, 2), 16);
+
+   /* 3x7 -> 1x3 -> 1x1: keep the original padded footprints but use
+    * consecutive texels on the live axis. Verify both copy directions.
+    */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 1,
+                             2, true, 4096, 1));
+   CHECK_EQ(layout.level[1].offset, 128);
+   CHECK_EQ(layout.level[2].offset, 160);
+   CHECK_EQ(layout.total_size, 168);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 0, 2), 136);
+   const uint8_t rows[3][4] = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 } };
+   uint8_t texels[168] = { 0 }, readback[3][4];
+   powervr_layout_copy_in(&layout, texels, 1, 0, 0, 0, 0, 1, 3, 1,
+                          rows, sizeof(rows[0]), sizeof(rows));
+   CHECK(!memcmp(texels + 128, rows, sizeof(rows)));
+   CHECK_EQ(texels[144], 0);
+   powervr_layout_copy_out(&layout, texels, 1, 0, 0, 0, 0, 1, 3, 1,
+                           readback, sizeof(readback[0]), sizeof(readback));
+   CHECK(!memcmp(readback, rows, sizeof(rows)));
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 3, 1, 1,
+                             2, true, 4096, 1));
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 2, 0), 136);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 2,
+                             2, true, 4096, 1));
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 0, 2), 144);
 
    /* A cube face holds a full chain and faces are page aligned. */
    CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6,
@@ -1489,37 +1788,14 @@ test_dirty_groups(void)
 {
    struct powervr_context ctx = { 0 };
 
-   CHECK_EQ(ctx.dirty, 0);
-
-   powervr_dirty_shader_changed(&ctx);
-   CHECK((POWERVR_DIRTY_SHADER_FANOUT & ~ctx.dirty) == 0);
-   CHECK(ctx.dirty & POWERVR_DIRTY_VS_KEY);
-   CHECK(ctx.dirty & POWERVR_DIRTY_FS_KEY);
-   CHECK(ctx.dirty & POWERVR_DIRTY_FS_META);
-
-   /* Re-binding vertex buffers alone only repatches addresses: the variant
-    * inputs are unchanged.
-    */
-   ctx.dirty = 0;
-   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VERTEX_FETCH);
-   CHECK((ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK) == 0);
-
-   /* A variant input does invalidate the fast path. */
-   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VS_KEY);
-   CHECK(ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK);
-
-   /* A complete draw commits every group; a failure rolls all of them back
-    * because a partial emission cannot prove what was consumed.
-    */
-   powervr_dirty_commit(&ctx);
-   CHECK_EQ(ctx.dirty, 0);
-   powervr_dirty_rollback(&ctx);
-   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
-
-   /* A new batch starts from the full mask. */
-   powervr_dirty_commit(&ctx);
+   powervr_dirty_descriptor(&ctx, MESA_SHADER_COMPUTE);
+   CHECK_EQ(ctx.draw_dirty, 0);
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VFETCH);
+   CHECK_EQ(ctx.draw_dirty, POWERVR_DIRTY_VFETCH);
+   powervr_dirty_descriptor(&ctx, MESA_SHADER_FRAGMENT);
+   CHECK_EQ(ctx.draw_dirty, POWERVR_DIRTY_VFETCH | POWERVR_DIRTY_FS_DESC);
    powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
-   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
+   CHECK_EQ(ctx.draw_dirty, BITFIELD_MASK(7));
 }
 
 /* External backing uses the real row pitch and storage rows; the layout is
@@ -1573,44 +1849,87 @@ test_layout_external_pitch(void)
                               0, true, 0, 1));
 }
 
-/* READ and WRITE are independent DMA-BUF sync directions. */
 static void
-test_copy_zs_row(void)
+test_blit_zs(void)
 {
    const enum pipe_format formats[] = {
       PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
+      PIPE_FORMAT_Z16_UNORM,
    };
    const unsigned masks[] = { PIPE_MASK_Z, PIPE_MASK_S, PIPE_MASK_ZS };
-   uint8_t src[2 * 4 * 8], dst[2 * 8];
-
-   for (unsigned i = 0; i < sizeof(src); i++)
-      src[i] = i;
+   static uint8_t src[96 * 64 * 8 * 4], dst[4096 * 16], expect[sizeof(dst)];
 
    for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
-      const unsigned bs = f ? 8 : 4;
+      const unsigned bs = util_format_get_blocksize(formats[f]);
       const unsigned stencil = f ? 4 : 3;
       for (unsigned samples = 1; samples <= 4; samples *= 2) {
+         const bool mip = samples == 1;
+         const int width = mip ? 3 : 67, height = mip ? 3 : 35;
+         struct powervr_resource s = { .base = {
+            .target = mip ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D,
+            .format = formats[f], .width0 = mip ? 6 : width,
+            .height0 = mip ? 6 : height, .depth0 = 1, .array_size = mip ? 2 : 1,
+            .last_level = mip,
+         } };
+         struct powervr_resource d = { .base = s.base };
+         CHECK(powervr_layout_init(&s.layout, formats[f], s.base.width0,
+                 s.base.height0, 1, s.base.array_size, mip, mip, 64, samples));
+         CHECK(powervr_layout_init(&d.layout, formats[f], d.base.width0,
+                 d.base.height0, 1, d.base.array_size, mip, mip, 64, 1));
+         if (!mip) {
+            CHECK(powervr_layout_set_linear_2d_pitch(&s.layout, 96 * bs, 64));
+            CHECK(powervr_layout_set_linear_2d_pitch(&d.layout, 96 * bs, 64));
+         }
+         CHECK(s.layout.total_size <= sizeof(src) && d.layout.total_size <= sizeof(dst));
+         const int dst_width = mip ? 2 : width;
+         struct pipe_blit_info info = {
+            .src = { &s.base, mip, { .x = width, .y = height, .z = mip,
+                     .width = -width, .height = -height, .depth = 1 }, formats[f] },
+            .dst = { &d.base, mip, { .z = mip, .width = dst_width,
+                     .height = height, .depth = 1 }, formats[f] },
+            .scissor_enable = true, .scissor = {1, 1, width + 1, height + 1},
+         };
+         /* Distinct bytes for sample zero and all other samples/padding.
+          * In ZLS storage pixel (x,y) starts at (x,2y) for 2x and
+          * (2x,2y) for 4x, including across padded tile boundaries.
+          */
+         memset(src, 0xd7, sizeof(src));
+         for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+               const uint64_t in = mip ? powervr_layout_element_offset(&s.layout,
+                                           1, 1, 0, x, y)
+                                       : (2 * y * 96 + x) * (samples / 2) * bs;
+               memset(src + in, 1 + (x + width * y) % 191, bs);
+            }
+         }
          for (unsigned m = 0; m < ARRAY_SIZE(masks); m++) {
             memset(dst, 0xee, sizeof(dst));
-            CHECK(powervr_copy_zs_row(formats[f], masks[m], samples, 2,
-                                      dst, src));
-            for (unsigned i = 0; i < sizeof(dst); i++) {
-               const unsigned byte = i % bs;
-               const bool copy = i < 2 * bs &&
-                  (masks[m] == PIPE_MASK_ZS ||
-                   (masks[m] == PIPE_MASK_Z && byte < stencil) ||
-                   (masks[m] == PIPE_MASK_S && byte == stencil));
-               CHECK_EQ(dst[i], copy ? src[i / bs * samples * bs + byte] : 0xee);
+            memset(expect, 0xee, sizeof(expect));
+            info.mask = masks[m];
+            if (f == 2 && m != 0) {
+               CHECK(!powervr_blit_cpu_copy(&info, dst, src));
+               continue;
             }
+            for (int y = 1; y < height; y++) {
+               for (int x = 1; x < dst_width; x++) {
+                  const uint64_t out = powervr_layout_element_offset(&d.layout,
+                                            mip, mip, 0, x, y);
+                  const int sx = width - 1 - ((2 * x + 1) * width / (2 * dst_width));
+                  const uint8_t value = 1 + (sx + width * (height - 1 - y)) % 191;
+                  for (unsigned b = 0; b < bs; b++) {
+                     if (m == 2 || (m == 0 && b < stencil) || (m == 1 && b == stencil))
+                        expect[out + b] = value;
+                  }
+               }
+            }
+            CHECK(powervr_blit_cpu_copy(&info, dst, src));
+            CHECK(!memcmp(dst, expect, sizeof(dst)));
          }
       }
    }
-
-   CHECK(!powervr_copy_zs_row(PIPE_FORMAT_Z16_UNORM, PIPE_MASK_S, 1, 2,
-                               dst, src));
-   CHECK(!powervr_copy_zs_row(formats[0], PIPE_MASK_RGBA, 1, 2, dst, src));
 }
 
+/* READ and WRITE are independent DMA-BUF sync directions. */
 static void
 test_transfer_sync_flags(void)
 {
@@ -2289,6 +2608,9 @@ int main(void)
    test_rt_geometry(&info);
    test_pbe(&info);
    test_clear_color();
+   test_integer_clear_shader(&info);
+   test_fragment_feedback(&info);
+   test_pixel_merge();
    test_ppp_depth_feedback();
    test_ppp_depth_bias();
    test_ppp_terminate();
@@ -2296,12 +2618,13 @@ int main(void)
    test_geom_stream(&info);
    test_index_list();
    test_frag_stream(&info);
+   test_zls_plan(&info);
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
    test_image_records(&info);
    test_layout_external_pitch();
-   test_copy_zs_row();
+   test_blit_zs();
    test_transfer_sync_flags();
    test_xfb_counts();
    test_bg_load_plan();

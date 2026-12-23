@@ -21,7 +21,7 @@ struct powervr_ppp_stream_out {
    bool sync;
    /* Bytes. */
    uint32_t pds_data_size;
-   /* Dwords. */
+   /* Bytes. */
    uint32_t pds_temp_size;
    /* Heap-relative PDS data address. */
    uint32_t pds_data_addr;
@@ -132,6 +132,10 @@ struct powervr_ppp_params {
 uint32_t powervr_ppp_pack_draw(uint32_t *dst,
                                const struct powervr_ppp_params *params);
 
+#define POWERVR_PPP_XFB_INIT_WORDS 4
+void powervr_ppp_pack_xfb_init(uint32_t *dst,
+                               const struct powervr_ppp_stream_out *so);
+
 /* Pack the ISP state of an explicit clear draw: pretransformed vertices
  * with a fragment program only for color clears. Depth and stencil use
  * dcmpmode, dwritedisable, sref, scmpmode, the stencil ops and masks.
@@ -141,6 +145,10 @@ uint32_t powervr_ppp_pack_clear(uint32_t *dst,
 
 /* Map a Gallium primitive to the ISP object type. */
 uint32_t powervr_ppp_primitive_objtype(enum mesa_prim prim);
+
+/* Match the ISP pass type to the fragment shader's feedback protocol. */
+struct _pco_fs_data;
+uint32_t powervr_ppp_fs_passtype(const struct _pco_fs_data *fs);
 
 /* Three-word PPP terminate record: header + terminate0 + terminate1. */
 uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t tx, uint32_t ty);
