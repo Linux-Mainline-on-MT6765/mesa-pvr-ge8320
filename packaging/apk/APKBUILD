@@ -117,8 +117,12 @@ build() {
 		-Dvalgrind=disabled \
 		-Dlibunwind=disabled \
 		-Dbuild-tests=false \
-		-Dbuildtype=debugoptimized \
-		-Db_ndebug=false
+		-Dbuildtype=release \
+		-Db_ndebug=true \
+		-Db_lto=true \
+		-Db_lto_mode=thin \
+		-Dc_args=-mcpu=cortex-a53 \
+		-Dcpp_args=-mcpu=cortex-a53
 
 	ninja -C "$srcdir/build"
 }
