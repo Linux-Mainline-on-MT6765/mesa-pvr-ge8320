@@ -50,6 +50,11 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
    last_reason = reason;
    return !deny_order;
 }
+bool powervr_context_orphan_buffer(struct powervr_context *ctx,
+                                   struct powervr_resource *res)
+{
+   return false;
+}
 enum pipe_reset_status powervr_context_reset_status(struct powervr_context *ctx)
 {
    return failed ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;

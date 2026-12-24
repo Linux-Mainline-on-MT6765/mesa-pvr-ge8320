@@ -232,6 +232,14 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
                              bool dontblock,
                              enum powervr_wait_reason reason);
 
+/* Replace a busy private buffer's backing BO/VMA and defer destruction of the
+ * old backing until the last submitted batch referencing it completes.
+ * Returns true if the caller may write res->bo without waiting.
+ */
+struct powervr_resource;
+bool powervr_context_orphan_buffer(struct powervr_context *ctx,
+                                   struct powervr_resource *res);
+
 /* Latch an unrecoverable sync/publication failure on this context. */
 void powervr_context_mark_sync_failed(struct powervr_context *ctx);
 

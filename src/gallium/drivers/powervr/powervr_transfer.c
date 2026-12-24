@@ -434,8 +434,26 @@ powervr_transfer_create(struct pipe_context *pctx,
       !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
       !res->scanout && res->bo && !pvr_drm_bo_is_shared(res->bo);
 
+   /* Orphan busy private buffers on whole-resource discard or full overwrite
+    * so streaming VBO/UBO/IBO writes do not stall on prior GPU batches.
+    */
+   const bool full_overwrite = is_buffer && box->x == 0 &&
+      (unsigned)box->width == pres->width0 &&
+      !(usage & PIPE_MAP_FLUSH_EXPLICIT);
+   const bool can_orphan = is_buffer && ctx->timeline &&
+      (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
+      !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DIRECTLY)) &&
+      ((usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) || full_overwrite) &&
+      !(pres->flags & special_storage) &&
+      !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                      PIPE_BIND_STREAM_OUTPUT)) &&
+      !res->scanout && !res->cpu_offset && res->bo &&
+      !pvr_drm_bo_is_shared(res->bo);
+
    /* UNSYNCHRONIZED skips ordering, not cache maintenance. */
-   if (!defer && !(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+   if (can_orphan && powervr_context_orphan_buffer(ctx, res)) {
+      ordered = true;
+   } else if (!defer && !(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       const bool cpu_write = !!(usage & PIPE_MAP_WRITE);
 
       const enum powervr_wait_reason reason = ctx->indirect_draw_readback

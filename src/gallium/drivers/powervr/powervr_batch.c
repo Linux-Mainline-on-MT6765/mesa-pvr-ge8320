@@ -188,6 +188,7 @@ powervr_batch_refs_init(struct powervr_batch *batch)
 
    util_dynarray_init(&batch->resources, NULL);
    util_dynarray_init(&batch->bos, NULL);
+   util_dynarray_init(&batch->retired_bos, NULL);
 }
 
 void
@@ -202,6 +203,16 @@ powervr_batch_refs_fini(struct powervr_batch *batch)
    util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref)
       pvr_drm_bo_unref(ref->bo);
    util_dynarray_fini(&batch->bos);
+
+   util_dynarray_foreach (&batch->retired_bos, struct powervr_retired_bo, r) {
+      if (r->vma) {
+         pvr_drm_vma_unmap(r->vma);
+         pvr_drm_vma_free(r->vma);
+      }
+      if (r->bo)
+         pvr_drm_bo_unref(r->bo);
+   }
+   util_dynarray_fini(&batch->retired_bos);
 
    _mesa_hash_table_destroy(batch->resource_set.table, NULL);
    _mesa_hash_table_destroy(batch->bo_set.table, NULL);

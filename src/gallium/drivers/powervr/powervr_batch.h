@@ -37,6 +37,11 @@ struct powervr_batch_bo_ref {
    bool write;
 };
 
+struct powervr_retired_bo {
+   struct pvr_drm_bo *bo;
+   struct pvr_drm_vma *vma;
+};
+
 #define POWERVR_BATCH_INLINE_REFS 8
 
 /* Fast dedup for the ordered reference lists: last hit, a small inline array,
@@ -139,6 +144,8 @@ struct powervr_batch {
    struct util_dynarray variants;
    /* Backing BOs for hazard tracking. */
    struct util_dynarray bos;
+   /* Orphaned buffer backings (BO + VMA) kept alive until batch completion. */
+   struct util_dynarray retired_bos;
 
    /* Dedup state for resources/bos, indexed like their ordered arrays. */
    struct powervr_batch_ref_set resource_set;

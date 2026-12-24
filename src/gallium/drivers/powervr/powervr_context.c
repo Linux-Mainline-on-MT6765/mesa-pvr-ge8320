@@ -15,7 +15,10 @@
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
+#include "drm-uapi/pvr_drm.h"
+#include "util/u_dynarray.h"
 #include "util/u_inlines.h"
+#include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_upload_mgr.h"
 
@@ -471,6 +474,83 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
     */
    return powervr_context_wait_through(ctx, last, dontblock, reason) &&
           powervr_wait_unpublished(ctx->screen, bo, cpu_write, dontblock);
+}
+
+bool powervr_context_orphan_buffer(struct powervr_context *ctx,
+                                   struct powervr_resource *res)
+{
+   struct powervr_screen *screen = ctx->screen;
+   struct pvr_drm_heap *heap;
+   struct pvr_drm_bo *new_bo = NULL;
+   struct pvr_drm_vma *new_vma = NULL;
+   struct powervr_retired_bo *retired;
+   struct powervr_batch *last = NULL;
+   pvr_dev_addr_t new_addr;
+   uint32_t page_size;
+
+   if (!ctx->timeline || ctx->num_pending_waits || screen->num_unpublished ||
+       !res->bo || !res->vma || res->cpu_offset || res->scanout ||
+       pvr_drm_bo_is_shared(res->bo) ||
+       powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+      return false;
+
+   /* Flush a conflicting recording batch asynchronously so the old BO lives
+    * on a submitted batch with a completion fence before we swap it out.
+    */
+   if (ctx->recording &&
+       powervr_batch_accesses_bo(ctx->recording, res->bo, true)) {
+      if (!powervr_context_flush(ctx, NULL, 0))
+         return false;
+      if (pvr_drm_bo_is_shared(res->bo))
+         return false;
+   }
+
+   list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link) {
+      if (powervr_batch_accesses_bo(batch, res->bo, true))
+         last = batch;
+   }
+
+   /* Already idle on the GPU: reuse in place without allocating. */
+   if (!last)
+      return true;
+
+   heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
+   page_size = pvr_drm_heap_page_size(heap);
+
+   if (pvr_drm_bo_create(screen->drm, res->size, page_size,
+                         DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, &new_bo))
+      return false;
+
+   if (pvr_drm_vma_alloc(heap, ALIGN_POT(res->size, page_size),
+                         page_size, &new_vma))
+      goto err_bo;
+
+   if (pvr_drm_vma_map(new_vma, new_bo, 0, res->size, &new_addr))
+      goto err_vma;
+
+   retired = util_dynarray_grow(&last->retired_bos,
+                                struct powervr_retired_bo, 1);
+   if (!retired)
+      goto err_unmap;
+
+   *retired = (struct powervr_retired_bo){
+      .bo = res->bo,
+      .vma = res->vma,
+   };
+
+   res->bo = new_bo;
+   res->vma = new_vma;
+   res->dev_addr = new_addr;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+   return true;
+
+err_unmap:
+   pvr_drm_vma_unmap(new_vma);
+err_vma:
+   pvr_drm_vma_free(new_vma);
+err_bo:
+   pvr_drm_bo_unref(new_bo);
+   return false;
 }
 
 /* Destroy submitted batches whose completion fence is already signalled. A
