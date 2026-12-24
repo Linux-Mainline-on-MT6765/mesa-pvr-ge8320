@@ -864,7 +864,10 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
     * setting, including zero (proactive pressure off), overrides the
     * default; a negative value is invalid and keeps it.
     */
-   screen->resident_waterline_B = 128ULL * 1024 * 1024;
+   /* Keep enough headroom for apps like SuperTuxKart and Firefox WebRender
+    * without constantly trimming idle HWRT datasets, arena chunks and pools.
+    */
+   screen->resident_waterline_B = 512ULL * 1024 * 1024;
    {
       const int64_t mib =
          debug_get_num_option("POWERVR_RESIDENT_WATERLINE_MIB", -1);
