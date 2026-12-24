@@ -118,6 +118,7 @@ build() {
 		-Dlibunwind=disabled \
 		-Dbuild-tests=false \
 		-Dbuildtype=release \
+		-Doptimization=2 \
 		-Db_ndebug=true \
 		-Db_lto=true \
 		-Db_lto_mode=thin \
