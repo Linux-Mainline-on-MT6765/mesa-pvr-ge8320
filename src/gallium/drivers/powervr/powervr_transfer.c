@@ -222,6 +222,19 @@ powervr_transfer_cache_fini(struct powervr_context *ctx)
       powervr_evict_idle_map(&ctx->idle_maps[i]);
 }
 
+void
+powervr_transfer_cache_evict_bo(struct powervr_context *ctx,
+                                struct pvr_drm_bo *bo)
+{
+   if (!bo)
+      return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+      if (ctx->idle_maps[i].bo == bo)
+         powervr_evict_idle_map(&ctx->idle_maps[i]);
+   }
+}
+
 static void
 powervr_cpu_cache_idle(struct powervr_context *ctx,
                         struct powervr_cpu_access *cpu)

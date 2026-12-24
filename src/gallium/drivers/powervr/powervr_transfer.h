@@ -15,9 +15,11 @@ struct pipe_blit_info;
 struct pipe_context;
 
 struct powervr_context;
+struct pvr_drm_bo;
 
 void powervr_transfer_init(struct pipe_context *pctx);
 void powervr_transfer_cache_fini(struct powervr_context *ctx);
+void powervr_transfer_cache_evict_bo(struct powervr_context *ctx, struct pvr_drm_bo *bo);
 
 /* DMA-BUF sync directions requested by a Gallium map usage: READ and WRITE
  * are independent bits.

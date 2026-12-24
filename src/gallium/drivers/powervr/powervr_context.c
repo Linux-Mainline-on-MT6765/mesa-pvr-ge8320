@@ -537,6 +537,7 @@ bool powervr_context_orphan_buffer(struct powervr_context *ctx,
       .bo = res->bo,
       .vma = res->vma,
    };
+   powervr_transfer_cache_evict_bo(ctx, res->bo);
 
    res->bo = new_bo;
    res->vma = new_vma;
