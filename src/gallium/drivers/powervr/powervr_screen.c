@@ -38,6 +38,7 @@
 
 #include "powervr_batch.h"
 #include "powervr_context.h"
+#include "powervr_transfer.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
@@ -639,6 +640,7 @@ powervr_reap_trim_idle(struct powervr_context *ctx)
    powervr_pool_trim(&ctx->screen->pds_pool);
    powervr_pool_trim(&ctx->screen->usc_pool);
    powervr_dataset_trim_idle(ctx);
+   powervr_transfer_cache_fini(ctx);
 }
 
 bool

@@ -109,7 +109,7 @@ struct powervr_context {
       struct pvr_drm_bo *bo;
       void *map;
       int fd;
-   } idle_maps[4];
+   } idle_maps[32];
    unsigned idle_map_next;
 
    struct powervr_shader_state *vs;

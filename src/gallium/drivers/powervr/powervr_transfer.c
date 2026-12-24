@@ -447,13 +447,14 @@ powervr_transfer_create(struct pipe_context *pctx,
       ordered = true;
    }
 
-   /* Keep at most four idle native buffer maps of 1 MiB or less. Special
-    * transfers use no context-local cache (THREAD_SAFE can be concurrent).
-    * Neither the wait above nor the sync epoch below is cached.
+   /* Keep idle native maps of 1 MiB or less for buffers and direct textures.
+    * Special transfers use no context-local cache (THREAD_SAFE can be
+    * concurrent). Neither the wait above nor the sync epoch below is cached.
     */
    const unsigned cache_flags = staged_write_flags | PIPE_MAP_DIRECTLY |
       PIPE_MAP_UNSYNCHRONIZED;
-   const bool cacheable = is_buffer && (usage & PIPE_MAP_WRITE) &&
+   const bool cacheable = (is_buffer || !res->layout.twiddled) &&
+      (usage & PIPE_MAP_WRITE) &&
       !(usage & (~cache_flags | PIPE_MAP_ONCE)) && res->size <= 1024 * 1024 &&
       !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
       res->bo && !pvr_drm_bo_is_shared(res->bo);
@@ -896,14 +897,23 @@ powervr_texture_subdata(struct pipe_context *pctx,
          ordered = false;
 
       if (ordered) {
+         const unsigned special_storage = PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+            PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER;
+         const bool cacheable = res->size <= 1024 * 1024 &&
+            !(pres->flags & special_storage) &&
+            !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+            res->bo && !pvr_drm_bo_is_shared(res->bo);
          struct powervr_cpu_access cpu;
 
-         if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true, false)) {
+         if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true,
+                               cacheable)) {
             if (powervr_source_aliases_bo(src, last, cpu.map,
                                           res->cpu_offset,
                                           layout->total_size)) {
                /* Staging snapshots the source before any destination write. */
-               powervr_cpu_end(&cpu);
+               if (powervr_cpu_end(&cpu) && cpu.cacheable &&
+                   powervr_context_reset_status(ctx) == PIPE_NO_RESET)
+                  powervr_cpu_cache_idle(ctx, &cpu);
                powervr_cpu_fini(&cpu);
             } else {
                powervr_layout_copy_in(layout,
@@ -926,6 +936,9 @@ powervr_texture_subdata(struct pipe_context *pctx,
                if (!powervr_cpu_end(&cpu)) {
                   mesa_loge("powervr: direct subdata end-of-access failed");
                   powervr_context_mark_sync_failed(ctx);
+               } else if (cpu.cacheable &&
+                          powervr_context_reset_status(ctx) == PIPE_NO_RESET) {
+                  powervr_cpu_cache_idle(ctx, &cpu);
                }
                powervr_cpu_fini(&cpu);
                return;
