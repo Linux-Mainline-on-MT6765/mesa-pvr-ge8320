@@ -75,7 +75,9 @@ typedef bool (*pco_lower_resources_cb)(nir_shader *nir,
 struct pco_lower_nir_opts {
    /* Whether the input NIR follows Vulkan semantics for nir_opt_access. */
    bool is_vulkan;
-   /* The Gallium variant is keyed for 1x rasterization and A2C disabled. */
+   /* 1x rasterization with bit 0 of the sample mask set and A2C disabled,
+    * guaranteed for every use of the shader.
+    */
    bool fs_1x_no_a2c;
    /* Resource ABI lowerer. When NULL, the Vulkan lowerer is used if
     * is_vulkan is set, otherwise resources are left to the caller. */

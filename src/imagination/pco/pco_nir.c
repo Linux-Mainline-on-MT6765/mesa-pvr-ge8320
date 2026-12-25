@@ -1202,7 +1202,7 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
             opts->fixup_data);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      const bool fs_1x_no_a2c = gallium && opts->fs_1x_no_a2c;
+      const bool fs_1x_no_a2c = opts->fs_1x_no_a2c;
       if (!internal)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, fs_1x_no_a2c);
 
