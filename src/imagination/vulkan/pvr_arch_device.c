@@ -46,6 +46,10 @@
 #include "util/os_misc.h"
 #include "util/u_debug.h"
 
+#ifdef HAVE_LIBDRM
+#include "vk_drm_syncobj.h"
+#endif
+
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
 #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
 #define PVR_GLOBAL_FREE_LIST_GROW_SIZE (1U * 1024U * 1024U)
@@ -891,6 +895,13 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_finish_tile_buffer_state;
 
+#ifdef HAVE_LIBDRM
+   /* Let WSI forward the present semaphores directly to the image fences. An
+    * empty queue submit would first wait on the CPU for all previous jobs.
+    */
+   if (vk_sync_type_is_drm_syncobj(device->ws->sync_types[0]))
+      device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+#endif
 
    pvr_device_init_default_sampler_state(device);
 
