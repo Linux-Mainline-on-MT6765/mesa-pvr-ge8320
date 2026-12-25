@@ -1015,7 +1015,9 @@ clamp_gallium_frag_depth(nir_builder *b, nir_intrinsic_instr *intr,
 /* Run after blend lowering (which can introduce destination reads), but
  * before synthetic sample-mask discards obscure real coverage changes.
  */
-static bool can_skip_isp_feedback(nir_shader *nir, const pco_fs_data *fs)
+static bool can_skip_isp_feedback(nir_shader *nir,
+                                  const pco_fs_data *fs,
+                                  bool allow_blend)
 {
    if (nir->info.writes_memory || nir->info.fs.early_fragment_tests ||
        fs->z_replicate != ~0u || fs->uses.depth_clamp ||
@@ -1035,8 +1037,16 @@ static bool can_skip_isp_feedback(nir_shader *nir, const pco_fs_data *fs)
             case nir_intrinsic_demote_samples:
             case nir_intrinsic_terminate:
             case nir_intrinsic_terminate_if:
-            case nir_intrinsic_load_output:
                return false;
+            case nir_intrinsic_load_output:
+               /* Blending gets the translucent pass type through
+                * uses.fbfetch. On-chip input attachment reads aren't flagged
+                * as fb fetch, so they would wrongly become opaque.
+                */
+               if (!allow_blend ||
+                   !nir_intrinsic_io_semantics(intr).fb_fetch_output)
+                  return false;
+               break;
             case nir_intrinsic_store_output: {
                unsigned loc = nir_intrinsic_io_semantics(intr).location;
                if (loc == FRAG_RESULT_DEPTH || loc == FRAG_RESULT_SAMPLE_MASK)
@@ -1215,12 +1225,12 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
 
-      /* Without a coverage change, the opaque ISP tag already carries the
+      /* Without a coverage change, the ISP tag already carries the
        * raster coverage. Keep the shader's own helper/derivative handling;
        * only the synthetic sample check and ISP feedback are unnecessary.
        */
       const bool isp_feedback = !internal &&
-         !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs));
+         !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs, opts->is_vulkan));
       if (isp_feedback)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       if (gallium)
