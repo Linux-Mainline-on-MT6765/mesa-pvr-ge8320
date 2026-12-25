@@ -272,6 +272,17 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer,
       pvr_bo_suballoc_free(suballoc_bo);
    }
 
+   for (unsigned s = 0; s < PVR_STAGE_ALLOCATION_COUNT; s++) {
+      pvr_bo_free(cmd_buffer->device, cmd_buffer->spill[s].bo);
+      cmd_buffer->spill[s] = (struct pvr_cmd_buffer_spill_scratch){ 0 };
+      pvr_bo_free(cmd_buffer->device, cmd_buffer->scratch[s].bo);
+      cmd_buffer->scratch[s] = (struct pvr_cmd_buffer_spill_scratch){ 0 };
+   }
+
+   util_dynarray_foreach (&cmd_buffer->retired_bos, struct pvr_bo *, bo)
+      pvr_bo_free(cmd_buffer->device, *bo);
+   util_dynarray_fini(&cmd_buffer->retired_bos);
+
    /* At the end of any graphics job, all of these get moved elsewhere */
    assert(list_is_empty(&cmd_buffer->deferred_clears));
 
@@ -360,6 +371,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    cmd_buffer->depth_bias_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->scissor_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->deferred_csb_commands = UTIL_DYNARRAY_INIT;
+   cmd_buffer->retired_bos = UTIL_DYNARRAY_INIT;
 
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
@@ -3558,14 +3570,21 @@ static inline VkResult pvr_render_targets_datasets_create(
       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
          continue;
 
-      result = pvr_arch_render_target_dataset_create(device,
-                                                     rstate->width,
-                                                     rstate->height,
-                                                     hw_render->sample_count,
-                                                     layers,
-                                                     &rt_dataset);
-      if (result != VK_SUCCESS)
-         goto err_rollback_new;
+      rt_dataset = pvr_rt_dataset_pool_get(device,
+                                           rstate->width,
+                                           rstate->height,
+                                           hw_render->sample_count,
+                                           layers);
+      if (!rt_dataset) {
+         result = pvr_arch_render_target_dataset_create(device,
+                                                        rstate->width,
+                                                        rstate->height,
+                                                        hw_render->sample_count,
+                                                        layers,
+                                                        &rt_dataset);
+         if (result != VK_SUCCESS)
+            goto err_rollback_new;
+      }
 
       new_datasets[view_idx] = rt_dataset;
       new_mask |= BITFIELD_BIT(view_idx);
@@ -5586,6 +5605,71 @@ pvr_fragment_descriptor_matches(const struct pvr_cmd_buffer_state *state,
    return true;
 }
 
+static VkResult
+pvr_cmd_buffer_get_spill_scratch_info(struct pvr_cmd_buffer *cmd_buffer,
+                                      struct pvr_cmd_buffer_spill_scratch *slot,
+                                      uint32_t block_size,
+                                      struct pvr_suballoc_bo **info_bo_out)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const size_t total_size =
+      (size_t)block_size *
+      rogue_get_total_instance_count(&device->pdevice->dev_info);
+   VkResult result;
+
+   if (!slot->bo || total_size > slot->total_size) {
+      const uint32_t cache_line_size =
+         pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+      struct pvr_bo *new_bo;
+
+      /* Spill/scratch storage is GPU-only; allocating it directly avoids
+       * thrashing device->suballoc_general and wasting CPU mmap space.
+       */
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            total_size,
+                            cache_line_size,
+                            0,
+                            &new_bo);
+      if (result != VK_SUCCESS)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+      /* Keep the previous BO alive until command buffer reset so earlier draws
+       * recorded with its dev_addr remain valid.
+       */
+      if (slot->bo)
+         util_dynarray_append(&cmd_buffer->retired_bos, slot->bo);
+
+      slot->bo = new_bo;
+      slot->total_size = total_size;
+      slot->block_size = 0;
+      slot->info_bo = NULL;
+   }
+
+   if (!slot->info_bo || slot->block_size != block_size) {
+      const uint64_t dev_addr = slot->bo->vma->dev_addr.addr;
+      uint32_t info[3] = {
+         [0] = dev_addr & 0xffffffff,
+         [1] = dev_addr >> 32,
+         [2] = block_size,
+      };
+      struct pvr_suballoc_bo *info_bo;
+
+      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                  info,
+                                                  sizeof(info),
+                                                  &info_bo);
+      if (result != VK_SUCCESS)
+         return result;
+
+      slot->block_size = block_size;
+      slot->info_bo = info_bo;
+   }
+
+   *info_bo_out = slot->info_bo;
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_setup_descriptor_mappings(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
@@ -5797,30 +5881,11 @@ static VkResult pvr_setup_descriptor_mappings(
       unsigned spill_block_size = data->common.spilled_temps * sizeof(uint32_t);
       spill_block_size = spill_block_size ? spill_block_size : sizeof(uint32_t);
 
-      size_t total_spill_mem_size =
-         spill_block_size *
-         rogue_get_total_instance_count(&cmd_buffer->device->pdevice->dev_info);
-      struct pvr_suballoc_bo *spill_buffer_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  NULL,
-                                                  total_spill_mem_size,
-                                                  &spill_buffer_bo);
-
-      if (result != VK_SUCCESS)
-         return result;
-
-      uint32_t spill_info[3] = {
-         [0] = spill_buffer_bo->dev_addr.addr & 0xffffffff,
-         [1] = spill_buffer_bo->dev_addr.addr >> 32,
-         [2] = spill_block_size,
-      };
-
       struct pvr_suballoc_bo *spill_info_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  spill_info,
-                                                  sizeof(spill_info),
-                                                  &spill_info_bo);
-
+      result = pvr_cmd_buffer_get_spill_scratch_info(cmd_buffer,
+                                                     &cmd_buffer->spill[stage],
+                                                     spill_block_size,
+                                                     &spill_info_bo);
       if (result != VK_SUCCESS)
          return result;
 
@@ -5834,30 +5899,11 @@ static VkResult pvr_setup_descriptor_mappings(
       assert(data->common.scratch);
       unsigned scratch_block_size = data->common.scratch;
 
-      size_t total_scratch_mem_size =
-         scratch_block_size *
-         rogue_get_total_instance_count(&cmd_buffer->device->pdevice->dev_info);
-      struct pvr_suballoc_bo *scratch_buffer_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  NULL,
-                                                  total_scratch_mem_size,
-                                                  &scratch_buffer_bo);
-
-      if (result != VK_SUCCESS)
-         return result;
-
-      uint32_t scratch_info[3] = {
-         [0] = scratch_buffer_bo->dev_addr.addr & 0xffffffff,
-         [1] = scratch_buffer_bo->dev_addr.addr >> 32,
-         [2] = scratch_block_size,
-      };
-
       struct pvr_suballoc_bo *scratch_info_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  scratch_info,
-                                                  sizeof(scratch_info),
-                                                  &scratch_info_bo);
-
+      result = pvr_cmd_buffer_get_spill_scratch_info(cmd_buffer,
+                                                     &cmd_buffer->scratch[stage],
+                                                     scratch_block_size,
+                                                     &scratch_info_bo);
       if (result != VK_SUCCESS)
          return result;
 

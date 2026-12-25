@@ -215,6 +215,11 @@ struct pvr_device {
    struct list_head load_op_cache;
    uint32_t load_op_cache_count;
 
+#define PVR_RT_DATASET_POOL_MAX_ENTRIES 16U
+   simple_mtx_t rt_dataset_pool_mtx;
+   struct list_head rt_dataset_pool;
+   uint32_t rt_dataset_pool_count;
+
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
 };
