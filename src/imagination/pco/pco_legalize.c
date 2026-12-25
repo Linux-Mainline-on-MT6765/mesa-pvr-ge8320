@@ -612,6 +612,9 @@ static bool legalize_atomic_offset(pco_instr *instr)
    return true;
 }
 
+static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
+                                             const struct pco_op_info *info);
+
 static bool legalize_pseudo_post_ra(pco_instr *instr)
 {
    switch (instr->op) {
@@ -671,7 +674,8 @@ static bool legalize_pseudo_post_ra(pco_instr *instr)
       src = pco_ref_chans(src, 1u);
       src = pco_ref_offset(src, chan);
 
-      pco_mbyp(&b, dest, src);
+      pco_instr *mbyp = pco_mbyp(&b, dest, src);
+      try_legalize_large_hwreg_offsets(mbyp, &pco_op_info[mbyp->op]);
 
       pco_instr_delete(instr);
       return true;
@@ -786,6 +790,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    case PCO_OP_SMP_WRT_DYNIDX:
    case PCO_OP_MOV_OFFSET:
    case PCO_OP_OP_ATOMIC_OFFSET:
+   case PCO_OP_COMP:
       return false;
 
    default:

@@ -2639,11 +2639,12 @@ trans_preamble(trans_ctx *tctx,
                bool is_load)
 {
    const pco_common_data *common = &tctx->shader->data.common;
-   unsigned base = common->preamble.start + nir_intrinsic_base(intr);
+   unsigned offset = nir_intrinsic_base(intr);
+   unsigned base = common->preamble.start + offset;
    unsigned chans = is_load ? pco_ref_get_chans(dest) : pco_ref_get_chans(src);
 
    /* Internal/pre-compiled shaders use preamble in a different manner. */
-   assert(((base + chans) <= common->preamble.count) ||
+   assert(((offset + chans) <= common->preamble.count) ||
           (!common->preamble.count && tctx->shader->is_internal));
 
    pco_ref reg = pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, chans);
