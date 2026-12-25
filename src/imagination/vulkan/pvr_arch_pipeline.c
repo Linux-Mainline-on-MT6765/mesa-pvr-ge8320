@@ -2896,6 +2896,7 @@ pvr_compile_native_fs(struct pvr_device *device,
                       struct usc_mrt_setup *mrt_setup,
                       struct pvr_tex_fastpath_compile *fastpath,
                       bool fs_1x_no_a2c,
+                      bool fs_no_alpha_to_one,
                       nir_shader *nir, pco_data *data,
                       struct pvr_stage_view generic,
                       struct pvr_stage_view *stage,
@@ -2907,6 +2908,7 @@ pvr_compile_native_fs(struct pvr_device *device,
                           &(const struct pco_lower_nir_opts){
                              .is_vulkan = true,
                              .fs_1x_no_a2c = fs_1x_no_a2c,
+                             .fs_no_alpha_to_one = fs_no_alpha_to_one,
                              .skip_fixup = pvr_tex_fastpath_check_pair,
                              .fixup_data = fastpath,
                           });
@@ -3000,6 +3002,15 @@ pvr_fs_is_1x_no_a2c(const struct vk_graphics_pipeline_state *state)
           (state->ms->sample_mask & 1) && !state->ms->alpha_to_coverage_enable;
 }
 
+static bool
+pvr_fs_is_no_alpha_to_one(const struct vk_graphics_pipeline_state *state)
+{
+   return state->ms &&
+          !BITSET_TEST(state->dynamic,
+                       MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) &&
+          !state->ms->alpha_to_one_enable;
+}
+
 /* Compiles and uploads shaders and PDS programs. */
 static VkResult
 pvr_graphics_pipeline_compile(struct pvr_device *const device,
@@ -3021,6 +3032,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    nir_shader *native_nir = NULL;
    struct pvr_tex_fastpath_compile fastpath = { .layout = layout };
    const bool fs_1x_no_a2c = pvr_fs_is_1x_no_a2c(state);
+   const bool fs_no_alpha_to_one = pvr_fs_is_no_alpha_to_one(state);
 
    if (!pCreateInfo->renderPass) {
       const struct vk_render_pass_state *rp = state->rp;
@@ -3162,6 +3174,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       struct pco_lower_nir_opts lower_opts = {
          .is_vulkan = true,
          .fs_1x_no_a2c = fs_1x_no_a2c,
+         .fs_no_alpha_to_one = fs_no_alpha_to_one,
       };
       if (stage == MESA_SHADER_FRAGMENT && !build_fs_passthrough &&
           device->tex_fastpath &&
@@ -3257,7 +3270,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          struct pvr_stage_view *stage = &stages[PVR_GFX_NATIVE_SLOT + i];
          result = pvr_compile_native_fs(device, pCreateInfo, gfx_pipeline,
                                         &mrt_setup, &variant, fs_1x_no_a2c,
-                                        nir, data,
+                                        fs_no_alpha_to_one, nir, data,
                                         stages[PVR_GFX_FS_SLOT], stage,
                                         &native[i]);
          if (result == VK_SUCCESS)

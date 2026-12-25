@@ -1213,6 +1213,8 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       const bool fs_1x_no_a2c = opts->fs_1x_no_a2c;
+      /* Only Vulkan checks the sample mask before setting fs_1x_no_a2c. */
+      const bool static_1x = fs_1x_no_a2c && opts->is_vulkan && !internal;
       if (!internal)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, fs_1x_no_a2c);
 
@@ -1232,13 +1234,14 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       const bool isp_feedback = !internal &&
          !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs, opts->is_vulkan));
       if (isp_feedback)
-         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
+         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, static_1x);
       if (gallium)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, clamp_gallium_frag_depth,
                   nir_metadata_control_flow, NULL);
-      NIR_PASS(_, nir, pco_nir_pfo, &data->fs, isp_feedback);
+      NIR_PASS(_, nir, pco_nir_pfo, &data->fs, isp_feedback,
+               !opts->fs_no_alpha_to_one);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
-      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
+      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, static_1x);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
       /* If needed, duplicate the point size for xfb prior to it being clamped.
        */

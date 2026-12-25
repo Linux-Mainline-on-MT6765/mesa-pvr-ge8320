@@ -507,11 +507,17 @@ static bool lower_sample_mask_out(nir_builder *b, nir_intrinsic_instr *intr, UNU
    return true;
 }
 
-bool pco_nir_lower_sample_mask_out(nir_shader *shader)
+bool pco_nir_lower_sample_mask_out(nir_shader *shader, bool static_1x)
 {
    bool progress = nir_shader_intrinsics_pass(shader, lower_sample_mask_out, nir_metadata_control_flow, NULL);
    if (progress)
       return true;
+
+   /* With a single sample whose mask bit is always set, this check only
+    * repeats the coverage test that nir_lower_is_helper_invocation() emits.
+    */
+   if (static_1x)
+      return false;
 
    /* If the sample check isn't present, then add one ourselves. */
    nir_builder b = nir_builder_at(
@@ -817,9 +823,13 @@ static bool lower_color_write_enable(nir_builder *b,
  * \param[in,out] shader NIR shader.
  * \param[in,out] fs Fragment shader-specific data.
  * \param[in] isp_feedback Emit ISP feedback for the fragment shader.
+ * \param[in] alpha_to_one Alpha-to-one may be enabled.
  * \return True if the pass made progress.
  */
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool isp_feedback)
+bool pco_nir_pfo(nir_shader *shader,
+                 pco_fs_data *fs,
+                 bool isp_feedback,
+                 bool alpha_to_one)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -839,7 +849,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool isp_feedback)
    /* TODO: instead of doing multiple passes, probably better to just cache all
     * the stores
     */
-   if (!shader->info.internal) {
+   if (!shader->info.internal && alpha_to_one) {
       progress |= nir_shader_intrinsics_pass(shader,
                                              lower_alpha_to_one,
                                              nir_metadata_control_flow,
@@ -1169,9 +1179,18 @@ static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
    return true;
 }
 
-static bool
-lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+/* The only sample is always enabled in the API mask: use the coverage alone. */
+static bool lower_sample_mask_in_1x(nir_builder *b, nir_intrinsic_instr *intr)
 {
+   nir_def_replace(&intr->def, nir_iand_imm(b, nir_load_savmsk_vm_pco(b), 1));
+   return true;
+}
+
+static bool
+lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   const bool static_1x = *(const bool *)cb_data;
+
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
@@ -1179,7 +1198,15 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
       return lower_front_face(b, intr);
 
    case nir_intrinsic_load_sample_mask_in:
-      return lower_sample_mask_in(b, intr);
+      return static_1x ? lower_sample_mask_in_1x(b, intr)
+                       : lower_sample_mask_in(b, intr);
+
+   case nir_intrinsic_load_sample_id:
+      if (!static_1x)
+         return false;
+
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
 
    /* Drop these, already handled by nir_lower_is_helper_invocation. */
    case nir_intrinsic_demote:
@@ -1194,14 +1221,14 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
    return false;
 }
 
-bool pco_nir_lower_fs_intrinsics(nir_shader *shader)
+bool pco_nir_lower_fs_intrinsics(nir_shader *shader, bool static_1x)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
    return nir_shader_intrinsics_pass(shader,
                                      lower_fs_intr,
                                      nir_metadata_control_flow,
-                                     NULL);
+                                     &static_1x);
 }
 
 static bool
