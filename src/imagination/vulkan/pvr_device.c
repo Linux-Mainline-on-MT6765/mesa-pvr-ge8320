@@ -60,11 +60,13 @@
 #include "pvr_util.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
+#include "util/hash_table.h"
 #include "util/log.h"
 #include "util/u_atomic.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
+#include "util/ralloc.h"
 #include "util/u_math.h"
 #include "vk_device_memory.h"
 #include "vk_extensions.h"
@@ -908,6 +910,192 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
    *pvr_bo_out = suballoc_bo;
 
    return VK_SUCCESS;
+}
+
+#define PVR_EOT_CACHE_MAX_ENTRIES 128U
+
+/* Everything pvr_usc_eot() reads from the props with immediate state words.
+ * Unused slots are zero.
+ */
+struct pvr_eot_cache_key {
+   uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t state_words[PVR_MAX_COLOR_ATTACHMENTS]
+                       [ROGUE_NUM_PBESTATE_STATE_WORDS];
+   uint32_t rta_element_stride[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t emit_count;
+   uint32_t num_output_regs;
+   uint32_t msaa_samples;
+   uint32_t pad;
+};
+static_assert(sizeof(struct pvr_eot_cache_key) ==
+                 PVR_MAX_COLOR_ATTACHMENTS *
+                       (sizeof(uint64_t) +
+                        (ROGUE_NUM_PBESTATE_STATE_WORDS + 1) *
+                           sizeof(uint32_t)) +
+                    4 * sizeof(uint32_t),
+              "EOT key must not have padding");
+
+struct pvr_eot_cache_entry {
+   struct pvr_eot_cache_key key;
+   struct list_head link;
+   uint32_t temps;
+   uint32_t code_size;
+   uint8_t code[];
+};
+
+static uint32_t pvr_eot_cache_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct pvr_eot_cache_key));
+}
+
+static bool pvr_eot_cache_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(struct pvr_eot_cache_key));
+}
+
+static void pvr_eot_cache_key_init(struct pvr_eot_cache_key *key,
+                                   const struct pvr_eot_props *props)
+{
+   assert(!props->shared_words);
+   assert(props->emit_count <= PVR_MAX_COLOR_ATTACHMENTS);
+
+   memset(key, 0, sizeof(*key));
+   key->emit_count = props->emit_count;
+   memcpy(key->state_words,
+          props->state_words,
+          props->emit_count * sizeof(key->state_words[0]));
+
+   for (unsigned u = 0; u < props->emit_count; u++) {
+      key->rta_element_stride[u] = props->rta_element_stride[u];
+      key->tile_buffer_addrs[u] = props->tile_buffer_addrs[u];
+
+      /* These only size the tile buffer flushes. */
+      if (props->tile_buffer_addrs[u]) {
+         key->num_output_regs = props->num_output_regs;
+         key->msaa_samples = props->msaa_samples;
+      }
+   }
+}
+
+/* Without a table every program is simply compiled again. */
+void pvr_device_init_eot_cache(struct pvr_device *device)
+{
+   simple_mtx_init(&device->eot_cache.mtx, mtx_plain);
+   list_inithead(&device->eot_cache.lru);
+   device->eot_cache.entries =
+      _mesa_hash_table_create(NULL,
+                              pvr_eot_cache_key_hash,
+                              pvr_eot_cache_key_equal);
+}
+
+void pvr_device_finish_eot_cache(struct pvr_device *device)
+{
+   /* The entries are owned by the table. */
+   ralloc_free(device->eot_cache.entries);
+   simple_mtx_destroy(&device->eot_cache.mtx);
+}
+
+static void pvr_eot_cache_add(struct pvr_device *device,
+                              const struct pvr_eot_cache_key *key,
+                              pco_shader *eot)
+{
+   struct hash_table *entries = device->eot_cache.entries;
+   const uint32_t code_size = pco_shader_binary_size(eot);
+   struct pvr_eot_cache_entry *entry;
+
+   if (!entries)
+      return;
+
+   simple_mtx_lock(&device->eot_cache.mtx);
+
+   /* Another thread may have compiled the same program meanwhile. */
+   if (_mesa_hash_table_search(entries, key))
+      goto out_unlock;
+
+   if (_mesa_hash_table_num_entries(entries) >= PVR_EOT_CACHE_MAX_ENTRIES) {
+      entry = list_last_entry(&device->eot_cache.lru,
+                              struct pvr_eot_cache_entry,
+                              link);
+      _mesa_hash_table_remove_key(entries, &entry->key);
+      list_del(&entry->link);
+      ralloc_free(entry);
+   }
+
+   entry = ralloc_size(entries, sizeof(*entry) + code_size);
+   if (!entry)
+      goto out_unlock;
+
+   entry->key = *key;
+   entry->temps = pco_shader_data(eot)->common.temps;
+   entry->code_size = code_size;
+   memcpy(entry->code, pco_shader_binary_data(eot), code_size);
+
+   if (_mesa_hash_table_insert(entries, &entry->key, entry))
+      list_add(&entry->link, &device->eot_cache.lru);
+   else
+      ralloc_free(entry);
+
+out_unlock:
+   simple_mtx_unlock(&device->eot_cache.mtx);
+}
+
+/**
+ * \brief Uploads the end-of-tile program for the given immediate state words.
+ *
+ * Applications render to the same images every frame, so the compiled code is
+ * cached. Only the CPU copy is shared: the caller owns the uploaded program.
+ */
+VkResult pvr_gpu_upload_eot_usc(struct pvr_device *device,
+                                struct pvr_eot_props *props,
+                                uint64_t code_alignment,
+                                struct pvr_suballoc_bo **const pvr_bo_out,
+                                uint32_t *const temps_out)
+{
+   struct pvr_eot_cache_key key;
+   pco_shader *eot;
+   VkResult result;
+
+   pvr_eot_cache_key_init(&key, props);
+
+   if (device->eot_cache.entries) {
+      simple_mtx_lock(&device->eot_cache.mtx);
+
+      struct hash_entry *he =
+         _mesa_hash_table_search(device->eot_cache.entries, &key);
+      if (he) {
+         struct pvr_eot_cache_entry *entry = he->data;
+
+         list_move_to(&entry->link, &device->eot_cache.lru);
+         *temps_out = entry->temps;
+
+         /* Keep the lock so that the entry can't be evicted during the copy. */
+         result = pvr_gpu_upload_usc(device,
+                                     entry->code,
+                                     entry->code_size,
+                                     code_alignment,
+                                     pvr_bo_out);
+         simple_mtx_unlock(&device->eot_cache.mtx);
+         return result;
+      }
+
+      simple_mtx_unlock(&device->eot_cache.mtx);
+   }
+
+   eot = pvr_usc_eot(device->pdevice->pco_ctx,
+                     props,
+                     &device->pdevice->dev_info);
+   *temps_out = pco_shader_data(eot)->common.temps;
+   result = pvr_gpu_upload_usc(device,
+                               pco_shader_binary_data(eot),
+                               pco_shader_binary_size(eot),
+                               code_alignment,
+                               pvr_bo_out);
+   if (result == VK_SUCCESS)
+      pvr_eot_cache_add(device, &key, eot);
+
+   ralloc_free(eot);
+
+   return result;
 }
 
 /**

@@ -633,25 +633,6 @@ pvr_cmd_buffer_upload_pds_data(struct pvr_cmd_buffer *const cmd_buffer,
 /* pbe_cs_words must be an array of length emit_count with
  * ROGUE_NUM_PBESTATE_STATE_WORDS entries
  */
-static VkResult
-pvr_gpu_upload_eot_usc(struct pvr_device *device,
-                       struct pvr_eot_props *props,
-                       struct pvr_suballoc_bo **usc,
-                       uint32_t *temps)
-{
-   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   pco_shader *eot = pvr_usc_eot(device->pdevice->pco_ctx, props, dev_info);
-   const uint32_t alignment = MAX2(4, pvr_get_slc_cache_line_size(dev_info));
-   *temps = pco_shader_data(eot)->common.temps;
-   VkResult result = pvr_gpu_upload_usc(device,
-                                       pco_shader_binary_data(eot),
-                                       pco_shader_binary_size(eot),
-                                       alignment,
-                                       usc);
-   ralloc_free(eot);
-   return result;
-}
-
 static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
    struct pvr_cmd_buffer *const cmd_buffer,
    const uint32_t emit_count,
@@ -697,8 +678,12 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
          props.msaa_samples = 1;
    }
 
-   result = pvr_gpu_upload_eot_usc(device, &props, &usc_eot_program,
-                                   &usc_temp_count);
+   result = pvr_gpu_upload_eot_usc(
+      device,
+      &props,
+      MAX2(4, pvr_get_slc_cache_line_size(&device->pdevice->dev_info)),
+      &usc_eot_program,
+      &usc_temp_count);
    if (result != VK_SUCCESS)
       return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 

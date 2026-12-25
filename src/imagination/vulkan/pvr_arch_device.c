@@ -932,6 +932,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->load_op_cache_mtx, mtx_plain);
    list_inithead(&device->load_op_cache);
 
+   pvr_device_init_eot_cache(device);
+
    simple_mtx_init(&device->rt_dataset_pool_mtx, mtx_plain);
    list_inithead(&device->rt_dataset_pool);
    device->rt_dataset_pool_count = 0;
@@ -1029,6 +1031,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 
    pvr_arch_mrt_load_op_cache_fini(device);
    simple_mtx_destroy(&device->load_op_cache_mtx);
+
+   pvr_device_finish_eot_cache(device);
 
    pvr_rt_dataset_pool_fini(device);
 
