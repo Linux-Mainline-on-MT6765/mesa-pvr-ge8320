@@ -1644,6 +1644,45 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
    assert(emit_state->emit_count == hw_render->pbe_emits);
 }
 
+/* Without a clear, a resolve or depth/stencil, an empty tile would only be
+ * loaded from and stored back to the same image, so it can be skipped. Partial
+ * renders must reload from that image too, hence !requires_frag_pr: a tile
+ * saved to the scratch buffer has to be stored even if it's empty afterwards.
+ */
+static bool
+pvr_can_skip_empty_tiles(const struct pvr_device_info *dev_info,
+                         const struct pvr_sub_cmd *sub_cmd,
+                         const struct pvr_render_pass_info *info,
+                         const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   const struct pvr_sub_cmd_gfx *gfx = &sub_cmd->gfx;
+   const struct pvr_render_pass *pass = info->pass;
+
+   if (pass && (pass->subpass_count != 1 || pass->subpasses[0].input_count))
+      return false;
+
+   if (hw_render->color_init_count != 1 || hw_render->eot_surface_count != 1 ||
+       hw_render->pbe_emits != 1)
+      return false;
+
+   const struct pvr_renderpass_colorinit *load = &hw_render->color_init[0];
+   const struct pvr_renderpass_hwsetup_eot_surface *store =
+      &hw_render->eot_surfaces[0];
+
+   return load->op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          load->index == store->attachment_idx && !store->need_resolve &&
+          hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED &&
+          hw_render->sample_count == VK_SAMPLE_COUNT_1_BIT &&
+          info->attachments[load->index]->vk.image->samples ==
+             VK_SAMPLE_COUNT_1_BIT &&
+          !hw_render->tile_buffers_count && !hw_render->requires_frag_pr &&
+          !hw_render->multiview_enabled && !gfx->multiview_enabled &&
+          info->rstate->layers == 1 && !sub_cmd->is_suspend &&
+          !sub_cmd->is_resume && !gfx->barrier_store && !gfx->barrier_load &&
+          !gfx->geom_only && !gfx->empty_cmd && !gfx->query_pool &&
+          !PVR_HAS_FEATURE(dev_info, paired_tiles);
+}
+
 static inline bool
 pvr_is_render_area_tile_aligned(const struct pvr_cmd_buffer *cmd_buffer,
                                 const struct pvr_image_view *iview)
@@ -1829,7 +1868,12 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          return result;
 
       job->enable_bg_tag = render_pass_info->enable_bg_tag;
-      job->process_empty_tiles = render_pass_info->process_empty_tiles;
+      job->process_empty_tiles =
+         render_pass_info->process_empty_tiles &&
+         !pvr_can_skip_empty_tiles(dev_info,
+                                   cmd_buffer->state.current_sub_cmd,
+                                   render_pass_info,
+                                   hw_render);
    }
 
    if (!hw_render->requires_frag_pr) {
