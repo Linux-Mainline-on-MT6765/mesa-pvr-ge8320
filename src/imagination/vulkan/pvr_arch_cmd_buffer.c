@@ -273,10 +273,20 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    for (unsigned s = 0; s < PVR_STAGE_ALLOCATION_COUNT; s++) {
-      pvr_bo_free(cmd_buffer->device, cmd_buffer->spill[s].bo);
-      cmd_buffer->spill[s] = (struct pvr_cmd_buffer_spill_scratch){ 0 };
-      pvr_bo_free(cmd_buffer->device, cmd_buffer->scratch[s].bo);
-      cmd_buffer->scratch[s] = (struct pvr_cmd_buffer_spill_scratch){ 0 };
+      if (release_resources) {
+         pvr_bo_free(cmd_buffer->device, cmd_buffer->spill[s].bo);
+         cmd_buffer->spill[s] = (struct pvr_cmd_buffer_spill_scratch){ 0 };
+         pvr_bo_free(cmd_buffer->device, cmd_buffer->scratch[s].bo);
+         cmd_buffer->scratch[s] = (struct pvr_cmd_buffer_spill_scratch){ 0 };
+      } else {
+         /* Retain backing GPU-only BOs across normal resets; info_bo lives in
+          * bo_list and was just freed above, so force a fresh 12 B upload.
+          */
+         cmd_buffer->spill[s].info_bo = NULL;
+         cmd_buffer->spill[s].block_size = 0;
+         cmd_buffer->scratch[s].info_bo = NULL;
+         cmd_buffer->scratch[s].block_size = 0;
+      }
    }
 
    util_dynarray_foreach (&cmd_buffer->retired_bos, struct pvr_bo *, bo)
