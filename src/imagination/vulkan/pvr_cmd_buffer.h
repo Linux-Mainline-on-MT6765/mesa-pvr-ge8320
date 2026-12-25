@@ -634,6 +634,13 @@ struct pvr_scissor_words {
    uint32_t w1;
 };
 
+struct pvr_cmd_buffer_spill_scratch {
+   struct pvr_bo *bo;
+   struct pvr_suballoc_bo *info_bo;
+   uint32_t block_size;
+   size_t total_size;
+};
+
 struct pvr_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -668,6 +675,13 @@ struct pvr_cmd_buffer {
 
    /* List of pvr_bo structs associated with this cmd buffer. */
    struct list_head bo_list;
+
+   /* Per-stage reusable GPU-only spill and scratch storage for draws. */
+   struct pvr_cmd_buffer_spill_scratch spill[PVR_STAGE_ALLOCATION_COUNT];
+   struct pvr_cmd_buffer_spill_scratch scratch[PVR_STAGE_ALLOCATION_COUNT];
+
+   /* Previous spill/scratch BOs replaced by larger ones; freed on reset. */
+   struct util_dynarray retired_bos;
 
    struct list_head sub_cmds;
 
