@@ -278,6 +278,18 @@ static bool is_plain_vreg_copy(pco_instr *instr)
           !pco_ref_has_mods_set(instr->src[0]);
 }
 
+/* Results tracked by a dependent read counter are written asynchronously by
+ * the backend. */
+static bool is_drc_write(pco_instr *instr)
+{
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_drc(*psrc))
+         return true;
+   }
+
+   return false;
+}
+
 /**
  * \brief Tries to back-propagate an instruction.
  *
@@ -318,6 +330,14 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    pco_ref *pdest_from = &use->instr->dest[0];
 
    if (pco_ref_is_idx_reg(*pdest_from))
+      return false;
+
+   /* Backend writes straight into shared registers corrupt preamble values on
+    * GE8320, so keep the result in a temp and let the mov write the shared.
+    */
+   if (pco_ref_is_reg(*pdest_from) &&
+       pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_SHARED &&
+       is_drc_write(instr))
       return false;
 
    if (pco_ref_is_reg(*pdest_from) &&
