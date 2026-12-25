@@ -11,6 +11,7 @@
 #include <stdbool.h>
 
 #include "util/bitscan.h"
+#include "util/list.h"
 
 #include "pvr_framebuffer.h"
 #include "pvr_rogue_fw.h"
@@ -22,6 +23,8 @@ struct pvr_free_list;
 struct pvr_winsys_rt_dataset;
 
 struct pvr_rt_dataset {
+   struct list_head link;
+
    struct pvr_device *device;
 
    /* RT dataset information */
@@ -70,6 +73,14 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset);
 
 void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset);
 
+struct pvr_rt_dataset *pvr_rt_dataset_pool_get(struct pvr_device *device,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               uint32_t samples,
+                                               uint32_t layers);
+void pvr_rt_dataset_pool_put(struct pvr_rt_dataset *rt_dataset);
+void pvr_rt_dataset_pool_fini(struct pvr_device *device);
+
 static inline void
 pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
 {
@@ -77,7 +88,7 @@ pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
       struct pvr_rt_dataset *rt_dataset = render_target->rt_dataset[valid_idx];
 
       if (rt_dataset && render_target->valid_mask & BITFIELD_BIT(valid_idx))
-         pvr_render_target_dataset_destroy(rt_dataset);
+         pvr_rt_dataset_pool_put(rt_dataset);
 
       render_target->rt_dataset[valid_idx] = NULL;
       render_target->valid_mask &= ~BITFIELD_BIT(valid_idx);

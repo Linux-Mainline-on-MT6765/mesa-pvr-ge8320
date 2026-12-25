@@ -3558,14 +3558,21 @@ static inline VkResult pvr_render_targets_datasets_create(
       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
          continue;
 
-      result = pvr_arch_render_target_dataset_create(device,
-                                                     rstate->width,
-                                                     rstate->height,
-                                                     hw_render->sample_count,
-                                                     layers,
-                                                     &rt_dataset);
-      if (result != VK_SUCCESS)
-         goto err_rollback_new;
+      rt_dataset = pvr_rt_dataset_pool_get(device,
+                                           rstate->width,
+                                           rstate->height,
+                                           hw_render->sample_count,
+                                           layers);
+      if (!rt_dataset) {
+         result = pvr_arch_render_target_dataset_create(device,
+                                                        rstate->width,
+                                                        rstate->height,
+                                                        hw_render->sample_count,
+                                                        layers,
+                                                        &rt_dataset);
+         if (result != VK_SUCCESS)
+            goto err_rollback_new;
+      }
 
       new_datasets[view_idx] = rt_dataset;
       new_mask |= BITFIELD_BIT(view_idx);

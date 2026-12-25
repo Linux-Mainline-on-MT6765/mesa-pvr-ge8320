@@ -74,3 +74,83 @@ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
 
    vk_free(&device->vk.alloc, rt_dataset);
 }
+
+struct pvr_rt_dataset *pvr_rt_dataset_pool_get(struct pvr_device *device,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               uint32_t samples,
+                                               uint32_t layers)
+{
+   struct pvr_rt_dataset *found = NULL;
+
+   simple_mtx_lock(&device->rt_dataset_pool_mtx);
+   list_for_each_entry (struct pvr_rt_dataset,
+                        entry,
+                        &device->rt_dataset_pool,
+                        link) {
+      if (entry->width == width && entry->height == height &&
+          entry->samples == samples && entry->layers == layers) {
+         list_delinit(&entry->link);
+         device->rt_dataset_pool_count--;
+         found = entry;
+         break;
+      }
+   }
+   simple_mtx_unlock(&device->rt_dataset_pool_mtx);
+
+   if (found) {
+      found->need_frag = false;
+      found->rt_data_idx = 0;
+   }
+
+   return found;
+}
+
+void pvr_rt_dataset_pool_put(struct pvr_rt_dataset *rt_dataset)
+{
+   struct pvr_device *device = rt_dataset->device;
+   struct pvr_rt_dataset *evict = NULL;
+
+   /* Reset mutable per-render state before returning to the idle pool. */
+   rt_dataset->need_frag = false;
+   rt_dataset->rt_data_idx = 0;
+
+   simple_mtx_lock(&device->rt_dataset_pool_mtx);
+   list_add(&rt_dataset->link, &device->rt_dataset_pool);
+   device->rt_dataset_pool_count++;
+
+   if (device->rt_dataset_pool_count > PVR_RT_DATASET_POOL_MAX_ENTRIES) {
+      evict = list_last_entry(&device->rt_dataset_pool,
+                              struct pvr_rt_dataset,
+                              link);
+      list_delinit(&evict->link);
+      device->rt_dataset_pool_count--;
+   }
+   simple_mtx_unlock(&device->rt_dataset_pool_mtx);
+
+   if (evict)
+      pvr_render_target_dataset_destroy(evict);
+}
+
+void pvr_rt_dataset_pool_fini(struct pvr_device *device)
+{
+   struct list_head to_destroy;
+
+   list_inithead(&to_destroy);
+
+   simple_mtx_lock(&device->rt_dataset_pool_mtx);
+   list_splicetail(&device->rt_dataset_pool, &to_destroy);
+   list_inithead(&device->rt_dataset_pool);
+   device->rt_dataset_pool_count = 0;
+   simple_mtx_unlock(&device->rt_dataset_pool_mtx);
+
+   list_for_each_entry_safe (struct pvr_rt_dataset,
+                             entry,
+                             &to_destroy,
+                             link) {
+      list_delinit(&entry->link);
+      pvr_render_target_dataset_destroy(entry);
+   }
+
+   simple_mtx_destroy(&device->rt_dataset_pool_mtx);
+}
