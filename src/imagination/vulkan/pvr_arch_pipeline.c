@@ -2317,6 +2317,9 @@ pvr_preprocess_shader_data(pco_data *data,
       pvr_init_fs_blend(data, state->cb);
       pvr_init_fs_tile_buffers(data);
 
+      /* Record this before lowering replaces the store intrinsics. */
+      data->common.uses.side_effects = nir->info.writes_memory;
+
       data->fs.uses.alpha_to_coverage = false;
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
