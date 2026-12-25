@@ -2242,7 +2242,7 @@ static void pvr_setup_descriptors(pco_data *data,
       data->common.shareds += ROGUE_NUM_TEXSTATE_DWORDS;
    }
 
-   if (true || data->common.spilled_temps) {
+   if (data->common.spilled_temps) {
       data->common.spill_info = (pco_range){
          .start = data->common.shareds,
          .count = 3,
