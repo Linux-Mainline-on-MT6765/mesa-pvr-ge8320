@@ -206,6 +206,15 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   /** Whether UBO loads must stay at their checked lane width (Gallium
+    * address-mode CB0, whose descriptor range is not a hardware guard).
+    */
+   bool no_ubo_vectorize;
+
+   /* Codegen-only fact: every address record already has its dynamic
+    * byte offset folded into the base VA. */
+   bool ubo_dynamic_offset_is_zero;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -275,6 +284,10 @@ typedef struct _pco_common_data {
    bool image_2d_view_of_3d;
    bool sampler_2d_view_of_3d;
    bool image_sliced_view_of_3d;
+   /* Native set 3: byte mip delta in BUFFER_ELEMS; Z_SLICE is 11 bits
+    * followed by three 5-bit log2 physical extents. Zero for Vulkan. */
+   unsigned native_image_slots;
+   uint32_t native_image_mask;
    bool multiview;
 } pco_common_data;
 

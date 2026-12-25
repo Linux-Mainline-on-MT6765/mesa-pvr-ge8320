@@ -433,7 +433,7 @@ static void pvr_srv_render_ctx_fw_static_state_init(
    struct rogue_fwif_static_rendercontext_state *static_state)
 {
 #if defined(PVR_BUILD_ARCH_ROGUE)
-   struct pvr_rogue_winsys_render_ctx_static_state *ws_static_state =
+   struct pvr_rogue_render_ctx_static_state *ws_static_state =
       &create_info->static_state.rogue;
 #else
 #   error "Missing arch"

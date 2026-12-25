@@ -196,21 +196,6 @@ void pvr_rstate_entry_release(struct pvr_device *device,
    list_delinit(&rstate->link);
    simple_mtx_unlock(&device->rs_mtx);
 
-   if (rstate->rt_dataset_reusable) {
-      /* Every graphics sub-command reference is gone. For ordinary dynamic
-       * rendering the dataset is private to this render instance, and the
-       * application cannot reset/free pending command buffers. Suspended or
-       * resumed instances, which can borrow a dataset at submit, opt out.
-       */
-      for (uint32_t i = 0; i < rstate->render_targets_count; i++) {
-         struct pvr_render_target *target = &rstate->render_targets[i];
-         if (target->valid_mask == 1 &&
-             pvr_rt_dataset_cache_put(device, target->rt_dataset[0])) {
-            target->rt_dataset[0] = NULL;
-            target->valid_mask = 0;
-         }
-      }
-   }
    pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
    vk_free(&device->vk.alloc, rstate);
 }
@@ -429,8 +414,9 @@ void pvr_FreeMemory(VkDevice _device,
     *   If a memory object is mapped at the time it is freed, it is implicitly
     *   unmapped.
     */
-   if (mem->bo->map)
-      device->ws->ops->buffer_unmap(mem->bo, false);
+   if (mem->bo->map &&
+       device->ws->ops->buffer_unmap(mem->bo, false) != VK_SUCCESS)
+      mesa_loge("pvr: implicit unmap on FreeMemory failed; retaining the mapping");
 
    vk_memory_budget_sub(device->pdevice->heaps_budget,
                         mem_type->heapIndex,
@@ -464,7 +450,20 @@ VkResult pvr_MapMemory2(VkDevice _device,
       const VkMemoryMapPlacedInfoEXT *placed_info =
          vk_find_struct_const(pMemoryMapInfo->pNext,
                               MEMORY_MAP_PLACED_INFO_EXT);
+
+      if (!placed_info || !placed_info->pPlacedAddress)
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "Placed map without an address.");
+
       addr = placed_info->pPlacedAddress;
+
+      /* This driver does not advertise memoryMapRangePlaced: a placed map
+       * covers the whole BO at offset zero, and the requested address is the
+       * mapping base, never a range inside it.
+       */
+      if (offset != 0 || size != mem->bo->size)
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "Placed map must cover the whole BO.");
    }
 
    /* From the Vulkan spec version 1.0.32 docs for MapMemory:
@@ -1145,7 +1144,19 @@ void pvr_GetDeviceImageMemoryRequirements(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
+   if (pvr_image_init(device, pInfo->pCreateInfo, &image) != VK_SUCCESS) {
+      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
+      vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {
+         if (sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            VkMemoryDedicatedRequirements *req =
+               (VkMemoryDedicatedRequirements *)ext;
+            req->prefersDedicatedAllocation = VK_FALSE;
+            req->requiresDedicatedAllocation = VK_FALSE;
+         }
+      }
+      vk_image_finish(&image.vk);
+      return;
+   }
 
    VkImageMemoryRequirementsInfo2 image_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,

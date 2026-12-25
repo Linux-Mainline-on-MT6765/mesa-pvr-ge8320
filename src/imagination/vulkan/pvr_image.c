@@ -24,6 +24,7 @@
 #include "pvr_image.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -37,6 +38,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vk_format.h"
@@ -215,6 +217,7 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
 static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
 
 static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+                                  unsigned format_plane_count,
                                   unsigned pbe_stride_align,
                                   uint64_t *modifier)
 {
@@ -237,8 +240,16 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
 
    if (explicit_mod) {
       const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
-      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
-             explicit_mod->drmFormatModifierPlaneCount == 1);
+
+      /* Only the single-plane LINEAR modifier can be imported. Reject every
+       * other explicit layout instead of asserting: an application may pass
+       * an unsupported modifier and expects a Vulkan error, not an abort.
+       */
+      if (explicit_mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
+          explicit_mod->drmFormatModifierPlaneCount != 1 ||
+          format_plane_count != 1 || !explicit_mod->pPlaneLayouts)
+         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
       *modifier = explicit_mod->drmFormatModifier;
 
       if (explicit_mod->pPlaneLayouts[0].offset != 0)
@@ -277,7 +288,11 @@ VkResult pvr_CreateImage(VkDevice _device,
    if (!image)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   pvr_image_init(device, pCreateInfo, image);
+   VkResult result = pvr_image_init(device, pCreateInfo, image);
+   if (result != VK_SUCCESS) {
+      vk_image_destroy(&device->vk, pAllocator, &image->vk);
+      return vk_error(device, result);
+   }
 
    *pImage = pvr_image_to_handle(image);
 
@@ -298,9 +313,9 @@ void pvr_DestroyImage(VkDevice _device,
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 
-void pvr_image_init(struct pvr_device *device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    struct pvr_image *image)
+VkResult pvr_image_init(struct pvr_device *device,
+                        const VkImageCreateInfo *pCreateInfo,
+                        struct pvr_image *image)
 {
    unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
 
@@ -309,17 +324,45 @@ void pvr_image_init(struct pvr_device *device,
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       VkResult res = pvr_pick_modifier(pCreateInfo,
+                                       image->plane_count,
                                        pbe_stride_align,
                                        &image->vk.drm_format_mod);
-      if (res != VK_SUCCESS)
-         assert(res == VK_SUCCESS);
+      if (res != VK_SUCCESS) {
+         const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
+            vk_find_struct_const(
+               pCreateInfo->pNext,
+               IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+         const uint32_t bpp = vk_format_get_blocksize(image->vk.format);
+         const uint64_t modifier = explicit_mod ? explicit_mod->drmFormatModifier
+                                               : DRM_FORMAT_MOD_INVALID;
+         const uint32_t count = explicit_mod ? explicit_mod->drmFormatModifierPlaneCount
+                                             : 0;
 
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+         mesa_loge("pvr: unsupported DRM modifier plane layout: "
+                   "modifier=0x%" PRIx64 " count=%u width=%u bpp=%u pbe_stride_align=%u",
+                   modifier, count, pCreateInfo->extent.width, bpp,
+                   pbe_stride_align);
+         if (explicit_mod && modifier == DRM_FORMAT_MOD_LINEAR && count == 1 &&
+             image->plane_count == 1 && explicit_mod->pPlaneLayouts) {
+            mesa_loge("pvr: explicit plane offset=%" PRIu64 " rowPitch=%" PRIu64,
+                      explicit_mod->pPlaneLayouts[0].offset,
+                      explicit_mod->pPlaneLayouts[0].rowPitch);
+         }
+         return res;
+      }
+
+      if (image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
+         mesa_loge("pvr: unsupported DRM format modifier 0x%" PRIx64,
+                   (uint64_t)image->vk.drm_format_mod);
+         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+      }
    }
 
    pvr_image_init_memlayout(image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+
+   return VK_SUCCESS;
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
@@ -468,7 +511,11 @@ void pvr_GetDeviceImageSubresourceLayout(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
+   if (pvr_image_init(device, pInfo->pCreateInfo, &image) != VK_SUCCESS) {
+      pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
+      vk_image_finish(&image.vk);
+      return;
+   }
 
    pvr_GetImageSubresourceLayout2(_device,
                                   pvr_image_to_handle(&image),

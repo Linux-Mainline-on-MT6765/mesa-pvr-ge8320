@@ -1004,6 +1004,35 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
                  .mcu_cache_mode_ld = get_ld_cache_mode(intr));
 }
 
+static bool inline_ubo_can_forward(const nir_intrinsic_instr *intr)
+{
+   if (!list_is_singular(&intr->def.uses))
+      return false;
+
+   nir_foreach_use (use, &intr->def) {
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->block != intr->instr.block || instr->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+         return false;
+
+      switch (alu->op) {
+      case nir_op_fadd:
+      case nir_op_fmul:
+      case nir_op_frcp:
+      case nir_op_frsq:
+         return use == &alu->src[0].src;
+      case nir_op_ffma:
+         return use == &alu->src[0].src || use == &alu->src[2].src;
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
 static pco_instr *trans_load_common_store(trans_ctx *tctx,
                                           nir_intrinsic_instr *intr,
                                           pco_ref dest,
@@ -1022,13 +1051,33 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
 
    assert(range->count > 0);
 
+   /* NIR's generic load_ubo offset is always in bytes: vector shrinking
+    * can still add a leading-lane byte offset after I/O lowering.
+    */
+   const bool bytes = intr->intrinsic == nir_intrinsic_load_ubo;
    if (pco_ref_is_null(offset_src) || nir_src_is_const(*noffset_src)) {
       unsigned offset =
          pco_ref_is_null(offset_src) ? 0 : nir_src_as_uint(*noffset_src);
+      if (bytes)
+         offset >>= 2;
       assert(offset < range->count);
 
       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
+      /* Inline UBO SH is immutable throughout the shader. Let the usual
+       * MOV propagation consume it directly when the ALU port admits SH. */
+      if (tctx->stage == MESA_SHADER_FRAGMENT && !tctx->shader->is_internal &&
+          intr->intrinsic == nir_intrinsic_load_ubo && chans == 1 &&
+          src.val <= ROGUE_MAX_REG_OFFSET && inline_ubo_can_forward(intr))
+         return pco_mov(&tctx->b, dest, src);
+
       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
+   }
+
+   if (bytes) {
+      pco_ref dword_offset = pco_ref_new_ssa32(tctx->func);
+      pco_shift(&tctx->b, dword_offset, offset_src, pco_2, pco_ref_null(),
+                .shiftop = PCO_SHIFTOP_SHR);
+      offset_src = dword_offset;
    }
 
    pco_ref src_base = pco_ref_hwreg_vec(range->start, reg_class, chans);
@@ -1305,8 +1354,16 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    unsigned stride;
    unsigned count;
    bool is_inline_ubo;
-   unsigned sh_index =
-      fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, &count, NULL, &is_inline_ubo);
+   unsigned desc_set, binding;
+   pco_unpack_desc(packed_desc, &desc_set, &binding);
+   unsigned sh_index = fetch_resource_base_reg(common,
+                                                desc_set,
+                                                binding,
+                                                elem,
+                                                &stride,
+                                                &count,
+                                                NULL,
+                                                &is_inline_ubo);
 
    if (is_inline_ubo) {
       /* Uniform blocks can't be arrayed. */
@@ -1358,33 +1415,37 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                 pco_ref_null(),
                 .s = true);
 
-   pco_ref addr_comps_dyn_off[2];
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps_dyn_off);
+   pco_ref addr_comps_dyn_off[2] = { addr_comps[0], addr_comps[1] };
+   const bool zero_dyn_offset = intr->intrinsic == nir_intrinsic_load_ubo &&
+      common->desc_sets[desc_set].bindings[binding].ubo_dynamic_offset_is_zero;
+   if (!zero_dyn_offset) {
+      pco_ref_new_ssa_addr_comps(tctx->func, addr_comps_dyn_off);
 
-   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+      pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
+      dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
 
-   if (is_dynidx) {
-      pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
-                 dynidx_dyn_off_reg,
-                 pco_ref_null(),
-                 dyn_off_reg,
-                 pco_ref_null(),
-                 dynidx_elem,
-                 dynidx_stride);
+      if (is_dynidx) {
+         pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
+         pco_dynidx(&tctx->b,
+                    dynidx_dyn_off_reg,
+                    pco_ref_null(),
+                    dyn_off_reg,
+                    pco_ref_null(),
+                    dynidx_elem,
+                    dynidx_stride);
 
-      dyn_off_reg = dynidx_dyn_off_reg;
+         dyn_off_reg = dynidx_dyn_off_reg;
+      }
+
+      pco_add64_32(&tctx->b,
+                   addr_comps_dyn_off[0],
+                   addr_comps_dyn_off[1],
+                   addr_comps[0],
+                   addr_comps[1],
+                   dyn_off_reg,
+                   pco_ref_null(),
+                   .s = true);
    }
-
-   pco_add64_32(&tctx->b,
-                addr_comps_dyn_off[0],
-                addr_comps_dyn_off[1],
-                addr_comps[0],
-                addr_comps[1],
-                dyn_off_reg,
-                pco_ref_null(),
-                .s = true);
 
    pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
    pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps_dyn_off), addr_comps_dyn_off);
@@ -4607,6 +4668,9 @@ pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
 {
    pco_shader *shader = pco_shader_create(ctx, nir, mem_ctx);
+
+   if (!shader)
+      return NULL;
 
    if (data)
       memcpy(&shader->data, data, sizeof(*data));

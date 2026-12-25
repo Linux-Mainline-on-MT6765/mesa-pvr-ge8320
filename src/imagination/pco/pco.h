@@ -66,6 +66,25 @@ typedef bool (*pco_skip_tex_fixup_cb)(void *data, struct pco_tex_ref image,
                                     struct pco_tex_ref sampler,
                                     unsigned fixups);
 
+/* Frontend resource ABI lowering callback. It rewrites the frontend's
+ * resource intrinsics/derefs into the PCO ABI. Return true on success. */
+typedef bool (*pco_lower_resources_cb)(nir_shader *nir,
+                                       pco_data *data,
+                                       void *cb_data);
+
+struct pco_lower_nir_opts {
+   /* Whether the input NIR follows Vulkan semantics for nir_opt_access. */
+   bool is_vulkan;
+   /* The Gallium variant is keyed for 1x rasterization and A2C disabled. */
+   bool fs_1x_no_a2c;
+   /* Resource ABI lowerer. When NULL, the Vulkan lowerer is used if
+    * is_vulkan is set, otherwise resources are left to the caller. */
+   pco_lower_resources_cb lower_resources;
+   void *resource_data;
+   pco_skip_tex_fixup_cb skip_fixup;
+   void *fixup_data;
+};
+
 /* Conservative prefilter, usable before descriptor and texture lowering. */
 unsigned pco_tex_possible_fixups(const nir_tex_instr *tex,
                                  const struct pvr_device_info *dev_info);
@@ -76,15 +95,30 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
                                     pco_data *data,
                                     pco_skip_tex_fixup_cb skip_fixup,
                                     void *cb_data);
-void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
+/* Lowers NIR with an explicit frontend ABI. Returns the result of the resource
+ * lowering callback, or true when no callback is used. */
+bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
+                            const struct pco_lower_nir_opts *opts);
+/* Returns false if allocating linked transform-feedback metadata failed. */
+bool pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx);
+/* Returns false when register allocation cannot finish. Do not encode on failure.
+ * If nonzero, spill_shared_limit allows RA to append the spill ABI to the
+ * existing shared register layout, up to that limit (in dwords).
+ */
+bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
+                            unsigned spill_shared_limit);
 void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 
-/* Effective shader performance flags, packed for pipeline cache keys. */
+/* Effective shader performance flags, packed for pipeline cache keys.
+ * Persistent-cache users freeze the flags once, before compiling shaders. */
 uint32_t pco_get_perf_options(void);
+void pco_freeze_perf_options(pco_ctx *ctx);
+uint32_t pco_ctx_perf_options(const pco_ctx *ctx);
+bool pco_disk_cache_allowed(void);
 
 pco_data *pco_shader_data(pco_shader *shader);
 

@@ -2518,6 +2518,8 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          if (result != VK_SUCCESS)
             return;
 
+         list_add(&pds_program_upload.pvr_bo->link, &cmd_buffer->bo_list);
+
          vdm_cs_size_in_dw =
             pvr_clear_vdm_state_get_size_in_dw(dev_info,
                                                clear_rect->layerCount);

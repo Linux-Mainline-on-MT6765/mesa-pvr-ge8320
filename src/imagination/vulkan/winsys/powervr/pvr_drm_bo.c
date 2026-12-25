@@ -22,14 +22,15 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/types.h>
-#include <vulkan/vulkan.h>
 #include <unistd.h>
+#include <vulkan/vulkan.h>
 #include <xf86drm.h>
 
 #include "drm-uapi/pvr_drm.h"
@@ -41,127 +42,35 @@
 #include "util/macros.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
+#include "winsys/pvr_drm.h"
 
-static VkResult pvr_drm_create_gem_bo(struct pvr_drm_winsys *drm_ws,
-                                      uint32_t drm_flags,
-                                      uint64_t size,
-                                      uint32_t *const handle_out)
+static void pvr_drm_buffer_acquire(struct pvr_drm_winsys_bo *const bo)
 {
-   struct drm_pvr_ioctl_create_bo_args args = {
-      .size = size,
-      .flags = drm_flags,
-   };
-   VkResult result;
-
-   result = pvr_ioctlf(drm_ws->base.render_fd,
-                       DRM_IOCTL_PVR_CREATE_BO,
-                       &args,
-                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "Failed to create gem bo");
-   if (result != VK_SUCCESS)
-      return result;
-
-   *handle_out = args.handle;
-
-   return VK_SUCCESS;
+   p_atomic_inc(&bo->ref_count);
 }
 
-static VkResult pvr_drm_destroy_gem_bo(struct pvr_drm_winsys *drm_ws,
-                                       uint32_t handle)
+static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *const bo,
+                                   bool unref)
 {
-   struct drm_gem_close args = {
-      .handle = handle,
-   };
-
-   /* The kernel driver doesn't have a corresponding DRM_IOCTL_PVR_DESTROY_BO
-    * IOCTL as DRM provides a common IOCTL for doing this.
-    */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_GEM_CLOSE,
-                     &args,
-                     VK_ERROR_UNKNOWN,
-                     "Failed to destroy gem bo");
-}
-
-static VkResult pvr_drm_get_bo_mmap_offset(struct pvr_drm_winsys *drm_ws,
-                                           uint32_t handle,
-                                           uint64_t *const offset_out)
-{
-   struct drm_pvr_ioctl_get_bo_mmap_offset_args args = {
-      .handle = handle,
-   };
-   VkResult result;
-
-   result = pvr_ioctl(drm_ws->base.render_fd,
-                      DRM_IOCTL_PVR_GET_BO_MMAP_OFFSET,
-                      &args,
-                      VK_ERROR_MEMORY_MAP_FAILED);
-   if (result != VK_SUCCESS)
-      return result;
-
-   *offset_out = args.offset;
-
-   return VK_SUCCESS;
-}
-
-static void pvr_drm_buffer_acquire(struct pvr_drm_winsys_bo *drm_bo)
-{
-   p_atomic_inc(&drm_bo->ref_count);
-}
-
-static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
-{
-   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(drm_bo->base.ws);
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->base.ws);
+   const VkAllocationCallbacks *const alloc = bo->base.ws->alloc;
+   struct pvr_drm_bo *const drm_bo = bo->drm;
 
    u_rwlock_rdlock(&drm_ws->dmabuf_bo_lock);
 
-   if (p_atomic_dec_return(&drm_bo->ref_count) == 0) {
-      uint32_t handle = drm_bo->handle;
-
-      /* Our BO structs are stored in a sparse array in the winsys structure,
-       * so we don't want to free the BO pointer, instead we want to reset it
-       * to 0, to signal that array entry as being free.
-       *
-       * We must do the reset before we actually free the BO in the kernel,
-       * since otherwise there is a chance the application creates another BO in
-       * a different thread and gets the same array entry, causing a race.
+   if (p_atomic_dec_return(&bo->ref_count) == 0) {
+      /* The frontend record is shared between all Vulkan objects importing
+       * the same GEM handle, so clear the attachment before freeing it.
        */
-      memset(drm_bo, 0, sizeof(*drm_bo));
+      pvr_drm_bo_set_frontend(drm_bo, NULL);
 
-      pvr_drm_destroy_gem_bo(drm_ws, handle);
+      vk_free(alloc, bo);
    }
 
+   if (unref)
+      pvr_drm_bo_unref(drm_bo);
+
    u_rwlock_rdunlock(&drm_ws->dmabuf_bo_lock);
-}
-
-static VkResult
-pvr_drm_display_buffer_create(struct pvr_drm_winsys *drm_ws,
-                              uint64_t size,
-                              struct pvr_winsys_bo **const bo_out)
-{
-   uint32_t handle;
-   VkResult result;
-   int ret;
-   int fd;
-
-   result =
-      pvr_winsys_helper_display_buffer_create(&drm_ws->base, size, &handle);
-   if (result != VK_SUCCESS)
-      return result;
-
-   ret = drmPrimeHandleToFD(drm_ws->base.display_fd, handle, DRM_CLOEXEC | DRM_RDWR, &fd);
-   pvr_winsys_helper_display_buffer_destroy(&drm_ws->base, handle);
-   if (ret)
-      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   result = pvr_drm_winsys_buffer_create_from_fd(&drm_ws->base, fd, bo_out);
-   close(fd);
-   if (result != VK_SUCCESS)
-      return result;
-
-   assert((*bo_out)->size >= size);
-
-   return VK_SUCCESS;
 }
 
 static uint64_t pvr_drm_get_alloc_flags(uint32_t ws_flags)
@@ -180,11 +89,72 @@ static uint64_t pvr_drm_get_alloc_flags(uint32_t ws_flags)
    return drm_flags;
 }
 
-static inline struct pvr_drm_winsys_bo *
-pvr_drm_winsys_lookup_bo(struct pvr_drm_winsys *drm_ws, uint32_t handle)
+static VkResult pvr_drm_winsys_bo_attach(struct pvr_drm_winsys *const drm_ws,
+                                        struct pvr_drm_bo *const drm_bo,
+                                        uint64_t size,
+                                        bool is_imported,
+                                        struct pvr_winsys_bo **const bo_out)
 {
-   return (struct pvr_drm_winsys_bo *)util_sparse_array_get(&drm_ws->bo_map,
-                                                            handle);
+   struct pvr_drm_winsys_bo *bo = pvr_drm_bo_frontend(drm_bo);
+
+   if (!bo) {
+      bo = vk_zalloc(drm_ws->base.alloc,
+                     sizeof(*bo),
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!bo) {
+         pvr_drm_bo_unref(drm_bo);
+         return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      bo->drm = drm_bo;
+      bo->base.ws = &drm_ws->base;
+      bo->base.size = size;
+      bo->base.is_imported = is_imported;
+
+      p_atomic_set(&bo->ref_count, 1);
+
+      pvr_drm_bo_set_frontend(drm_bo, bo);
+   } else {
+      pvr_drm_buffer_acquire(bo);
+   }
+
+   *bo_out = &bo->base;
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+pvr_drm_display_buffer_create(struct pvr_drm_winsys *const drm_ws,
+                              uint64_t size,
+                              struct pvr_winsys_bo **const bo_out)
+{
+   uint32_t handle;
+   VkResult result;
+   int ret;
+   int fd;
+
+   result =
+      pvr_winsys_helper_display_buffer_create(&drm_ws->base, size, &handle);
+   if (result != VK_SUCCESS)
+      return result;
+
+   ret = drmPrimeHandleToFD(drm_ws->base.display_fd,
+                            handle,
+                            DRM_CLOEXEC | DRM_RDWR,
+                            &fd);
+   pvr_winsys_helper_display_buffer_destroy(&drm_ws->base, handle);
+   if (ret)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   result = pvr_drm_winsys_buffer_create_from_fd(&drm_ws->base, fd, bo_out);
+   close(fd);
+   if (result != VK_SUCCESS)
+      return result;
+
+   assert((*bo_out)->size >= size);
+
+   return VK_SUCCESS;
 }
 
 VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
@@ -196,9 +166,8 @@ VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
 {
    const uint64_t drm_flags = pvr_drm_get_alloc_flags(ws_flags);
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
-   struct pvr_drm_winsys_bo *drm_bo;
-   uint32_t handle = 0;
-   VkResult result;
+   struct pvr_drm_bo *drm_bo;
+   int ret;
 
    assert(util_is_power_of_two_nonzero64(alignment));
    size = ALIGN_POT(size, alignment);
@@ -207,23 +176,11 @@ VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
    if (type == PVR_WINSYS_BO_TYPE_DISPLAY)
       return pvr_drm_display_buffer_create(drm_ws, size, bo_out);
 
-   result = pvr_drm_create_gem_bo(drm_ws, drm_flags, size, &handle);
-   if (result != VK_SUCCESS)
-      return result;
+   ret = pvr_drm_bo_create(drm_ws->drm, size, alignment, drm_flags, &drm_bo);
+   if (ret)
+      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   drm_bo = pvr_drm_winsys_lookup_bo(drm_ws, handle);
-   assert(drm_bo && drm_bo->handle == 0);
-
-   drm_bo->base.size = size;
-   drm_bo->base.ws = ws;
-   drm_bo->handle = handle;
-   drm_bo->flags = drm_flags;
-
-   p_atomic_set(&drm_bo->ref_count, 1);
-
-   *bo_out = &drm_bo->base;
-
-   return VK_SUCCESS;
+   return pvr_drm_winsys_bo_attach(drm_ws, drm_bo, size, false, bo_out);
 }
 
 VkResult
@@ -232,8 +189,8 @@ pvr_drm_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
                                      struct pvr_winsys_bo **const bo_out)
 {
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
-   struct pvr_drm_winsys_bo *drm_bo;
-   uint32_t handle;
+   struct pvr_drm_bo *drm_bo;
+   VkResult result;
    off_t size;
    int ret;
 
@@ -241,58 +198,37 @@ pvr_drm_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
    if (size == (off_t)-1)
       return vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-   /* Importing the same dma-buf several times will yield the same GEM
-    * handle. Thus, there is a potential race when destroying a BO and importing
-    * the same dma-buf from different threads. We must not permit the creation
-    * of a dma-buf BO and its release to happen in parallel.
-    */
    u_rwlock_wrlock(&drm_ws->dmabuf_bo_lock);
 
-   ret = drmPrimeFDToHandle(ws->render_fd, fd, &handle);
+   ret = pvr_drm_bo_import(drm_ws->drm, fd, &drm_bo);
    if (ret) {
       u_rwlock_wrunlock(&drm_ws->dmabuf_bo_lock);
 
       return vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
 
-   drm_bo = pvr_drm_winsys_lookup_bo(drm_ws, handle);
-
-   if (p_atomic_read(&drm_bo->ref_count) == 0) {
-      drm_bo->base.ws = ws;
-      drm_bo->base.size = (uint64_t)size;
-      drm_bo->base.is_imported = true;
-      drm_bo->handle = handle;
-
-      p_atomic_set(&drm_bo->ref_count, 1);
-   } else {
-      pvr_drm_buffer_acquire(drm_bo);
-   }
+   result =
+      pvr_drm_winsys_bo_attach(drm_ws, drm_bo, (uint64_t)size, true, bo_out);
 
    u_rwlock_wrunlock(&drm_ws->dmabuf_bo_lock);
 
-   *bo_out = &drm_bo->base;
-
-   return VK_SUCCESS;
+   return result;
 }
 
 void pvr_drm_winsys_buffer_destroy(struct pvr_winsys_bo *bo)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
 
-   pvr_drm_buffer_release(drm_bo);
+   pvr_drm_buffer_release(drm_bo, true);
 }
 
 VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
-   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(bo->ws);
    int ret;
 
-   ret = drmPrimeHandleToFD(drm_ws->base.render_fd,
-                            drm_bo->handle,
-                            DRM_CLOEXEC | DRM_RDWR,
-                            fd_out);
+   ret = pvr_drm_bo_export(drm_bo->drm, fd_out);
    if (ret)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -302,101 +238,47 @@ VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
-   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(bo->ws);
-   uint64_t offset = 0;
-   void *map = NULL;
-   VkResult result;
+   void *map;
+   int ret;
 
-   assert(!bo->map);
+   /* The frontend serializes mapping per memory object; a live mapping is a
+    * caller error, reported instead of asserted away in release builds.
+    */
+   if (bo->map)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
 
-   result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
-   if (result != VK_SUCCESS)
-      goto err_out;
-
-   result = pvr_mmap(addr,
-                     bo->size,
-                     PROT_READ | PROT_WRITE,
-                     MAP_SHARED,
-                     drm_ws->base.render_fd,
-                     offset,
-                     &map);
-   if (result != VK_SUCCESS)
-      goto err_out;
-
-   VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, true));
+   ret = pvr_drm_bo_map(drm_bo->drm, addr, &map);
+   if (ret)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
 
    pvr_drm_buffer_acquire(drm_bo);
+
    bo->map = map;
 
    return VK_SUCCESS;
-
-err_out:
-   return result;
 }
 
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
-   VkResult result;
+   int ret;
 
-   assert(bo->map);
+   if (!bo->map)
+      return VK_SUCCESS;
 
-   result = pvr_munmap(bo->map, bo->size, reserve);
-
-   VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+   ret = pvr_drm_bo_unmap(drm_bo->drm, reserve);
+   if (ret) {
+      /* Keep bo->map and the frontend mapping reference: the kernel mapping
+       * is still owned and may be retried.
+       */
+      return vk_error(NULL, VK_ERROR_UNKNOWN);
+   }
 
    bo->map = NULL;
 
-   pvr_drm_buffer_release(drm_bo);
-
-   return result;
-}
-
-/* This function must be used to allocate from a heap carveout and must only be
- * used within the winsys code. This also means whoever is using it, must know
- * what they are doing.
- */
-VkResult pvr_drm_heap_alloc_carveout(struct pvr_winsys_heap *const heap,
-                                     const pvr_dev_addr_t carveout_dev_addr,
-                                     uint64_t size,
-                                     uint64_t alignment,
-                                     struct pvr_winsys_vma **const vma_out)
-{
-   const struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(heap->ws);
-   struct pvr_drm_winsys_vma *drm_vma;
-   VkResult result;
-
-   assert(util_is_power_of_two_nonzero64(alignment));
-
-   drm_vma = vk_zalloc(drm_ws->base.alloc,
-                       sizeof(*drm_vma),
-                       8,
-                       drm_ws->base.alloc_scope);
-   if (!drm_vma) {
-      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_out;
-   }
-
-   /* The powervr kernel mode driver returns a page aligned size when
-    * allocating buffers.
-    */
-   alignment = MAX2(alignment, heap->page_size);
-   size = ALIGN_POT(size, alignment);
-
-   /* TODO: Should we keep track of the allocations in the carveout? */
-
-   drm_vma->base.dev_addr = carveout_dev_addr;
-   drm_vma->base.heap = heap;
-   drm_vma->base.size = size;
-
-   p_atomic_inc(&heap->ref_count);
-
-   *vma_out = &drm_vma->base;
+   pvr_drm_buffer_release(drm_bo, false);
 
    return VK_SUCCESS;
-
-err_out:
-   return result;
 }
 
 VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
@@ -404,55 +286,63 @@ VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
                                    uint64_t alignment,
                                    struct pvr_winsys_vma **const vma_out)
 {
-   const struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(heap->ws);
+   struct pvr_drm_winsys_heap *drm_heap = to_pvr_drm_winsys_heap(heap);
    struct pvr_drm_winsys_vma *drm_vma;
-   VkResult result;
+   int ret;
 
-   drm_vma = vk_alloc(drm_ws->base.alloc,
-                      sizeof(*drm_vma),
-                      8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!drm_vma) {
-      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_out;
+   drm_vma = vk_alloc(heap->ws->alloc,
+                     sizeof(*drm_vma),
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!drm_vma)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   ret = pvr_drm_vma_alloc(drm_heap->drm, size, alignment, &drm_vma->drm);
+   if (ret) {
+      vk_free(heap->ws->alloc, drm_vma);
+
+      if (ret == -ENOMEM)
+         return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
-   result = pvr_winsys_helper_heap_alloc(heap, size, alignment, &drm_vma->base);
-   if (result != VK_SUCCESS)
-      goto err_free_vma;
+   drm_vma->base.heap = heap;
+   drm_vma->base.dev_addr = pvr_drm_vma_addr(drm_vma->drm);
+   drm_vma->base.size = pvr_drm_vma_size(drm_vma->drm);
+   drm_vma->base.bo = NULL;
+   drm_vma->base.bo_offset = 0;
+   drm_vma->base.mapped_size = 0;
 
    *vma_out = &drm_vma->base;
 
    return VK_SUCCESS;
-
-err_free_vma:
-   vk_free(drm_ws->base.alloc, drm_vma);
-
-err_out:
-   return result;
 }
 
 void pvr_drm_winsys_heap_free(struct pvr_winsys_vma *vma)
 {
-   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(vma->heap->ws);
    struct pvr_drm_winsys_vma *drm_vma = to_pvr_drm_winsys_vma(vma);
-   const uint64_t carveout_addr = vma->heap->static_data_carveout_addr.addr;
+   struct pvr_winsys *ws = vma->heap->ws;
 
-   /* A vma with an existing device mapping should not be freed. */
-   assert(!drm_vma->base.bo);
+   if (vma->bo) {
+      struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(vma->bo);
 
-   /* Check if we are dealing with carveout address range. */
-   if (vma->dev_addr.addr >= carveout_addr &&
-       vma->dev_addr.addr <
-          (carveout_addr + vma->heap->static_data_carveout_size)) {
-      /* For the carveout addresses just decrement the reference count. */
-      p_atomic_dec(&vma->heap->ref_count);
+      /* A failed unmap kept the frontend BO reference and wrapper metadata.
+       * Consuming the VMA moves the shared mapping into the quarantine, then
+       * releases exactly that retained reference and frees only the VK
+       * wrapper.
+       */
+      pvr_drm_vma_free(drm_vma->drm);
+      pvr_drm_buffer_release(drm_bo, false);
+
+      vma->bo = NULL;
+      vma->bo_offset = 0;
+      vma->mapped_size = 0;
    } else {
-      /* Free allocated virtual space. */
-      pvr_winsys_helper_heap_free(vma);
+      pvr_drm_vma_free(drm_vma->drm);
    }
 
-   vk_free(drm_ws->base.alloc, drm_vma);
+   vk_free(ws->alloc, drm_vma);
 }
 
 VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
@@ -461,72 +351,47 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
                                 uint64_t size,
                                 pvr_dev_addr_t *const dev_addr_out)
 {
-   struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(bo);
-   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->ws);
-   const uint32_t virt_offset = offset & (vma->heap->page_size - 1);
-   const uint64_t aligned_virt_size =
-      ALIGN_POT(virt_offset + size, vma->heap->page_size);
-   const uint32_t phys_page_offset = offset - virt_offset;
+   struct pvr_drm_winsys_vma *drm_vma = to_pvr_drm_winsys_vma(vma);
+   struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
+   pvr_dev_addr_t dev_addr;
+   int ret;
 
-   struct drm_pvr_ioctl_vm_map_args args = { .device_addr = vma->dev_addr.addr,
-                                             .flags = 0U,
-                                             .handle = drm_bo->handle,
-                                             .offset = phys_page_offset,
-                                             .size = aligned_virt_size,
-                                             .vm_context_handle =
-                                                drm_ws->vm_context };
-
-   VkResult result;
-
-   /* Address should not be mapped already. */
-   assert(!vma->bo);
-
-   /* Check if bo and vma can accommodate the given size and offset. */
-   if (ALIGN_POT(offset + size, vma->heap->page_size) > bo->size ||
-       aligned_virt_size > vma->size) {
+   ret = pvr_drm_vma_map(drm_vma->drm,
+                         drm_bo->drm,
+                         offset,
+                         size,
+                         dev_addr_out ? &dev_addr : NULL);
+   if (ret)
       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
-   }
-
-   result = pvr_ioctl(drm_ws->base.render_fd,
-                      DRM_IOCTL_PVR_VM_MAP,
-                      &args,
-                      VK_ERROR_MEMORY_MAP_FAILED);
-   if (result != VK_SUCCESS)
-      return result;
 
    pvr_drm_buffer_acquire(drm_bo);
 
-   vma->bo = &drm_bo->base;
+   vma->bo = bo;
    vma->bo_offset = offset;
-   vma->mapped_size = aligned_virt_size;
+   /* The shared helper owns the page rounding; do not duplicate it here. */
+   vma->mapped_size = pvr_drm_vma_mapped_size(drm_vma->drm);
 
    if (dev_addr_out)
-      *dev_addr_out = PVR_DEV_ADDR_OFFSET(vma->dev_addr, virt_offset);
+      *dev_addr_out = dev_addr;
 
    return VK_SUCCESS;
 }
 
 void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
 {
-   struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(vma->bo);
-   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(vma->bo->ws);
+   struct pvr_drm_winsys_vma *drm_vma = to_pvr_drm_winsys_vma(vma);
+   struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(vma->bo);
 
-   struct drm_pvr_ioctl_vm_unmap_args args = {
-      .vm_context_handle = drm_ws->vm_context,
-      .device_addr = vma->dev_addr.addr,
-      .size = vma->mapped_size,
-   };
+   if (pvr_drm_vma_unmap(drm_vma->drm)) {
+      /* Retain the wrapper BO/ref and map metadata for a retry or for
+       * heap_free to consume into the quarantine.
+       */
+      return;
+   }
 
-   /* Address should be mapped. */
-   assert(vma->bo);
-
-   pvr_ioctlf(drm_ws->base.render_fd,
-              DRM_IOCTL_PVR_VM_UNMAP,
-              &args,
-              VK_ERROR_UNKNOWN,
-              "Unmap failed");
-
-   pvr_drm_buffer_release(drm_bo);
+   pvr_drm_buffer_release(drm_bo, false);
 
    vma->bo = NULL;
+   vma->bo_offset = 0;
+   vma->mapped_size = 0;
 }

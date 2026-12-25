@@ -38,14 +38,16 @@
 
 struct pvr_drm_winsys_bo {
    struct pvr_winsys_bo base;
-   uint32_t ref_count;
 
-   uint32_t handle;
-   uint64_t flags;
+   struct pvr_drm_bo *drm;
+
+   uint32_t ref_count;
 };
 
 struct pvr_drm_winsys_vma {
    struct pvr_winsys_vma base;
+
+   struct pvr_drm_vma *drm;
 };
 
 /*******************************************
@@ -70,11 +72,6 @@ VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
 
-VkResult pvr_drm_heap_alloc_carveout(struct pvr_winsys_heap *const heap,
-                                     const pvr_dev_addr_t carveout_dev_addr,
-                                     uint64_t size,
-                                     uint64_t alignment,
-                                     struct pvr_winsys_vma **vma_out);
 VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
                                    uint64_t size,
                                    uint64_t alignment,

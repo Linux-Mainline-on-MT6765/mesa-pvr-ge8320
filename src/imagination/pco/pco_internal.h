@@ -46,6 +46,10 @@ typedef struct _pco_ctx {
    /** Device-specific SPIR-V to NIR options. */
    struct spirv_to_nir_options spirv_options;
 
+   /* Optional immutable options snapshot for persistent shader caches. */
+   uint32_t perf_options;
+   bool perf_frozen;
+
    /** USC library. */
    const nir_shader *usclib;
 } pco_ctx;
@@ -102,6 +106,11 @@ extern const char *pco_skip_passes;
 extern bool pco_color;
 
 void pco_debug_init(void);
+
+enum pco_perf_option {
+   PCO_PERF_COISSUE = BITFIELD_BIT(0),
+   PCO_PERF_DELAY_WDF = BITFIELD_BIT(1),
+};
 
 static inline bool pco_coissue_enabled(void)
 {
@@ -397,6 +406,8 @@ typedef struct _pco_shader {
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
+   unsigned spill_shared_limit; /** Limit for a lazily appended spill record. */
+   bool ra_failed; /** Register allocation could not finish. */
 } pco_shader;
 
 /** Op info. */
@@ -1825,10 +1836,10 @@ bool pco_nir_link_multiview(nir_shader *producer,
                             pco_data *consumer_data);
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
-bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool gallium);
 void pco_nir_lower_clip_cull_vars(nir_shader *shader);
 bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
@@ -1844,7 +1855,7 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx,
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool isp_feedback);
 bool pco_nir_point_size(nir_shader *shader);
 bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
@@ -1852,9 +1863,6 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
-bool pco_dual_drc(pco_shader *shader);
-bool pco_dual_drc_shader(const pco_shader *shader);
-bool pco_dual_drc_sample_op(const pco_instr *smp);
 bool pco_delay_wdf(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
 
@@ -3224,14 +3232,6 @@ static inline bool pco_delay_wdf_enabled(void)
 {
    return debug_get_bool_option("PCO_DELAY_WDF", false) &&
           !pco_should_skip_pass("pco_delay_wdf");
-}
-
-static inline bool pco_dual_drc_enabled(void)
-{
-   /* The debug DMA override can mask coherent/volatile load qualifiers. */
-   return !PCO_DEBUG(NO_DMA_CACHE) &&
-          debug_get_bool_option("PCO_DUAL_DRC", false) &&
-          !pco_should_skip_pass("pco_dual_drc");
 }
 
 #define PCO_PASS(progress, shader, pass, ...)                 \
