@@ -1075,6 +1075,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    if (result != VK_SUCCESS)
       goto err_destroy_renderpass_hwsetup;
 
+   simple_mtx_init(&pass->clear_variants_mtx, mtx_plain);
+
    *pRenderPass = pvr_render_pass_to_handle(pass);
 
    return VK_SUCCESS;
@@ -1089,6 +1091,160 @@ err_free_pass:
    return result;
 }
 
+static void pvr_clear_variant_destroy(struct pvr_device *device,
+                                      struct pvr_render_pass *variant)
+{
+   const VkAllocationCallbacks *alloc = &device->vk.alloc;
+
+   if (!variant)
+      return;
+
+   pvr_render_pass_load_ops_cleanup(device,
+                                    alloc,
+                                    variant,
+                                    variant->hw_setup->render_count);
+   pvr_arch_destroy_renderpass_hwsetup(alloc, variant->hw_setup);
+   vk_free(alloc, variant);
+}
+
+/* Pipelines were compiled for the original pass, so the pixel output has to stay
+ * exactly the same.
+ */
+static bool
+pvr_clear_variant_is_compatible(const struct pvr_renderpass_hwsetup *setup,
+                                const struct pvr_renderpass_hwsetup *variant)
+{
+   if (setup->render_count != 1 || variant->render_count != 1)
+      return false;
+
+   const struct pvr_renderpass_hwsetup_render *a = &setup->renders[0];
+   const struct pvr_renderpass_hwsetup_render *b = &variant->renders[0];
+
+   if (a->output_regs_count != b->output_regs_count || a->tile_buffers_count ||
+       b->tile_buffers_count || a->requires_frag_pr || b->requires_frag_pr ||
+       a->sample_count != b->sample_count || a->pbe_emits != b->pbe_emits ||
+       a->ds_attach_idx != b->ds_attach_idx ||
+       a->eot_surface_count != b->eot_surface_count ||
+       a->color_init_count != b->color_init_count ||
+       a->init_setup.num_render_targets != b->init_setup.num_render_targets) {
+      return false;
+   }
+
+   for (uint32_t i = 0; i < a->init_setup.num_render_targets; i++) {
+      const struct usc_mrt_resource *res_a = &a->init_setup.mrt_resources[i];
+      const struct usc_mrt_resource *res_b = &b->init_setup.mrt_resources[i];
+
+      if (res_a->type != USC_MRT_RESOURCE_TYPE_OUTPUT_REG ||
+          res_b->type != USC_MRT_RESOURCE_TYPE_OUTPUT_REG ||
+          res_a->reg.output_reg != res_b->reg.output_reg ||
+          res_a->reg.offset != res_b->reg.offset ||
+          res_a->intermediate_size != res_b->intermediate_size) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static struct pvr_render_pass *
+pvr_clear_variant_create(struct pvr_device *device,
+                         const struct pvr_render_pass *pass,
+                         uint32_t attachment_mask)
+{
+   const VkAllocationCallbacks *alloc = &device->vk.alloc;
+   struct pvr_render_pass_attachment *attachments;
+   struct pvr_render_pass *variant;
+
+   VK_MULTIALLOC(ma);
+   vk_multialloc_add(&ma, &variant, __typeof__(*variant), 1);
+   vk_multialloc_add(&ma,
+                     &attachments,
+                     __typeof__(*attachments),
+                     pass->attachment_count);
+   if (!vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
+      return NULL;
+
+   /* The subpasses are immutable by now, share them. */
+   variant->attachment_count = pass->attachment_count;
+   variant->attachments = attachments;
+   variant->subpass_count = pass->subpass_count;
+   variant->subpasses = pass->subpasses;
+   variant->max_sample_count = pass->max_sample_count;
+   variant->max_tilebuffer_count = pass->max_tilebuffer_count;
+   variant->multiview_enabled = pass->multiview_enabled;
+
+   typed_memcpy(attachments, pass->attachments, pass->attachment_count);
+   u_foreach_bit (i, attachment_mask)
+      attachments[i].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+   if (pvr_arch_create_renderpass_hwsetup(device,
+                                          alloc,
+                                          variant,
+                                          false,
+                                          &variant->hw_setup) != VK_SUCCESS) {
+      vk_free(alloc, variant);
+      return NULL;
+   }
+
+   if (pvr_render_pass_load_ops_setup(device, alloc, variant) != VK_SUCCESS) {
+      pvr_arch_destroy_renderpass_hwsetup(alloc, variant->hw_setup);
+      vk_free(alloc, variant);
+      return NULL;
+   }
+
+   if (!pvr_clear_variant_is_compatible(pass->hw_setup, variant->hw_setup)) {
+      pvr_clear_variant_destroy(device, variant);
+      return NULL;
+   }
+
+   return variant;
+}
+
+/**
+ * \brief Gets a variant of a render pass which clears some of the attachments.
+ *
+ * Only handles single-sampled passes with one subpass and at most one color
+ * attachment, without multiview, input attachments or resolves.
+ *
+ * \return The variant, or NULL if the original pass has to be used.
+ */
+const struct pvr_render_pass *PVR_PER_ARCH(render_pass_get_clear_variant)(
+   struct pvr_device *device,
+   struct pvr_render_pass *pass,
+   uint32_t attachment_mask)
+{
+   const struct pvr_render_subpass *subpass = &pass->subpasses[0];
+   struct pvr_render_pass *variant = NULL;
+   uint32_t i;
+
+   if (pass->subpass_count != 1 || subpass->color_count > 1 ||
+       subpass->input_count || subpass->resolve_attachments ||
+       subpass->depth_stencil_resolve_attachment != VK_ATTACHMENT_UNUSED ||
+       pass->multiview_enabled || pass->max_sample_count != 1) {
+      return NULL;
+   }
+
+   simple_mtx_lock(&pass->clear_variants_mtx);
+
+   for (i = 0; i < pass->clear_variant_count; i++) {
+      if (pass->clear_variants[i].attachment_mask == attachment_mask)
+         break;
+   }
+
+   if (i < pass->clear_variant_count) {
+      variant = pass->clear_variants[i].pass;
+   } else if (i < ARRAY_SIZE(pass->clear_variants)) {
+      variant = pvr_clear_variant_create(device, pass, attachment_mask);
+      pass->clear_variants[i].attachment_mask = attachment_mask;
+      pass->clear_variants[i].pass = variant;
+      pass->clear_variant_count++;
+   }
+
+   simple_mtx_unlock(&pass->clear_variants_mtx);
+
+   return variant;
+}
+
 void PVR_PER_ARCH(DestroyRenderPass)(VkDevice _device,
                                      VkRenderPass _pass,
                                      const VkAllocationCallbacks *pAllocator)
@@ -1100,6 +1256,10 @@ void PVR_PER_ARCH(DestroyRenderPass)(VkDevice _device,
 
    if (!pass)
       return;
+
+   for (uint32_t i = 0; i < pass->clear_variant_count; i++)
+      pvr_clear_variant_destroy(device, pass->clear_variants[i].pass);
+   simple_mtx_destroy(&pass->clear_variants_mtx);
 
    pvr_render_pass_load_ops_cleanup(device,
                                     allocator,

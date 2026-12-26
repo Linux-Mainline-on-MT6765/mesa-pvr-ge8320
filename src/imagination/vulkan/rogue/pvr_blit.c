@@ -1469,6 +1469,52 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+/* Records a clear and remembers it if a following render could do it instead. */
+static VkResult pvr_clear_image(struct pvr_cmd_buffer *cmd_buffer,
+                                const struct pvr_image *image,
+                                const VkClearColorValue *pColor,
+                                const VkImageSubresourceRange *range,
+                                uint32_t flags,
+                                const VkRect2D *rect,
+                                const VkClearValue *value)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkResult result;
+
+   pvr_arch_cmd_buffer_drop_pending_clears(cmd_buffer,
+                                           image->dev_addr,
+                                           image->total_size);
+
+   state->keep_pending_clears = true;
+   result = pvr_clear_image_range(cmd_buffer, image, pColor, range, flags, rect);
+   state->keep_pending_clears = false;
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (rect || flags || image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT || image->plane_count != 1 ||
+       (image->vk.aspects != VK_IMAGE_ASPECT_COLOR_BIT &&
+        image->vk.aspects != VK_IMAGE_ASPECT_DEPTH_BIT) ||
+       range->aspectMask != image->vk.aspects ||
+       cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       state->pending_clear_count == ARRAY_SIZE(state->pending_clears)) {
+      return VK_SUCCESS;
+   }
+
+   state->pending_clears[state->pending_clear_count++] =
+      (struct pvr_pending_clear){
+         .image = image,
+         .transfer_cmd =
+            list_last_entry(state->current_sub_cmd->transfer.transfer_cmds,
+                            struct pvr_transfer_cmd,
+                            link),
+         .value = *value,
+      };
+
+   return VK_SUCCESS;
+}
+
 void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
                                   VkImage _image,
                                   VkImageLayout imageLayout,
@@ -1479,9 +1525,16 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_image, image, _image);
 
+   const VkClearValue value = { .color = *pColor };
+
    for (uint32_t i = 0; i < rangeCount; i++) {
-      const VkResult result =
-         pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0, NULL);
+      const VkResult result = pvr_clear_image(cmd_buffer,
+                                              image,
+                                              pColor,
+                                              &pRanges[i],
+                                              0,
+                                              NULL,
+                                              &value);
       if (result != VK_SUCCESS)
          return;
    }
@@ -1494,6 +1547,8 @@ void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
                                    const VkImageSubresourceRange *pRanges,
                                    const VkRect2D *rect)
 {
+   const VkClearValue value = { .depthStencil = *pDepthStencil };
+
    for (uint32_t i = 0; i < rangeCount; i++) {
       const VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
                                            VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -1515,9 +1570,13 @@ void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
       clear_ds.float32[0] = pDepthStencil->depth;
       clear_ds.uint32[1] = pDepthStencil->stencil;
 
-      result =
-         pvr_clear_image_range(cmd_buffer, image, &clear_ds, pRanges + i, flags,
-                               rect);
+      result = pvr_clear_image(cmd_buffer,
+                               image,
+                               &clear_ds,
+                               &pRanges[i],
+                               flags,
+                               rect,
+                               &value);
       if (result != VK_SUCCESS)
          return;
    }

@@ -14,9 +14,11 @@
 #ifndef PVR_PASS_H
 #define PVR_PASS_H
 
+#include "util/simple_mtx.h"
 #include "vk_object.h"
 
 #include "pvr_common.h"
+#include "pvr_macros.h"
 
 struct pvr_device;
 
@@ -98,6 +100,8 @@ struct pvr_render_subpass {
    uint32_t view_mask;
 };
 
+#define PVR_RENDER_PASS_MAX_CLEAR_VARIANTS 4
+
 struct pvr_render_pass {
    struct vk_object_base base;
 
@@ -125,11 +129,35 @@ struct pvr_render_pass {
     * pvr_render_pass::multiview_enabled.
     */
    bool multiview_enabled;
+
+   /* Same render pass, but with LOAD replaced by CLEAR for the attachments in
+    * the mask. Created on demand and owned by this pass. The variant is NULL if
+    * it can't be used.
+    */
+   simple_mtx_t clear_variants_mtx;
+   uint32_t clear_variant_count;
+   struct {
+      uint32_t attachment_mask;
+      struct pvr_render_pass *pass;
+   } clear_variants[PVR_RENDER_PASS_MAX_CLEAR_VARIANTS];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,
                                base,
                                VkRenderPass,
                                VK_OBJECT_TYPE_RENDER_PASS)
+
+struct pvr_device;
+
+#ifdef PVR_PER_ARCH
+
+const struct pvr_render_pass *
+   PVR_PER_ARCH(render_pass_get_clear_variant)(struct pvr_device *device,
+                                               struct pvr_render_pass *pass,
+                                               uint32_t attachment_mask);
+#   define pvr_arch_render_pass_get_clear_variant \
+      PVR_PER_ARCH(render_pass_get_clear_variant)
+
+#endif /* PVR_PER_ARCH */
 
 #endif /* PVR_PASS */

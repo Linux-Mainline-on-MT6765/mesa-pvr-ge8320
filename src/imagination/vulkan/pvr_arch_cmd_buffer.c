@@ -2889,6 +2889,9 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    if (vk_command_buffer_has_error(&cmd_buffer->vk))
       return vk_command_buffer_get_record_result(&cmd_buffer->vk);
 
+   if (!state->keep_pending_clears)
+      state->pending_clear_count = 0;
+
    pvr_cmd_buffer_update_barriers(cmd_buffer, type);
 
    /* TODO: Add proper support for joining consecutive event sub_cmd? */
@@ -3666,7 +3669,7 @@ static VkResult pvr_render_targets_dataset_init(
 
 static VkResult
 pvr_render_targets_init_for_render(struct pvr_device *device,
-                                   struct pvr_render_pass *pass,
+                                   const struct pvr_render_pass *pass,
                                    struct pvr_framebuffer *framebuffer)
 {
    for (uint32_t i = 0; i < pass->hw_setup->render_count; i++) {
@@ -3887,22 +3890,27 @@ pvr_cmd_buffer_clear_values_alloc(struct pvr_cmd_buffer *cmd_buffer,
 
 static VkResult
 pvr_cmd_buffer_set_clear_values(struct pvr_cmd_buffer *cmd_buffer,
-                                const VkRenderPassBeginInfo *pRenderPassBegin)
+                                const VkRenderPassBeginInfo *pRenderPassBegin,
+                                uint32_t folded_mask,
+                                const VkClearValue *folded_values)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-   const size_t size = pRenderPassBegin->clearValueCount *
-                       sizeof(*state->render_pass_info.clear_values);
    VkResult result;
 
-   result =
-      pvr_cmd_buffer_clear_values_alloc(cmd_buffer,
-                                        pRenderPassBegin->clearValueCount);
+   result = pvr_cmd_buffer_clear_values_alloc(
+      cmd_buffer,
+      MAX2(pRenderPassBegin->clearValueCount, util_last_bit(folded_mask)));
    if (result != VK_SUCCESS)
       return result;
 
-   memcpy(state->render_pass_info.clear_values,
-          pRenderPassBegin->pClearValues,
-          size);
+   if (pRenderPassBegin->clearValueCount) {
+      typed_memcpy(state->render_pass_info.clear_values,
+                   pRenderPassBegin->pClearValues,
+                   pRenderPassBegin->clearValueCount);
+   }
+
+   u_foreach_bit (i, folded_mask)
+      state->render_pass_info.clear_values[i] = folded_values[i];
 
    return result;
 }
@@ -4293,6 +4301,115 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
    return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
 }
 
+static VkResult
+pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+                                    uint32_t src_stage_mask,
+                                    uint32_t dst_stage_mask);
+
+/**
+ * \brief Replaces preceding full image clears by clears of the render pass.
+ *
+ * A clear is only removed if the render starts by loading the whole cleared
+ * image and stores it again, with nothing accessing the image in between.
+ *
+ * \param[in] cmd_buffer Command buffer, before the render has been set up.
+ * \param[in] pass Render pass.
+ * \param[in] attachments Attachments of the render pass.
+ * \param[in] render_area Render area.
+ * \param[out] clear_values Clear values, only set for the returned mask.
+ * \param[out] mask_out Mask of attachments to be cleared by the render.
+ * \return The render pass to use.
+ */
+static const struct pvr_render_pass *
+pvr_fold_pending_clears(struct pvr_cmd_buffer *cmd_buffer,
+                        struct pvr_render_pass *pass,
+                        struct pvr_image_view *const *attachments,
+                        const VkRect2D *render_area,
+                        VkClearValue clear_values[static PVR_MAX_PENDING_CLEARS],
+                        uint32_t *mask_out)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_transfer_cmd *folded[PVR_MAX_PENDING_CLEARS];
+   const struct pvr_render_pass *variant;
+   uint32_t folded_count = 0;
+   uint32_t mask = 0;
+
+   *mask_out = 0;
+
+   if (!state->pending_clear_count ||
+       pass->attachment_count > PVR_MAX_PENDING_CLEARS) {
+      return pass;
+   }
+
+   for (uint32_t i = 0; i < pass->attachment_count; i++) {
+      const struct pvr_render_pass_attachment *attachment =
+         &pass->attachments[i];
+      const struct pvr_image_view *iview = attachments[i];
+      const struct vk_image *image = iview->vk.image;
+
+      if (attachment->load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
+          attachment->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+          iview->vk.format != image->format ||
+          attachment->vk_format != image->format || render_area->offset.x ||
+          render_area->offset.y ||
+          render_area->extent.width != image->extent.width ||
+          render_area->extent.height != image->extent.height) {
+         continue;
+      }
+
+      for (uint32_t j = 0; j < state->pending_clear_count; j++) {
+         const struct pvr_pending_clear *clear = &state->pending_clears[j];
+
+         if (&clear->image->vk != image)
+            continue;
+
+         mask |= BITFIELD_BIT(i);
+         clear_values[i] = clear->value;
+         folded[folded_count++] = clear->transfer_cmd;
+         break;
+      }
+   }
+
+   /* An image can't be used by more than one attachment. */
+   if (!mask || util_bitcount(mask) != folded_count)
+      return pass;
+
+   for (uint32_t i = 1; i < folded_count; i++) {
+      for (uint32_t j = 0; j < i; j++) {
+         if (folded[i] == folded[j])
+            return pass;
+      }
+   }
+
+   variant =
+      pvr_arch_render_pass_get_clear_variant(cmd_buffer->device, pass, mask);
+   if (!variant)
+      return pass;
+
+   /* The clears may have been a link in a chain of dependencies between earlier
+    * work and this render.
+    */
+   if (pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
+                                           PVR_PIPELINE_STAGE_FRAG_BIT |
+                                              PVR_PIPELINE_STAGE_COMPUTE_BIT |
+                                              PVR_PIPELINE_STAGE_TRANSFER_BIT,
+                                           PVR_PIPELINE_STAGE_GEOM_BIT |
+                                              PVR_PIPELINE_STAGE_FRAG_BIT) !=
+       VK_SUCCESS) {
+      return pass;
+   }
+
+   for (uint32_t i = 0; i < folded_count; i++) {
+      list_del(&folded[i]->link);
+      vk_free(&cmd_buffer->vk.pool->alloc, folded[i]);
+   }
+
+   state->pending_clear_count = 0;
+   *mask_out = mask;
+
+   return variant;
+}
+
 void PVR_PER_ARCH(CmdBeginRenderPass2)(
    VkCommandBuffer commandBuffer,
    const VkRenderPassBeginInfo *pRenderPassBeginInfo,
@@ -4301,16 +4418,33 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    VK_FROM_HANDLE(pvr_framebuffer,
                   framebuffer,
                   pRenderPassBeginInfo->framebuffer);
-   VK_FROM_HANDLE(pvr_render_pass, pass, pRenderPassBeginInfo->renderPass);
+   VK_FROM_HANDLE(pvr_render_pass, base_pass, pRenderPassBeginInfo->renderPass);
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    const struct pvr_renderpass_hwsetup_subpass *hw_subpass;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkClearValue folded_values[PVR_MAX_PENDING_CLEARS];
+   const struct pvr_render_pass *pass = base_pass;
+   uint32_t folded_mask;
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    assert(!state->render_pass_info.pass);
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+
+   result = pvr_cmd_buffer_attachments_setup(cmd_buffer,
+                                             pass,
+                                             framebuffer,
+                                             pRenderPassBeginInfo);
+   if (result != VK_SUCCESS)
+      return;
+
+   pass = pvr_fold_pending_clears(cmd_buffer,
+                                  base_pass,
+                                  state->render_pass_info.attachments,
+                                  &pRenderPassBeginInfo->renderArea,
+                                  folded_values,
+                                  &folded_mask);
 
    /* FIXME: Create a separate function for everything using pass->subpasses,
     * look at cmd_buffer_begin_subpass() for example. */
@@ -4325,13 +4459,6 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    state->render_pass_info.isp_userpass = pass->subpasses[0].isp_userpass;
    state->dirty.isp_userpass = true;
 
-   result = pvr_cmd_buffer_attachments_setup(cmd_buffer,
-                                             pass,
-                                             framebuffer,
-                                             pRenderPassBeginInfo);
-   if (result != VK_SUCCESS)
-      return;
-
    result =
       pvr_render_targets_init_for_render(cmd_buffer->device, pass, framebuffer);
    if (result != VK_SUCCESS) {
@@ -4339,7 +4466,10 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
       return;
    }
 
-   result = pvr_cmd_buffer_set_clear_values(cmd_buffer, pRenderPassBeginInfo);
+   result = pvr_cmd_buffer_set_clear_values(cmd_buffer,
+                                            pRenderPassBeginInfo,
+                                            folded_mask,
+                                            folded_values);
    if (result != VK_SUCCESS)
       return;
 
@@ -5273,15 +5403,74 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    return VK_SUCCESS;
 }
 
+/* Forget the clears of the images in this memory range. */
+void PVR_PER_ARCH(cmd_buffer_drop_pending_clears)(
+   struct pvr_cmd_buffer *cmd_buffer,
+   pvr_dev_addr_t dev_addr,
+   uint64_t size)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   uint32_t count = 0;
+
+   for (uint32_t i = 0; i < state->pending_clear_count; i++) {
+      const struct pvr_image *image = state->pending_clears[i].image;
+
+      if (dev_addr.addr < image->dev_addr.addr + image->total_size &&
+          image->dev_addr.addr < dev_addr.addr + size) {
+         continue;
+      }
+
+      state->pending_clears[count++] = state->pending_clears[i];
+   }
+
+   state->pending_clear_count = count;
+}
+
+/* Returns false if the memory range of the surface isn't known. */
+static bool
+pvr_drop_surface_pending_clears(struct pvr_cmd_buffer *cmd_buffer,
+                                const struct pvr_transfer_cmd_surface *surface)
+{
+   if (surface->mem_layout != PVR_MEMLAYOUT_LINEAR || surface->depth > 1 ||
+       surface->sample_count > 1 ||
+       vk_format_get_plane_count(surface->vk_format) != 1) {
+      return false;
+   }
+
+   const uint64_t row_texels = MAX2(surface->stride, surface->width);
+   pvr_arch_cmd_buffer_drop_pending_clears(
+      cmd_buffer,
+      surface->dev_addr,
+      row_texels * surface->height * vk_format_get_blocksize(surface->vk_format));
+
+   return true;
+}
+
 VkResult
 pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                      struct pvr_transfer_cmd *transfer_cmd)
 {
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const bool keep_pending_clears = state->keep_pending_clears;
    struct pvr_sub_cmd_transfer *sub_cmd;
    VkResult result;
 
+   /* Applications upload small buffers between the clears and the render. */
+   if (!keep_pending_clears && state->pending_clear_count) {
+      bool keep = pvr_drop_surface_pending_clears(cmd_buffer, &transfer_cmd->dst);
+
+      for (uint32_t i = 0; keep && i < transfer_cmd->source_count; i++) {
+         keep = pvr_drop_surface_pending_clears(
+            cmd_buffer,
+            &transfer_cmd->sources[i].surface);
+      }
+
+      state->keep_pending_clears = keep;
+   }
+
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+   state->keep_pending_clears = keep_pending_clears;
    if (result != VK_SUCCESS)
       return result;
 
@@ -9473,10 +9662,14 @@ pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
                                     uint32_t src_stage_mask,
                                     uint32_t dst_stage_mask)
 {
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
 
+   /* Barriers don't access any image. */
+   state->keep_pending_clears = true;
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
+   state->keep_pending_clears = false;
    if (result != VK_SUCCESS)
       return result;
 
@@ -10054,6 +10247,9 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+
+   /* The secondaries may access any image. */
+   state->pending_clear_count = 0;
 
    /* Reset the CPU copy of the most recent PPP state of the primary command
     * buffer.
