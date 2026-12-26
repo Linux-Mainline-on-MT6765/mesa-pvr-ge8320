@@ -1405,7 +1405,7 @@ bool pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    /* Before sinking, which would move the discard condition down. */
    if (nir->info.stage == MESA_SHADER_FRAGMENT && !internal &&
        data->fs.uses.demote) {
-      NIR_PASS(_, nir, pco_nir_opt_discard_exit);
+      NIR_PASS(_, nir, pco_nir_opt_discard_exit, &data->fs);
    }
 
    nir_move_options move_options = nir_move_const_undef | nir_move_copies |

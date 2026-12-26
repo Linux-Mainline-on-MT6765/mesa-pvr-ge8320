@@ -1698,6 +1698,45 @@ enum discard_exit_flag {
    DISCARD_EXIT_FB, /* Depends on a framebuffer read, has to stay outside. */
 };
 
+/**
+ * \brief Checks if the framebuffer reads can be skipped as well.
+ *
+ * Only plain reads of a single on-chip render target qualify. Every pixel still
+ * goes through the overlap check afterwards, with the unconditional write of
+ * the pixel output. Tile buffers and input attachments keep their reads outside
+ * of the branch.
+ */
+static bool can_skip_fb(nir_function_impl *impl, const pco_fs_data *fs)
+{
+   int location = -1;
+
+   if (fs->output_tile_buffers || fs->ia_tile_buffers)
+      return false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_output &&
+             intr->intrinsic != nir_intrinsic_store_output) {
+            continue;
+         }
+
+         int intr_location = nir_intrinsic_io_semantics(intr).location;
+         if (intr_location < FRAG_RESULT_DATA0 ||
+             (location >= 0 && intr_location != location)) {
+            return false;
+         }
+
+         location = intr_location;
+      }
+   }
+
+   return true;
+}
+
 static bool src_is_not_fb(nir_src *src, UNUSED void *data)
 {
    return nir_def_instr(src->ssa)->pass_flags != DISCARD_EXIT_FB;
@@ -1707,7 +1746,7 @@ static bool src_is_not_fb(nir_src *src, UNUSED void *data)
  * varying iteration need all the pixels of a quad (or their own scheduling), so
  * they aren't listed here.
  */
-static bool can_skip_instr(nir_instr *instr)
+static bool can_skip_instr(nir_instr *instr, bool skip_fb)
 {
    switch (instr->type) {
    case nir_instr_type_alu:
@@ -1725,6 +1764,9 @@ static bool can_skip_instr(nir_instr *instr)
       case nir_intrinsic_pck_prog_pco:
       case nir_intrinsic_unpack_pco:
          return true;
+
+      case nir_intrinsic_load_output:
+         return skip_fb;
 
       default:
          return false;
@@ -1754,18 +1796,66 @@ static bool collect_outside_def(nir_def *def, void *data)
 }
 
 /**
+ * \brief Classifies everything between the discard condition and the feedback.
+ *
+ * \param[in] first Block with the discard condition.
+ * \param[in] begin Instruction before the region.
+ * \param[in] feedback ISP feedback instruction.
+ * \param[in] skip_fb Whether framebuffer reads can be skipped.
+ * \return True if there is enough to skip and nothing prevents it.
+ */
+static bool classify_region(nir_block *first,
+                            nir_instr *begin,
+                            nir_instr *feedback,
+                            bool skip_fb)
+{
+   unsigned alu_count = 0;
+   bool in_region = false;
+
+   for (nir_block *block = first; block; block = nir_block_cf_tree_next(block)) {
+      nir_foreach_instr (instr, block) {
+         if (instr == feedback)
+            break;
+
+         if (!in_region) {
+            in_region = instr == begin;
+            continue;
+         }
+
+         bool fb = instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_output;
+         if (!skip_fb && block == feedback->block &&
+             (fb || !nir_foreach_src(instr, src_is_not_fb, NULL))) {
+            instr->pass_flags = DISCARD_EXIT_FB;
+            continue;
+         }
+
+         if (!can_skip_instr(instr, skip_fb))
+            return false;
+
+         instr->pass_flags = DISCARD_EXIT_SKIP;
+         alu_count += instr->type == nir_instr_type_alu;
+      }
+   }
+
+   return alu_count >= DISCARD_EXIT_MIN_ALU;
+}
+
+/**
  * \brief Skips the color calculation once all pixels have been discarded.
  *
  * The ISP feedback and the pixel output are always reached, only pure
- * calculations between the final discard condition and the first framebuffer
- * read (or the ISP feedback) are moved behind a branch. The branch is taken when
- * no instance in the task is left; pixels that are discarded in a task with live
- * pixels are masked but save nothing.
+ * calculations between the final discard condition and the ISP feedback are
+ * moved behind a branch, including the blending when possible. The branch is
+ * taken when no instance in the task is left; pixels that are discarded in a
+ * task with live pixels are masked but save nothing.
  *
  * \param[in,out] shader NIR shader.
+ * \param[in] fs Fragment shader data.
  * \return True if the pass made progress.
  */
-bool pco_nir_opt_discard_exit(nir_shader *shader)
+bool pco_nir_opt_discard_exit(nir_shader *shader, const pco_fs_data *fs)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -1806,48 +1896,24 @@ bool pco_nir_opt_discard_exit(nir_shader *shader)
    if (first->cf_node.parent != &impl->cf_node)
       return nir_no_progress(impl);
 
-   /* Classify everything between the condition and the feedback. */
    nir_builder b =
       nir_builder_at(nir_after_instr_and_phis(nir_def_instr(discard)));
    nir_instr *begin = nir_def_instr(nir_imm_int(&b, 0));
    begin->pass_flags = DISCARD_EXIT_KEEP;
 
-   unsigned alu_count = 0;
-   bool in_region = false;
-   for (nir_block *block = first; block; block = nir_block_cf_tree_next(block)) {
-      nir_foreach_instr (instr, block) {
-         if (instr == &feedback->instr)
-            break;
-
-         if (!in_region) {
-            in_region = instr == begin;
-            continue;
-         }
-
-         bool fb = instr->type == nir_instr_type_intrinsic &&
-                   nir_instr_as_intrinsic(instr)->intrinsic ==
-                      nir_intrinsic_load_output;
-         if (block == last && (fb || !nir_foreach_src(instr, src_is_not_fb, NULL))) {
-            instr->pass_flags = DISCARD_EXIT_FB;
-            continue;
-         }
-
-         if (!can_skip_instr(instr)) {
-            nir_instr_remove(begin);
-            return nir_no_progress(impl);
-         }
-
-         instr->pass_flags = DISCARD_EXIT_SKIP;
-         alu_count += instr->type == nir_instr_type_alu;
-      }
-   }
-
-   if (alu_count < DISCARD_EXIT_MIN_ALU) {
+   /* The blending alone isn't worth the branch, it's only skipped in addition. */
+   if (!classify_region(first, begin, &feedback->instr, false)) {
       nir_instr_remove(begin);
       return nir_no_progress(impl);
    }
 
-   /* Leave the framebuffer reads and their users right before the feedback. */
+   if (can_skip_fb(impl, fs) &&
+       !classify_region(first, begin, &feedback->instr, true)) {
+      ASSERTED bool skip = classify_region(first, begin, &feedback->instr, false);
+      assert(skip);
+   }
+
+   /* Leave the remaining framebuffer reads and their users right before the feedback. */
    b.cursor = nir_before_instr(&feedback->instr);
    nir_instr *end = nir_def_instr(nir_imm_int(&b, 0));
    end->pass_flags = DISCARD_EXIT_KEEP;

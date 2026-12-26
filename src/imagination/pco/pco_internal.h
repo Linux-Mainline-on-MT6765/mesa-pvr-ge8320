@@ -1860,7 +1860,7 @@ bool pco_nir_pfo(nir_shader *shader,
                  pco_fs_data *fs,
                  bool isp_feedback,
                  bool alpha_to_one);
-bool pco_nir_opt_discard_exit(nir_shader *shader);
+bool pco_nir_opt_discard_exit(nir_shader *shader, const pco_fs_data *fs);
 bool pco_nir_point_size(nir_shader *shader);
 bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
