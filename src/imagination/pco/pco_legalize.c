@@ -87,6 +87,51 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
 }
 
 /**
+ * \brief Try to avoid a mov by swapping the multiplicands/addends.
+ *
+ * Shared, coeff, index and pixout registers can't be read through S1. Both
+ * source mappings have to become legal; otherwise a mov is needed anyway and
+ * swapping could only move it around (or make the pass loop forever).
+ *
+ * \param[in,out] instr PCO instr.
+ * \return True if the sources were swapped.
+ */
+static bool try_swap_srcs(pco_instr *instr)
+{
+   pco_ref *src0 = &instr->src[0];
+   pco_ref *src1 = &instr->src[1];
+
+   switch (instr->op) {
+   case PCO_OP_FMAD:
+      /* Both multiplicands support the same modifiers. */
+      break;
+
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+      /* Only the first source supports neg and flr. */
+      if (src0->neg || src0->flr)
+         return false;
+      break;
+
+   default:
+      return false;
+   }
+
+   if (ref_src_map_valid(*src0, PCO_IO_S0, NULL) &&
+       ref_src_map_valid(*src1, PCO_IO_S1, NULL)) {
+      return false;
+   }
+
+   if (!ref_src_map_valid(*src1, PCO_IO_S0, NULL) ||
+       !ref_src_map_valid(*src0, PCO_IO_S1, NULL)) {
+      return false;
+   }
+
+   SWAP(*src0, *src1);
+   return true;
+}
+
+/**
  * \brief Try to legalize an instruction's hardware source mappings.
  *
  * \param[in,out] instr PCO instr.
@@ -96,7 +141,7 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
 static bool try_legalize_src_mappings(pco_instr *instr,
                                       const struct pco_op_info *info)
 {
-   bool progress = false;
+   bool progress = try_swap_srcs(instr);
    bool needs_s124;
 
    /* Check dests. */
