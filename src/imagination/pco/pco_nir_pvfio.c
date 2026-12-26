@@ -1687,3 +1687,219 @@ bool pco_nir_link_multiview(nir_shader *producer,
 
    return true;
 }
+
+/* Don't add control flow to skip less than this many ALU instructions. */
+#define DISCARD_EXIT_MIN_ALU 16
+
+/* pass_flags used by pco_nir_opt_discard_exit. */
+enum discard_exit_flag {
+   DISCARD_EXIT_KEEP = 0, /* Outside of the skipped region. */
+   DISCARD_EXIT_SKIP, /* Skipped when every pixel is discarded. */
+   DISCARD_EXIT_FB, /* Depends on a framebuffer read, has to stay outside. */
+};
+
+static bool src_is_not_fb(nir_src *src, UNUSED void *data)
+{
+   return nir_def_instr(src->ssa)->pass_flags != DISCARD_EXIT_FB;
+}
+
+/* Only pure per-pixel instructions may be skipped. Derivatives, sampling and
+ * varying iteration need all the pixels of a quad (or their own scheduling), so
+ * they aren't listed here.
+ */
+static bool can_skip_instr(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_phi:
+   case nir_instr_type_undef:
+      return true;
+
+   case nir_instr_type_intrinsic:
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_dma_ld_pco:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_pack_pco:
+      case nir_intrinsic_pck_prog_pco:
+      case nir_intrinsic_unpack_pco:
+         return true;
+
+      default:
+         return false;
+      }
+
+   default:
+      return false;
+   }
+}
+
+static bool is_used_outside(nir_def *def)
+{
+   nir_foreach_use (src, def) {
+      if (nir_src_use_instr(src)->pass_flags != DISCARD_EXIT_SKIP)
+         return true;
+   }
+
+   return false;
+}
+
+static bool collect_outside_def(nir_def *def, void *data)
+{
+   if (is_used_outside(def))
+      util_dynarray_append((struct util_dynarray *)data, def);
+
+   return true;
+}
+
+/**
+ * \brief Skips the color calculation once all pixels have been discarded.
+ *
+ * The ISP feedback and the pixel output are always reached, only pure
+ * calculations between the final discard condition and the first framebuffer
+ * read (or the ISP feedback) are moved behind a branch. The branch is taken when
+ * no instance in the task is left; pixels that are discarded in a task with live
+ * pixels are masked but save nothing.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_opt_discard_exit(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_block *last = nir_impl_last_block(impl);
+   nir_intrinsic_instr *feedback = NULL;
+
+   /* The preamble is never changed. */
+   nir_foreach_function_impl (other, shader) {
+      if (other != impl)
+         nir_no_progress(other);
+   }
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         instr->pass_flags = DISCARD_EXIT_KEEP;
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_isp_feedback_pco) {
+            continue;
+         }
+
+         if (feedback || block != last)
+            return nir_no_progress(impl);
+         feedback = nir_instr_as_intrinsic(instr);
+      }
+   }
+
+   /* The depth is needed for the feedback, keep those shaders as they are. */
+   if (!feedback || nir_src_is_undef(feedback->src[0]) ||
+       nir_src_is_const(feedback->src[0]) ||
+       !nir_src_is_undef(feedback->src[1])) {
+      return nir_no_progress(impl);
+   }
+
+   nir_def *discard = feedback->src[0].ssa;
+   nir_block *first = nir_def_instr(discard)->block;
+   if (first->cf_node.parent != &impl->cf_node)
+      return nir_no_progress(impl);
+
+   /* Classify everything between the condition and the feedback. */
+   nir_builder b =
+      nir_builder_at(nir_after_instr_and_phis(nir_def_instr(discard)));
+   nir_instr *begin = nir_def_instr(nir_imm_int(&b, 0));
+   begin->pass_flags = DISCARD_EXIT_KEEP;
+
+   unsigned alu_count = 0;
+   bool in_region = false;
+   for (nir_block *block = first; block; block = nir_block_cf_tree_next(block)) {
+      nir_foreach_instr (instr, block) {
+         if (instr == &feedback->instr)
+            break;
+
+         if (!in_region) {
+            in_region = instr == begin;
+            continue;
+         }
+
+         bool fb = instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_output;
+         if (block == last && (fb || !nir_foreach_src(instr, src_is_not_fb, NULL))) {
+            instr->pass_flags = DISCARD_EXIT_FB;
+            continue;
+         }
+
+         if (!can_skip_instr(instr)) {
+            nir_instr_remove(begin);
+            return nir_no_progress(impl);
+         }
+
+         instr->pass_flags = DISCARD_EXIT_SKIP;
+         alu_count += instr->type == nir_instr_type_alu;
+      }
+   }
+
+   if (alu_count < DISCARD_EXIT_MIN_ALU) {
+      nir_instr_remove(begin);
+      return nir_no_progress(impl);
+   }
+
+   /* Leave the framebuffer reads and their users right before the feedback. */
+   b.cursor = nir_before_instr(&feedback->instr);
+   nir_instr *end = nir_def_instr(nir_imm_int(&b, 0));
+   end->pass_flags = DISCARD_EXIT_KEEP;
+
+   struct util_dynarray outside = { 0 };
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->pass_flags == DISCARD_EXIT_FB) {
+            nir_instr_move(nir_before_instr(&feedback->instr), instr);
+            instr->pass_flags = DISCARD_EXIT_KEEP;
+         } else if (instr->pass_flags == DISCARD_EXIT_SKIP) {
+            /* Constants are free and may be required to stay constant. */
+            if ((instr->type == nir_instr_type_load_const ||
+                 instr->type == nir_instr_type_undef) &&
+                is_used_outside(nir_instr_def(instr))) {
+               nir_instr_move(nir_before_instr(begin), instr);
+               instr->pass_flags = DISCARD_EXIT_KEEP;
+            } else {
+               nir_foreach_def(instr, collect_outside_def, &outside);
+            }
+         }
+      }
+   }
+
+   nir_cf_list skipped;
+   nir_cf_extract(&skipped, nir_after_instr(begin), nir_before_instr(end));
+
+   b.cursor = nir_after_instr(begin);
+   nir_if *nif = nir_push_if(&b, discard);
+   nif->control = nir_selection_control_dont_flatten;
+   nir_pop_if(&b, nif);
+   nir_cf_reinsert(&skipped, nir_before_cf_list(&nif->else_list));
+
+   /* Discarded pixels never use the skipped results, zero is good enough. */
+   util_dynarray_foreach (&outside, nir_def *, _def) {
+      nir_def *def = *_def;
+
+      b.cursor = nir_after_block(nir_if_last_then_block(nif));
+      nir_def *zero = nir_imm_zero(&b, def->num_components, def->bit_size);
+      b.cursor = nir_before_instr(end);
+      nir_def *phi = nir_if_phi(&b, zero, def);
+
+      nir_foreach_use_safe (src, def) {
+         nir_instr *use = nir_src_use_instr(src);
+         if (use->pass_flags != DISCARD_EXIT_SKIP && use != nir_def_instr(phi))
+            nir_src_rewrite(src, phi);
+      }
+   }
+   util_dynarray_fini(&outside);
+
+   nir_instr_remove(begin);
+   nir_instr_remove(end);
+
+   return nir_progress(true, impl, nir_metadata_none);
+}

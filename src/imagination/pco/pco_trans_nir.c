@@ -4515,6 +4515,7 @@ static void trans_if(trans_ctx *tctx,
 
    pif->cond = pco_ref_nir_src_t(&nif->condition, tctx);
    assert(pco_ref_is_scalar(pif->cond));
+   pif->force_branch = nif->control == nir_selection_control_dont_flatten;
 
    bool has_then = !nir_cf_list_is_empty_block(&nif->then_list);
    bool has_else = !nir_cf_list_is_empty_block(&nif->else_list);

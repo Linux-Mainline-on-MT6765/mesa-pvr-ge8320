@@ -95,7 +95,7 @@ static inline bool body_has_non_preds(struct list_head *body)
 
 static inline bool can_pred_exec(pco_if *pif)
 {
-   if (PCO_DEBUG(NO_PRED_CF))
+   if (PCO_DEBUG(NO_PRED_CF) || pif->force_branch)
       return false;
 
    /* Skip if there is any nesting. */

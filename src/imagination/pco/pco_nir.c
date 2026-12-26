@@ -1012,6 +1012,14 @@ clamp_gallium_frag_depth(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static bool is_demote(UNUSED nir_builder *b,
+                      nir_intrinsic_instr *intr,
+                      UNUSED void *cb_data)
+{
+   return intr->intrinsic == nir_intrinsic_demote ||
+          intr->intrinsic == nir_intrinsic_demote_if;
+}
+
 /* Run after blend lowering (which can introduce destination reads), but
  * before synthetic sample-mask discards obscure real coverage changes.
  */
@@ -1227,6 +1235,9 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
 
+      data->fs.uses.demote =
+         nir_shader_intrinsics_pass(nir, is_demote, nir_metadata_all, NULL);
+
       /* Without a coverage change, the ISP tag already carries the
        * raster coverage. Keep the shader's own helper/derivative handling;
        * only the synthetic sample check and ISP feedback are unnecessary.
@@ -1390,6 +1401,12 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
 bool pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
+
+   /* Before sinking, which would move the discard condition down. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !internal &&
+       data->fs.uses.demote) {
+      NIR_PASS(_, nir, pco_nir_opt_discard_exit);
+   }
 
    nir_move_options move_options = nir_move_const_undef | nir_move_copies |
                                    nir_move_comparisons | nir_move_alu;
