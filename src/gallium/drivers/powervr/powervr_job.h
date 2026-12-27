@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "pipe/p_defines.h"
+#include "pipe/p_state.h"
 
 #include "pvr_types.h"
 #include "winsys/pvr_drm.h"
@@ -39,6 +40,13 @@ struct powervr_job_programs {
    uint32_t usc_unified_size;
 };
 
+struct powervr_border_entry {
+   union pipe_color_union color;
+   enum pipe_format format;
+   uint32_t refcount;
+   bool is_int;
+};
+
 struct powervr_job_ctx {
    struct pvr_drm_ctx *ctx;
 
@@ -46,6 +54,8 @@ struct powervr_job_ctx {
    struct powervr_local_bo vdm_state;
    struct powervr_local_bo geom_state;
    struct powervr_local_bo border;
+   uint64_t border_used;
+   struct powervr_border_entry border_entries[POWERVR_BORDER_TABLE_ENTRIES];
 
    /* Shared-storing code and the store/resume USC binaries stay resident for
     * the lifetime of the render context; release them in fini.

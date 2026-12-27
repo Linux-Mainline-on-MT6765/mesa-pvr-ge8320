@@ -192,6 +192,10 @@ powervr_unpublished_fence(struct powervr_screen *screen,
 bool powervr_share_bo(struct powervr_screen *screen, struct pvr_drm_bo *bo);
 bool powervr_wait_unpublished(struct powervr_screen *screen,
                               struct pvr_drm_bo *bo, bool write, bool dontblock);
+bool powervr_wait_other_contexts(struct powervr_screen *screen,
+                                 const struct powervr_context *ctx,
+                                 const struct pvr_drm_bo *bo,
+                                 bool cpu_write, bool dontblock);
 
 /* Bounded resident-pressure recovery: reap completed owners without blocking,
  * trim idle storage, wait at most the oldest excess render (or one oldest

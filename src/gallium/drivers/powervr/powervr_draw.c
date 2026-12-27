@@ -48,6 +48,7 @@
 #include "winsys/pvr_drm.h"
 
 #include "powervr_batch.h"
+#include "powervr_clear.h"
 #include "powervr_context.h"
 #include "powervr_fb.h"
 #include "powervr_format.h"
@@ -706,6 +707,8 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    struct powervr_vs_pds_key key = { 0 };
    struct powervr_vs_pds_entry *entry;
    struct pvr_vs_binding bindings[PIPE_MAX_ATTRIBS] = { 0 };
+   pvr_dev_addr_t vb_addr[PIPE_MAX_ATTRIBS] = { 0 };
+   uint8_t dma_vb[PIPE_MAX_ATTRIBS];
    unsigned upload_sizes[PIPE_MAX_ATTRIBS] = { 0 };
    struct pvr_vs_template_sizes sizes;
    struct pvr_vs_template *t;
@@ -726,7 +729,6 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
       .usc_heap_size = pvr_drm_heap_size(usc_heap),
    };
    uint32_t dma_count = 0;
-   uint32_t binding_count = 0;
 
    pvr_pds_setup_doutu(&input.usc_task_control,
                         0,
@@ -750,7 +752,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          continue;
 
       const unsigned b = elem->vertex_buffer_index;
-      if (b >= ctx->num_vbufs || b >= ARRAY_SIZE(bindings) ||
+      if (b >= ctx->num_vbufs || b >= ARRAY_SIZE(vb_addr) ||
           elem->src_stride > UINT16_MAX)
          return false;
 
@@ -776,7 +778,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
              end > INT32_MAX || end > SIZE_MAX - vb->buffer_offset)
             return false;
          upload_sizes[b] = MAX2(upload_sizes[b], (unsigned)end);
-      } else if (!bindings[b].bound) {
+      } else {
          /* Resource VMAs (including PRIME mappings) are immutable for
           * their pinned lifetime. A new shader can activate another slot.
           */
@@ -790,18 +792,19 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
                                                vb->buffer_offset);
             p->resolved |= BITFIELD_BIT(b);
          }
-         bindings[b].addr = p->bases[b];
-         bindings[b].bound = true;
+         vb_addr[b] = p->bases[b];
       }
 
-      dma = &dmas[dma_count++];
+      dma_vb[dma_count] = b;
+      dma = &dmas[dma_count];
       *dma = (struct pvr_pds_vertex_dma){
          .offset = elem->src_offset,
          .stride = elem->src_stride,
          .size_in_dwords = attrib_range->count,
          .attrib_size_in_bytes = desc->block.bits / 8,
          .destination = attrib_range->start,
-         .binding_index = elem->vertex_buffer_index,
+         /* One binding per attribute: see the base instance offset below. */
+         .binding_index = dma_count++,
          .divisor = elem->instance_divisor ? elem->instance_divisor : 1,
       };
 
@@ -860,30 +863,44 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          .binding_index = dmas[i].binding_index,
          .divisor = dmas[i].divisor,
       };
-
-      binding_count = MAX2(binding_count, (uint32_t)dmas[i].binding_index + 1);
    }
 
-   for (uint32_t i = 0; i < binding_count; i++) {
+   for (uint32_t i = 0; i < ARRAY_SIZE(upload_sizes); i++) {
       if (!upload_sizes[i])
          continue;
 
       const struct pipe_vertex_buffer *vb = &ctx->vbufs[i];
       const uint8_t *data = vb->buffer.user;
       if (!powervr_upload_user_data(ctx, batch, data + vb->buffer_offset,
-                                    upload_sizes[i], 4, &bindings[i].addr))
+                                    upload_sizes[i], 4, &vb_addr[i]))
          return false;
-      bindings[i].bound = true;
    }
 
-   args.binding_count = binding_count;
+   /* An instanced attribute reads element base_instance + instance / divisor.
+    * Move its address instead of using the base instance variant of the PDS
+    * program: that one adds the base to the instance ID register, but
+    * gl_InstanceID must not include it. Wrap at the 40-bit VA size: other DMA
+    * fields sit above the address, and an absurd base must not reach them.
+    */
+   for (uint32_t i = 0; i < dma_count; i++) {
+      const uint64_t first = dmas[i].flags & PVR_PDS_VERTEX_DMA_FLAGS_INSTANCE_RATE
+         ? (uint64_t)params->base_instance * dmas[i].stride : 0;
+
+      bindings[i] = (struct pvr_vs_binding){
+         .addr = PVR_DEV_ADDR((vb_addr[dma_vb[i]].addr + first) &
+                              BITFIELD64_MASK(40)),
+         .bound = true,
+      };
+   }
+
+   args.binding_count = dma_count;
 
    entry = powervr_vs_pds_cache_find(&ctx->vs_pds_cache, &key);
    if (entry) {
       t = entry->t;
       code = entry->code;
    } else {
-      if (!pvr_vs_template_measure(&input, false, false, binding_count,
+      if (!pvr_vs_template_measure(&input, false, false, dma_count,
                                    dev_info, &sizes))
          return false;
 
@@ -895,7 +912,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          return false;
       }
 
-      if (!pvr_vs_template_emit(&input, false, false, binding_count, dev_info,
+      if (!pvr_vs_template_emit(&input, false, false, dma_count, dev_info,
                                 &sizes, t, sizes.template_bytes, code,
                                 sizes.code_dwords)) {
          FREE(t);
@@ -1126,14 +1143,27 @@ powervr_emit_fs_static_pds(struct powervr_batch *batch,
          };
       }
 
-      for (unsigned varying = VARYING_SLOT_VAR0;
-           varying < VARYING_SLOT_VAR0 + MAX_VARYING; varying++) {
+      for (unsigned varying = 0; varying < VARYING_SLOT_MAX; varying++) {
          pco_range fs_range = fs_data->fs.varyings[varying];
          pco_range vs_range = variant->vs_data.vs.varyings[varying];
          enum glsl_interp_mode interp = variant->fs_interp[varying];
          unsigned count, vtxout;
 
-         if (!fs_range.count || !vs_range.count)
+         if (varying == VARYING_SLOT_POS || !fs_range.count)
+            continue;
+
+         if (varying == VARYING_SLOT_PNTC) {
+            doutis[num_iterations++] = (struct pdsc_douti_src0){
+               .shademodel = PDSC_DOUTI_SHADEMODEL_GOURAUD,
+               .size = PDSC_DOUTI_SIZE_2D,
+               .dest = fs_range.start / ROGUE_USC_COEFFICIENT_SET_SIZE,
+               .point_sprite = true,
+               .last_issue = false,
+            };
+            continue;
+         }
+
+         if (!vs_range.count)
             continue;
 
          count = fs_range.count / ROGUE_USC_COEFFICIENT_SET_SIZE;
@@ -2495,7 +2525,7 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    struct powervr_screen *screen = ctx->screen;
    struct powervr_framebuffer_state *fb = batch->fb;
    struct pvr_clear_rt rts[PVR_MAX_COLOR_ATTACHMENTS];
-   struct pvr_rogue_usc_binary clear_usc;
+   const struct powervr_clear_shader *shader;
    struct powervr_pool_alloc code_alloc;
    struct powervr_variant clear_variant = { 0 };
    struct powervr_fs_pds fs = { 0 };
@@ -2516,24 +2546,21 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    if (!rt_count)
       return true;
 
-   if (!pvr_rogue_uscgen_color_clear(screen->pco, color, rts, rt_count,
-                                    &clear_usc))
+   shader = powervr_clear_cache_get(&ctx->clear_cache, screen->pco, color, rts,
+                                    rt_count);
+   if (!shader ||
+       !powervr_batch_upload_usc(batch, shader->code, shader->code_size,
+                                 &code_alloc))
       return false;
 
-   if (!powervr_batch_upload_usc(batch, clear_usc.code, clear_usc.code_size_B,
-                                 &code_alloc)) {
-      ralloc_free(clear_usc.shader);
-      return false;
-   }
-
-   clear_variant.fs_data = *pco_shader_data(clear_usc.shader);
+   clear_variant.fs_data = shader->data;
    /* Ordinary variants reserve the FS meta register in setup_fs_data. */
    clear_variant.fs_data.fs.meta = (pco_range){
       .start = clear_variant.fs_data.common.shareds++,
       .count = 1,
    };
    clear_variant.fs_usc = code_alloc;
-   clear_variant.fs_entry = clear_usc.entry_offset;
+   clear_variant.fs_entry = shader->entry_offset;
 
    fs_meta = powervr_fs_meta(ctx, &clear_variant.fs_data,
                              MAX2(fb->base.samples, 1));
@@ -2542,12 +2569,8 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
                                    PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2, false,
                                    &fs) ||
        !powervr_emit_fs_descriptors(batch, &clear_variant, fs_meta,
-                                     PCO_FRONT_FACE_OP_TRUE, &fs)) {
-      ralloc_free(clear_usc.shader);
+                                     PCO_FRONT_FACE_OP_TRUE, &fs))
       return false;
-   }
-
-   ralloc_free(clear_usc.shader);
 
    params->has_fs = true;
    powervr_ppp_set_fs_pds(params, &fs);

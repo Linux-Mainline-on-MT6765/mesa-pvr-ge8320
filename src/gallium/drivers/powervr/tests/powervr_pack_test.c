@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/macros.h"
@@ -20,8 +21,10 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "frontend/winsys_handle.h"
 
+#include "common/pvr_border.h"
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
+#include "hwdef/rogue_hw_utils.h"
 #define __pvr_address_type pvr_dev_addr_t
 #define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
 #define __pvr_make_address(addr_u64) PVR_DEV_ADDR(addr_u64)
@@ -346,7 +349,7 @@ use_gallium_abi(nir_shader *nir, pco_data *data, void *unused)
 static void
 test_fragment_feedback(const struct pvr_device_info *info)
 {
-   enum { OPAQUE, DISCARD, A2C, SAMPLE_MASK, DEPTH, BLEND, MSAA, VK };
+   enum { OPAQUE, DISCARD, A2C, SAMPLE_MASK, DEPTH, BLEND, MSAA, VK, VK_A2C };
    const struct {
       unsigned kind;
       uint32_t passtype;
@@ -358,7 +361,8 @@ test_fragment_feedback(const struct pvr_device_info *info)
       { DEPTH, ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK },
       { BLEND, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
       { MSAA, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
-      { VK, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { VK, ROGUE_TA_PASSTYPE_OPAQUE },
+      { VK_A2C, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
    };
    const struct pvr_device_runtime_info runtime = { 0 };
    pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
@@ -403,10 +407,11 @@ test_fragment_feedback(const struct pvr_device_info *info)
       };
       data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
       powervr_blend_options(&data.fs, &key);
+      const bool vk = kind == VK || kind == VK_A2C;
       const struct pco_lower_nir_opts opts = {
-         .is_vulkan = kind == VK,
-         .fs_1x_no_a2c = kind != A2C && kind != MSAA,
-         .lower_resources = kind == VK ? NULL : use_gallium_abi,
+         .is_vulkan = vk,
+         .fs_1x_no_a2c = kind != A2C && kind != MSAA && kind != VK_A2C,
+         .lower_resources = vk ? NULL : use_gallium_abi,
       };
       pco_preprocess_nir(pco, b.shader, &data);
       CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
@@ -427,11 +432,12 @@ test_fragment_feedback(const struct pvr_device_info *info)
             }
          }
       }
-      CHECK_EQ(feedback, kind != OPAQUE);
-      CHECK_EQ(!!vm, kind != OPAQUE);
-      CHECK_EQ(!!a2c, kind == A2C || kind == MSAA || kind == VK);
+      const bool opaque = kind == OPAQUE || kind == VK;
+      CHECK_EQ(feedback, !opaque);
+      CHECK_EQ(!!vm, !opaque);
+      CHECK_EQ(!!a2c, kind == A2C || kind == MSAA || kind == VK_A2C);
       CHECK_EQ(data.fs.uses.fbfetch, kind == BLEND);
-      CHECK_EQ(data.fs.uses.discard, kind != OPAQUE);
+      CHECK_EQ(data.fs.uses.discard, !opaque);
       CHECK_EQ(data.fs.uses.depth_feedback, kind == DEPTH);
 
       const struct powervr_ppp_params params = {
@@ -447,6 +453,58 @@ test_fragment_feedback(const struct pvr_device_info *info)
       CHECK_EQ(ispa.passtype, cases[i].passtype);
       ralloc_free(b.shader);
    }
+   ralloc_free(pco);
+}
+
+static void
+test_internal_discard_feedback(const struct pvr_device_info *info)
+{
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                   pco_nir_options(),
+                                                   "internal discard");
+   b.shader->info.internal = true;
+   nir_def *front = nir_load_front_face(&b, 1);
+   nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_vec4_type(), "color");
+   color->data.location = FRAG_RESULT_DATA0;
+   nir_discard_if(&b, front);
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_store_var(&b, color, nir_vec4(&b, one, one, one, one), 0xf);
+
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   const struct powervr_variant_key key = {
+      .fs_output_format = { PIPE_FORMAT_R8G8B8A8_UNORM },
+   };
+   data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
+   powervr_blend_options(&data.fs, &key);
+   const struct pco_lower_nir_opts opts = {
+      .is_vulkan = false,
+      .fs_1x_no_a2c = true,
+      .lower_resources = use_gallium_abi,
+   };
+   pco_preprocess_nir(pco, b.shader, &data);
+   CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
+   CHECK(pco_postprocess_nir(pco, b.shader, &data));
+
+   unsigned feedback = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_isp_feedback_pco) {
+            CHECK(!nir_src_is_undef(intr->src[0]));
+            feedback++;
+         }
+      }
+   }
+   CHECK_EQ(feedback, 1);
+   CHECK(data.fs.uses.discard);
+   CHECK_EQ(powervr_ppp_fs_passtype(&data.fs), ROGUE_TA_PASSTYPE_PUNCH_THROUGH);
+   ralloc_free(b.shader);
    ralloc_free(pco);
 }
 
@@ -1208,9 +1266,92 @@ test_large_array(const struct pvr_device_info *info)
 }
 
 static void
+test_large_array_zls(const struct pvr_device_info *info)
+{
+   struct powervr_resource res = {
+      .base = {
+         .target = PIPE_TEXTURE_2D_ARRAY,
+         .format = PIPE_FORMAT_Z24_UNORM_S8_UINT,
+         .width0 = 64, .height0 = 64, .depth0 = 1,
+         .array_size = 256, .last_level = 6,
+      },
+      .dev_addr = PVR_DEV_ADDR(UINT64_C(0x100000000)),
+   };
+   CHECK(powervr_layout_init(&res.layout, res.base.format, 64, 64, 1, 256, 6,
+                             true, 4096, 1));
+   CHECK(powervr_layout_array_offsets_fit(&res.layout));
+   CHECK(res.layout.layer_stride <= UINT32_MAX);
+   CHECK(res.layout.total_size - 1 <= UINT32_MAX);
+   CHECK_EQ(res.layout.levels, 7);
+   CHECK_EQ(res.layout.level[0].width, 64);
+   CHECK_EQ(res.layout.level[2].width, 16);
+   CHECK_EQ(res.layout.level[6].width, 1);
+   CHECK_EQ(res.layout.level[6].offset,
+            res.layout.level[5].offset + (uint64_t)2 * 2 * 4);
+   CHECK_EQ(res.layout.layer_stride,
+            align64(res.layout.level[6].offset + 4, 4096));
+
+   /* Layer 255 at the smallest mip level. */
+   struct pipe_sampler_view templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY, .format = res.base.format,
+      .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      .u.tex = { .first_level = 6, .last_level = 6,
+                 .first_layer = 255, .last_layer = 255 },
+   };
+   struct powervr_sampler_view view = { 0 };
+   CHECK(powervr_pack_image_view(&view, &res.base, &templ, info));
+   struct ROGUE_TEXSTATE_IMAGE_WORD1 w;
+   uint32_t words[2];
+   memcpy(words, &view.words[1], sizeof(words));
+   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(words, &w);
+   const uint64_t view_addr = res.dev_addr.addr +
+      255 * res.layout.layer_stride;
+   const uint64_t layer_addr = view_addr + res.layout.level[6].offset;
+   CHECK_EQ(w.texaddr.addr, view_addr);
+   CHECK_EQ(w.baselevel, 6);
+   CHECK_EQ(w.depth, 0);
+   CHECK_EQ(view.meta[PCO_IMAGE_META_LAYER_SIZE], res.layout.layer_stride);
+
+   /* ZLS stride and extent for the 1x1 mip level. */
+   uint32_t zls_tiles_x, zls_tiles_y;
+   rogue_get_isp_num_tiles_xy(info, 1, align(1u, 32u), align(1u, 32u),
+                              &zls_tiles_x, &zls_tiles_y);
+   struct powervr_frag_params params = {
+      .pixel_event_data_dwords = pixel_event_data_dwords(),
+      .zls = {
+         .present = true, .has_depth = true, .has_stencil = true,
+         .x_extent = zls_tiles_x - 1, .y_extent = zls_tiles_y - 1,
+         .zload_addr = PVR_DEV_ADDR(layer_addr),
+         .sload_addr = PVR_DEV_ADDR(layer_addr),
+         .zls_stride = (uint32_t)res.layout.layer_stride,
+         .sls_stride = (uint32_t)res.layout.layer_stride,
+      },
+   };
+   powervr_zls_plan(&params.zls, true);
+   alignas(8) uint8_t stream[POWERVR_FRAG_STREAM_SIZE];
+   CHECK_EQ(powervr_vdm_pack_frag_stream(stream, &params, info), sizeof(stream));
+   struct ROGUE_CR_ISP_ZLSCTL ctl;
+   ROGUE_CR_ISP_ZLSCTL_unpack(stream + 32, &ctl);
+   CHECK_EQ(ctl.zlsextent_x_z, zls_tiles_x - 1);
+   CHECK_EQ(ctl.zlsextent_y_z, zls_tiles_y - 1);
+   uint32_t zls_stride, sls_stride;
+   memcpy(&zls_stride, stream + 368, 4);
+   memcpy(&sls_stride, stream + 372, 4);
+   CHECK_EQ(zls_stride, (uint32_t)res.layout.layer_stride);
+   CHECK_EQ(sls_stride, (uint32_t)res.layout.layer_stride);
+
+   /* A 256-layer 4096x4096 depth array exceeds the 32-bit span. */
+   CHECK(powervr_layout_init(&res.layout, res.base.format, 4096, 4096, 1,
+                             256, 0, true, 4096, 1));
+   CHECK(!powervr_layout_array_offsets_fit(&res.layout));
+}
+
+static void
 test_image_records(const struct pvr_device_info *info)
 {
    test_large_array(info);
+   test_large_array_zls(info);
    struct powervr_resource res = {
       .base = {
          .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
@@ -1412,7 +1553,7 @@ test_point_sampler(void)
 }
 
 static void
-test_sampler_lod(void)
+test_sampler_lod(const struct pvr_device_info *info)
 {
    struct powervr_sampler_state sampler = { 0 };
    struct ROGUE_TEXSTATE_SAMPLER_WORD0 word;
@@ -1423,7 +1564,7 @@ test_sampler_lod(void)
       .max_lod = 3.0f,
    };
 
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.minfilter, ROGUE_TEXSTATE_FILTER_LINEAR);
    CHECK_EQ(word.magfilter, ROGUE_TEXSTATE_FILTER_POINT);
@@ -1432,15 +1573,104 @@ test_sampler_lod(void)
    CHECK_EQ(word.maxlod, 16); /* 0.25 in 4.6 fixed point. */
 
    state.max_lod = 0.0f;
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.maxlod, 0);
 
    state.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
    state.max_lod = 3.0f;
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.maxlod, 3 * 64);
+
+   /* The advertised max_texture_lod_bias is the DADJUST range. */
+   state.lod_bias = 16.0f;
+   powervr_pack_sampler(&sampler, &state, info);
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
+   CHECK_EQ(word.dadjust, ROGUE_TEXSTATE_DADJUST_MAX_UINT);
+
+   state.lod_bias = -16.0f;
+   powervr_pack_sampler(&sampler, &state, info);
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
+   CHECK_EQ(word.dadjust, ROGUE_TEXSTATE_DADJUST_MIN_UINT);
+}
+
+static void
+test_border_table(const struct pvr_device_info *info)
+{
+   struct powervr_job_ctx job = { 0 };
+   uint8_t *map = calloc(1, POWERVR_BORDER_TABLE_SIZE);
+   CHECK(map != NULL);
+   if (!map)
+      return;
+   job.border.map = map;
+
+   powervr_border_table_init(&job, info);
+
+   union pipe_color_union builtin = { .f = { 0.0f, 0.0f, 0.0f, 0.0f } };
+   CHECK_EQ(powervr_border_table_get(&job, &builtin, false,
+                                     PIPE_FORMAT_R8G8B8A8_UNORM, info), 0);
+   CHECK_EQ(job.border_used, 0);
+
+   union pipe_color_union custom = { .f = { 0.3f, 0.7f, 0.2f, 0.5f } };
+   uint32_t first = powervr_border_table_get(&job, &custom, false,
+                                             PIPE_FORMAT_R8G8B8A8_UNORM, info);
+   CHECK(first >= PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES);
+   CHECK(job.border_used & (UINT64_C(1) << first));
+   CHECK_EQ(job.border_entries[first].refcount, 1);
+
+   uint32_t second = powervr_border_table_get(&job, &custom, false,
+                                              PIPE_FORMAT_R8G8B8A8_UNORM, info);
+   CHECK_EQ(second, first);
+   CHECK_EQ(job.border_entries[first].refcount, 2);
+
+   uint32_t other_format = powervr_border_table_get(&job, &custom, false,
+                                                    PIPE_FORMAT_R8G8B8A8_SRGB, info);
+   CHECK(other_format != first);
+   CHECK(other_format >= PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES);
+
+   powervr_border_table_release(&job, first);
+   CHECK_EQ(job.border_entries[first].refcount, 1);
+   powervr_border_table_release(&job, first);
+   CHECK(!(job.border_used & (UINT64_C(1) << first)));
+   powervr_border_table_release(&job, other_format);
+   CHECK_EQ(job.border_used, 0);
+
+   /* ETC2 gather with a custom border colour enables the shader fixup and
+    * carries the quantized alpha in the sampler metadata.
+    */
+   struct powervr_sampler_state sampler = { 0 };
+   struct pipe_sampler_state state = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+      .border_color = custom,
+      .border_color_format = PIPE_FORMAT_ETC2_RGB8,
+   };
+   sampler.border_index = powervr_border_table_get(&job, &custom, false,
+                                                   state.border_color_format,
+                                                   info);
+   powervr_pack_sampler(&sampler, &state, info);
+   uint32_t meta = sampler.meta[PCO_SAMPLER_META_COMPARE_OP];
+   CHECK(meta & PCO_SAMPLER_BORDER_GATHER);
+   CHECK_EQ((meta >> PCO_SAMPLER_BORDER_ALPHA_SHIFT) & 0xff, 128);
+   CHECK_EQ(sampler.meta[PCO_SAMPLER_META_BORDER_R], fui(0.3f));
+   CHECK_EQ(sampler.meta[PCO_SAMPLER_META_BORDER_G], fui(0.7f));
+   CHECK_EQ(sampler.meta[PCO_SAMPLER_META_BORDER_B], fui(0.2f));
+
+   /* Non-ETC2 formats rely on the custom palette entry instead. */
+   state.border_color_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   sampler.border_index = powervr_border_table_get(&job, &custom, false,
+                                                   state.border_color_format,
+                                                   info);
+   powervr_pack_sampler(&sampler, &state, info);
+   CHECK(!(sampler.meta[PCO_SAMPLER_META_COMPARE_OP] &
+           PCO_SAMPLER_BORDER_GATHER));
+
+   powervr_border_table_release(&job, sampler.border_index);
+   free(map);
 }
 
 /* The X8 RGBX/BGRX/XRGB/XBGR scanout formats have no shared-table entry, so
@@ -2337,7 +2567,7 @@ test_xfb_counts(void)
  * registers. Holes, on the other hand, consume no registers.
  */
 static void
-test_fb_color_plan(void)
+test_fb_color_plan(const struct pvr_device_info *info)
 {
    struct powervr_framebuffer_state fb = { .nr_atts = 8 };
    const struct {
@@ -2346,15 +2576,15 @@ test_fb_color_plan(void)
       unsigned reg, dwords;
    } cases[] = {
       { 1, PIPE_FORMAT_R8G8B8X8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1 },
-      { 3, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 1, 2 },
-      { 4, PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM, 3, 1 },
-      { 6, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8_UNORM, 4, 1 },
-      { 7, PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_R32G32B32A32_UINT, 5, 4 },
+      { 3, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 2, 2 },
+      { 4, PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM, 4, 1 },
+      { 6, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8_UNORM, 5, 1 },
+      { 7, PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_R32G32B32A32_UINT, 6, 4 },
    };
    for (unsigned j = 0; j < ARRAY_SIZE(cases); j++) {
       const unsigned i = cases[j].slot;
       fb.att[i].format = cases[j].format;
-      powervr_fb_add_color_slot(&fb, i);
+      powervr_fb_add_color_slot(&fb, i, info);
       CHECK_EQ(fb.color[i].format, cases[j].output);
       CHECK_EQ(fb.color[i].reg, cases[j].reg);
       CHECK_EQ(fb.color[i].clear_reg, cases[j].reg);
@@ -2362,7 +2592,7 @@ test_fb_color_plan(void)
    }
    CHECK_EQ(fb.color_mask, 0xda);
    CHECK_EQ(fb.nr_present, ARRAY_SIZE(cases));
-   CHECK_EQ(fb.color_dwords, 9);
+   CHECK_EQ(fb.color_dwords, 10);
 
    /* An unsupported accumulator consumes no PBE registers, but explicit
     * clear still reserves its minimum one-dword slot.
@@ -2370,8 +2600,8 @@ test_fb_color_plan(void)
    struct powervr_framebuffer_state zero = { .nr_atts = 2 };
    zero.att[0].format = PIPE_FORMAT_NONE;
    zero.att[1].format = PIPE_FORMAT_R8G8B8A8_UNORM;
-   powervr_fb_add_color_slot(&zero, 0);
-   powervr_fb_add_color_slot(&zero, 1);
+   powervr_fb_add_color_slot(&zero, 0, info);
+   powervr_fb_add_color_slot(&zero, 1, info);
    CHECK_EQ(zero.color[0].dwords, 1);
    CHECK_EQ(zero.color[1].reg, 0);
    CHECK_EQ(zero.color[1].clear_reg, 1);
@@ -2995,6 +3225,117 @@ test_layered_attachment_formats(void)
    }
 }
 
+static void
+test_vertex_format_support(void)
+{
+   /* PVI passes 32-bit channels through raw, so u_vbuf must convert any
+    * 32-bit format that is not float or pure integer.
+    */
+   const enum pipe_format converted[] = {
+      PIPE_FORMAT_R32_SNORM,
+      PIPE_FORMAT_R32G32B32A32_SNORM,
+      PIPE_FORMAT_R32_UNORM,
+      PIPE_FORMAT_R32G32B32A32_UNORM,
+      PIPE_FORMAT_R32_SSCALED,
+      PIPE_FORMAT_R32G32B32A32_SSCALED,
+      PIPE_FORMAT_R32_FIXED,
+      PIPE_FORMAT_R32G32B32A32_FIXED,
+   };
+   const enum pipe_format raw[] = {
+      PIPE_FORMAT_R32_SINT,
+      PIPE_FORMAT_R32G32B32A32_SINT,
+      PIPE_FORMAT_R32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(converted); i++)
+      CHECK(!powervr_is_format_supported(NULL, converted[i], PIPE_BUFFER, 0, 0,
+                                         PIPE_BIND_VERTEX_BUFFER));
+   for (unsigned i = 0; i < ARRAY_SIZE(raw); i++)
+      CHECK(powervr_is_format_supported(NULL, raw[i], PIPE_BUFFER, 0, 0,
+                                        PIPE_BIND_VERTEX_BUFFER));
+}
+
+static void
+test_blend_srgb_zero_zero(const struct pvr_device_info *info)
+{
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                   pco_nir_options(),
+                                                   "blend srgb zero zero");
+   b.shader->info.internal = false;
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec4_type(), "v");
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_vec4_type(), "color");
+   color->data.location = FRAG_RESULT_DATA0;
+   nir_def *v = nir_load_var(&b, in);
+   nir_store_var(&b, color, v, 0xf);
+
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   const struct powervr_variant_key key = {
+      .fs_output_format = { PIPE_FORMAT_R8G8B8A8_SRGB },
+      .blend_rt = {{
+         .colormask = 0xf,
+         .blend_enable = true,
+         .rgb_func = PIPE_BLEND_ADD,
+         .alpha_func = PIPE_BLEND_ADD,
+         .rgb_src = PIPE_BLENDFACTOR_ZERO,
+         .alpha_src = PIPE_BLENDFACTOR_ZERO,
+         .rgb_dst = PIPE_BLENDFACTOR_ZERO,
+         .alpha_dst = PIPE_BLENDFACTOR_ZERO,
+      }},
+   };
+   data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
+   powervr_blend_options(&data.fs, &key);
+   const struct pco_lower_nir_opts opts = {
+      .is_vulkan = false,
+      .fs_1x_no_a2c = true,
+      .lower_resources = use_gallium_abi,
+   };
+   pco_preprocess_nir(pco, b.shader, &data);
+   CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
+   CHECK(pco_postprocess_nir(pco, b.shader, &data));
+
+   /* ZERO/ZERO must produce zero, not poison the result with the unused
+    * destination.  The first packed output dword holds R and G.
+    */
+   bool found_zero_rgb = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_component(intr) != 0)
+            continue;
+         nir_def *src = intr->src[0].ssa;
+         if (nir_def_is_intrinsic(src)) {
+            nir_intrinsic_instr *pack = nir_def_as_intrinsic(src);
+            if (pack->intrinsic == nir_intrinsic_pack_pco)
+               src = pack->src[0].ssa;
+         }
+         if (!nir_def_is_const(src))
+            continue;
+         const nir_load_const_instr *c = nir_def_as_load_const(src);
+         bool all_zero = true;
+         for (unsigned i = 0; i < c->def.num_components; i++) {
+            if (nir_const_value_as_float(c->value[i], c->def.bit_size) != 0.0f)
+               all_zero = false;
+         }
+         found_zero_rgb = all_zero;
+      }
+   }
+   CHECK(found_zero_rgb);
+   ralloc_free(b.shader);
+   ralloc_free(pco);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -3006,6 +3347,7 @@ int main(void)
    test_clear_color();
    test_integer_clear_shader(&info);
    test_fragment_feedback(&info);
+   test_internal_discard_feedback(&info);
    test_pixel_merge();
    test_ppp_depth_feedback();
    test_ppp_depth_bias();
@@ -3028,14 +3370,17 @@ int main(void)
    test_blit_integer_color();
    test_transfer_sync_flags();
    test_xfb_counts();
-   test_fb_color_plan();
+   test_fb_color_plan(&info);
    test_point_sampler();
-   test_sampler_lod();
+   test_sampler_lod(&info);
+   test_border_table(&info);
    test_x8_formats();
    test_pds_size_units();
    test_a8r8g8b8_format();
    test_native_rt_formats();
    test_layered_attachment_formats();
+   test_vertex_format_support();
+   test_blend_srgb_zero_zero(&info);
    test_cdm_end();
    test_cdm_pds_data_units();
    test_cdm_fw_stream(&info);

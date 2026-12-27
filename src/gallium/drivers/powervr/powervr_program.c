@@ -34,6 +34,16 @@
 
 #define ROGUE_USC_COEFFICIENT_SET_SIZE 4
 
+/* Legacy GL varying slots that are not handled as special outputs. */
+static uint64_t
+powervr_legacy_varying_mask(void)
+{
+   return BITFIELD64_RANGE(VARYING_SLOT_COL0,
+                           VARYING_SLOT_TEX7 - VARYING_SLOT_COL0 + 1) |
+          BITFIELD64_RANGE(VARYING_SLOT_BFC0,
+                           VARYING_SLOT_CLIP_VERTEX - VARYING_SLOT_BFC0 + 1);
+}
+
 static void
 powervr_alloc_val(pco_range *list, unsigned *counter, unsigned location,
                   unsigned dwords)
@@ -110,7 +120,8 @@ static void
 powervr_setup_vs_varyings(pco_data *data, nir_shader *nir)
 {
    uint64_t vars_mask = nir->info.outputs_written &
-                        BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
+                        (powervr_legacy_varying_mask() |
+                         BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING));
 
    /* Position is always first. */
    powervr_try_allocate_var(data->vs.varyings,
@@ -122,8 +133,7 @@ powervr_setup_vs_varyings(pco_data *data, nir_shader *nir)
                             1);
 
    nir_foreach_variable_with_modes (var, nir, nir_var_shader_out) {
-      if (var->data.location < VARYING_SLOT_VAR0 ||
-          var->data.location >= VARYING_SLOT_VAR0 + MAX_VARYING)
+      if (!(vars_mask & BITFIELD64_BIT(var->data.location)))
          continue;
 
       unsigned components = glsl_get_components(var->type);
@@ -199,6 +209,8 @@ powervr_setup_vs_varyings(pco_data *data, nir_shader *nir)
 static void
 powervr_setup_fs_varyings(pco_data *data, nir_shader *nir)
 {
+   uint64_t legacy_mask = nir->info.inputs_read &
+                          powervr_legacy_varying_mask();
    uint64_t vars_mask = nir->info.inputs_read &
                         BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
 
@@ -209,6 +221,25 @@ powervr_setup_fs_varyings(pco_data *data, nir_shader *nir)
                      &data->common.coeffs,
                      VARYING_SLOT_POS,
                      zw_count * ROGUE_USC_COEFFICIENT_SET_SIZE);
+
+   /* Legacy slots precede PNTC and generic slots in coefficient order. */
+   while (legacy_mask) {
+      int location = u_bit_scan64(&legacy_mask);
+      unsigned accum = 0;
+
+      nir_foreach_variable_with_modes (var, nir, nir_var_shader_in) {
+         if (var->data.location != location)
+            continue;
+
+         accum += glsl_count_dword_slots(var->type, false);
+      }
+
+      if (accum)
+         powervr_alloc_val(data->fs.varyings,
+                           &data->common.coeffs,
+                           location,
+                           accum * ROGUE_USC_COEFFICIENT_SET_SIZE);
+   }
 
    nir_variable *pntc = nir_find_variable_with_location(nir,
                                                        nir_var_shader_in,
@@ -535,12 +566,13 @@ powervr_setup_descriptors(pco_data *data,
 }
 
 static void
-powervr_setup_fs_outputs(pco_data *data)
+powervr_setup_fs_outputs(pco_data *data,
+                         const struct pvr_device_info *dev_info)
 {
    unsigned reg = 0;
 
-   /* Dense PIXOUT allocation in Gallium slot order, matching the dense PBE
-    * emit index used for the FRAG stream and the EOT program.
+   /* PIXOUT allocation in Gallium slot order, matching the PBE emit index
+    * used for the FRAG stream and the EOT program.
     */
    for (unsigned i = 0; i < PVR_MAX_COLOR_ATTACHMENTS; i++) {
       const enum pipe_format format =
@@ -550,6 +582,7 @@ powervr_setup_fs_outputs(pco_data *data)
       if (!dwords)
          continue;
 
+      reg = align(reg, powervr_pbe_output_align(dev_info, dwords));
       data->fs.outputs[FRAG_RESULT_DATA0 + i] = (pco_range){
          .start = reg,
          .count = dwords,
@@ -579,7 +612,8 @@ static void
 powervr_setup_fs_data(pco_data *data,
                       nir_shader *nir,
                       const struct powervr_variant_key *key,
-                      const struct powervr_lower_data *lower)
+                      const struct powervr_lower_data *lower,
+                      const struct pvr_device_info *dev_info)
 {
    if (data->common.uses.preamble) {
       data->common.preamble.start = data->common.shareds;
@@ -589,7 +623,7 @@ powervr_setup_fs_data(pco_data *data,
    powervr_setup_fs_sysvals(data, nir);
    powervr_setup_fs_varyings(data, nir);
    powervr_setup_descriptors(data, nir, key, MESA_SHADER_FRAGMENT, lower);
-   powervr_setup_fs_outputs(data);
+   powervr_setup_fs_outputs(data, dev_info);
 }
 
 static void
@@ -854,7 +888,8 @@ powervr_compile_artifact(struct powervr_screen *screen,
    if (vs_nir)
       powervr_setup_vs_data(&a->data[0], vs_nir, key, &lower[0]);
    if (fs_nir) {
-      powervr_setup_fs_data(&a->data[1], fs_nir, key, &lower[1]);
+      powervr_setup_fs_data(&a->data[1], fs_nir, key, &lower[1],
+                            pvr_drm_info(screen->drm));
       a->data[1].common.uses.side_effects = fs_nir->info.writes_memory;
    }
    if (cs_nir)
@@ -901,8 +936,7 @@ powervr_compile_artifact(struct powervr_screen *screen,
        * coefficient loads.
        */
       nir_foreach_variable_with_modes (var, fs_nir, nir_var_shader_in) {
-         if (var->data.location >= VARYING_SLOT_VAR0 &&
-             var->data.location < VARYING_SLOT_VAR0 + MAX_VARYING)
+         if (var->data.location < VARYING_SLOT_MAX)
             a->fs_interp[var->data.location] = var->data.interpolation;
       }
    }

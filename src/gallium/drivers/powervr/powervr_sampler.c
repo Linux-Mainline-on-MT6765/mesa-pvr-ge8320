@@ -120,7 +120,8 @@ powervr_pack_point_sampler(uint32_t *dst)
 
 void
 powervr_pack_sampler(struct powervr_sampler_state *sampler,
-                     const struct pipe_sampler_state *state)
+                     const struct pipe_sampler_state *state,
+                     const struct pvr_device_info *dev_info)
 {
    const float max_dadjust =
       ((float)(ROGUE_TEXSTATE_DADJUST_MAX_UINT -
@@ -207,8 +208,6 @@ powervr_pack_sampler(struct powervr_sampler_state *sampler,
                PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK))
       meta |= PCO_GE8320_TEX_FIXUP;
 
-   sampler->meta[PCO_SAMPLER_META_COMPARE_OP] = meta;
-
    if (word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER ||
        word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER) {
       sampler->meta[PCO_SAMPLER_META_BORDER_R] =
@@ -217,7 +216,32 @@ powervr_pack_sampler(struct powervr_sampler_state *sampler,
          fui(CLAMP(state->border_color.f[1], 0.0f, 1.0f));
       sampler->meta[PCO_SAMPLER_META_BORDER_B] =
          fui(CLAMP(state->border_color.f[2], 0.0f, 1.0f));
+
+      /* GE8320 has no enhanced TPU border colour table, so ETC2 gather
+       * taps on border lanes lose custom border values.  Pass the linear
+       * clamped RGB bits and quantized alpha through the sampler metadata
+       * so the shader can replace those lanes, matching Vulkan.
+       */
+      if (PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta) &&
+          sampler->border_index >=
+             PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES) {
+         const uint32_t tex_format =
+            powervr_rogue_format_tex_format(state->border_color_format);
+
+         if (tex_format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_RGB ||
+             tex_format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2A_RGBA ||
+             tex_format ==
+                ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA) {
+            const unsigned alpha = float_to_ubyte(
+               CLAMP(state->border_color.f[3], 0.0f, 1.0f));
+
+            meta |= PCO_SAMPLER_BORDER_GATHER |
+                    (alpha << PCO_SAMPLER_BORDER_ALPHA_SHIFT);
+         }
+      }
    }
+
+   sampler->meta[PCO_SAMPLER_META_COMPARE_OP] = meta;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -244,6 +268,8 @@ powervr_border_table_init(struct powervr_job_ctx *job,
                           const struct pvr_device_info *dev_info)
 {
    memset(job->border.map, 0, POWERVR_BORDER_TABLE_SIZE);
+   job->border_used = 0;
+   memset(job->border_entries, 0, sizeof(job->border_entries));
 
    for (unsigned i = 0; i < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES; i++) {
       pvr_border_pack_entry((uint8_t *)job->border.map +
@@ -254,12 +280,27 @@ powervr_border_table_init(struct powervr_job_ctx *job,
    }
 }
 
+static bool
+powervr_border_entry_matches(const struct powervr_border_entry *entry,
+                             const union pipe_color_union *color,
+                             bool is_int,
+                             enum pipe_format color_format)
+{
+   if (entry->format != color_format || entry->is_int != is_int)
+      return false;
+
+   if (is_int)
+      return !memcmp(entry->color.ui, color->ui, sizeof(color->ui));
+
+   return !memcmp(entry->color.f, color->f, sizeof(color->f));
+}
+
 uint32_t
 powervr_border_table_get(struct powervr_job_ctx *job,
                          const union pipe_color_union *color,
                          bool is_int,
-                         bool srgb,
-                         enum pipe_format color_format)
+                         enum pipe_format color_format,
+                         const struct pvr_device_info *dev_info)
 {
    /* Built-in entries cover the standard transparent black, opaque black and
     * opaque white colors.
@@ -280,10 +321,71 @@ powervr_border_table_get(struct powervr_job_ctx *job,
       }
    }
 
-   /* M2A reserves no custom entries beyond the built-ins; transparent black
-    * is the defined fallback.
-    */
-   return 0;
+   if (color_format == PIPE_FORMAT_NONE)
+      color_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+
+   for (unsigned i = PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES;
+        i < POWERVR_BORDER_TABLE_ENTRIES; i++) {
+      if (!(job->border_used & (UINT64_C(1) << i)))
+         continue;
+
+      struct powervr_border_entry *entry = &job->border_entries[i];
+
+      if (!powervr_border_entry_matches(entry, color, is_int, color_format))
+         continue;
+
+      entry->refcount++;
+      return i;
+   }
+
+   uint32_t index = 0;
+   for (unsigned i = PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES;
+        i < POWERVR_BORDER_TABLE_ENTRIES; i++) {
+      if (!(job->border_used & (UINT64_C(1) << i))) {
+         index = i;
+         break;
+      }
+   }
+
+   /* The palette is full; transparent black is the defined fallback. */
+   if (index == 0)
+      return 0;
+
+   struct powervr_border_entry *entry = &job->border_entries[index];
+
+   entry->color = *color;
+   entry->format = color_format;
+   entry->is_int = is_int;
+   entry->refcount = 1;
+   job->border_used |= UINT64_C(1) << index;
+
+   pvr_border_pack_entry((uint8_t *)job->border.map +
+                            index * PVR_BORDER_COLOR_TABLE_ENTRY_SIZE,
+                         color_format, color, is_int,
+                         util_format_is_srgb(color_format),
+                         !util_format_is_depth_or_stencil(color_format),
+                         dev_info);
+
+   return index;
+}
+
+void
+powervr_border_table_release(struct powervr_job_ctx *job, uint32_t index)
+{
+   if (index < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES ||
+       index >= POWERVR_BORDER_TABLE_ENTRIES)
+      return;
+
+   if (!(job->border_used & (UINT64_C(1) << index)))
+      return;
+
+   struct powervr_border_entry *entry = &job->border_entries[index];
+
+   assert(entry->refcount > 0);
+   if (--entry->refcount == 0) {
+      job->border_used &= ~(UINT64_C(1) << index);
+      memset(entry, 0, sizeof(*entry));
+   }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -848,6 +950,7 @@ powervr_create_sampler_state(struct pipe_context *pctx,
                              const struct pipe_sampler_state *state)
 {
    struct powervr_context *ctx = powervr_context(pctx);
+   const struct pvr_device_info *dev_info = pvr_drm_info(ctx->screen->drm);
    struct powervr_sampler_state *sampler = CALLOC_STRUCT(powervr_sampler_state);
 
    if (!sampler)
@@ -860,11 +963,12 @@ powervr_create_sampler_state(struct pipe_context *pctx,
        state->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
        state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER) {
       sampler->border_index =
-         powervr_border_table_get(&ctx->job, &state->border_color, false,
-                                  false, PIPE_FORMAT_R8G8B8A8_UNORM);
+         powervr_border_table_get(&ctx->job, &state->border_color,
+                                  state->border_color_is_integer,
+                                  state->border_color_format, dev_info);
    }
 
-   powervr_pack_sampler(sampler, state);
+   powervr_pack_sampler(sampler, state, dev_info);
    return sampler;
 }
 
@@ -894,7 +998,11 @@ powervr_bind_sampler_states(struct pipe_context *pctx,
 static void
 powervr_delete_sampler_state(struct pipe_context *pctx, void *state)
 {
-   FREE(state);
+   struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_sampler_state *sampler = state;
+
+   powervr_border_table_release(&ctx->job, sampler->border_index);
+   FREE(sampler);
 }
 
 static struct pipe_sampler_view *

@@ -303,6 +303,31 @@ link_glsl(struct powervr_context *ctx, bool warm)
    ctx->fs = prog->_LinkedShaders[MESA_SHADER_FRAGMENT]->Program->variants->driver_shader;
 }
 
+/* gl_InstanceID must reach the backend as the zero-based hardware ID, without
+ * the base instance that the API adds to instanced attributes only.
+ */
+static void
+check_instance_id(struct powervr_screen *s)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+      s->base.nir_options[MESA_SHADER_VERTEX], "instance id");
+   nir_variable *id = nir_create_variable_with_location(
+      b.shader, nir_var_system_value, SYSTEM_VALUE_INSTANCE_ID, glsl_int_type());
+   nir_variable *pos = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
+   nir_store_var(&b, pos, nir_vec4(&b, nir_i2f32(&b, nir_load_var(&b, id)),
+                                   nir_imm_float(&b, 0), nir_imm_float(&b, 0),
+                                   nir_imm_float(&b, 1)), 0xf);
+   nir_lower_system_values(b.shader);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   CHECK(BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_INSTANCE_ID));
+   CHECK(!BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE));
+   ralloc_free(b.shader);
+
+   /* The hardware ID has no base, so no pass may assume that it does. */
+   CHECK(!s->base.nir_options[MESA_SHADER_VERTEX]->instance_id_includes_base_index);
+}
+
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "off";
@@ -333,6 +358,7 @@ int main(int argc, char **argv)
    struct powervr_screen *s = rzalloc(NULL, struct powervr_screen);
    CHECK(s && !pvr_device_info_init(&dev, PVR_BVNC_PACK(22, 87, 104, 18)));
    CHECK(powervr_screen_programs_init(s));
+   check_instance_id(s);
    ((struct pipe_caps *)&s->base.caps)->max_varyings = varyings ? 15 : 16;
    struct pipe_compute_caps *caps = (struct pipe_compute_caps *)&s->base.compute_caps;
    caps->max_block_size[0] = caps->max_block_size[1] = 128;
@@ -356,7 +382,7 @@ int main(int argc, char **argv)
    fb.att[0].format = new_format ? PIPE_FORMAT_B8G8R8A8_UNORM :
                       !strcmp(mode, "alias") ? PIPE_FORMAT_R8G8B8X8_UNORM :
                                               PIPE_FORMAT_R8G8B8A8_UNORM;
-   powervr_fb_add_color_slot(&fb, 0);
+   powervr_fb_add_color_slot(&fb, 0, &dev);
    struct powervr_blend_state blend = { 0 };
    blend.base.rt[0].colormask = changed ? 3 : 7;
    if (disabled_ops) {

@@ -157,6 +157,7 @@ struct powervr_batch {
    struct list_head access_link;
    bool access_tracked;
    bool unpublished;
+   bool has_server_wait;
 
    bool has_clear;
    bool has_draws;

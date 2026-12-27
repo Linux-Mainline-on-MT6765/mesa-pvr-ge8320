@@ -909,7 +909,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       uint32_t *constants;
       void *map;
 
-      powervr_pack_sampler(&sampler, &templ);
+      powervr_pack_sampler(&sampler, &templ, dev_info);
 
       load_mask &= fb->color_mask;
       const unsigned count = util_bitcount(load_mask);
@@ -1901,7 +1901,7 @@ powervr_batch_submit(struct powervr_batch *batch)
        */
       frag.process_empty_tiles =
          !(can_skip_empty_tiles &&
-           debug_get_bool_option("POWERVR_SKIP_EMPTY_TILES", false));
+           debug_get_bool_option("POWERVR_SKIP_EMPTY_TILES", true));
    }
    if (pr_restore) {
       if (!powervr_batch_setup_background(batch, batch->rt_store_mask,

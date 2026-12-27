@@ -29,6 +29,7 @@
 #include "util/u_screen.h"
 
 #include "common/pvr_device_info.h"
+#include "common/pvr_limits.h"
 #include "common/pvr_rogue_format.h"
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
@@ -130,24 +131,14 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
          return false;
 
       /* PVI passes 32-bit channels through as raw words. Let u_vbuf
-       * convert scaled integers and GL_FIXED to floats, but keep pure
-       * integer shader inputs bit-exact.
+       * convert normalized, scaled and fixed-point integers to floats,
+       * but keep pure integer shader inputs bit-exact.
        */
-      if (bind & PIPE_BIND_VERTEX_BUFFER) {
-         if (util_format_get_max_channel_size(format) == 32 &&
-             util_format_is_scaled(format))
-            return false;
-
-         switch (format) {
-         case PIPE_FORMAT_R32_FIXED:
-         case PIPE_FORMAT_R32G32_FIXED:
-         case PIPE_FORMAT_R32G32B32_FIXED:
-         case PIPE_FORMAT_R32G32B32A32_FIXED:
-            return false;
-         default:
-            break;
-         }
-      }
+      if ((bind & PIPE_BIND_VERTEX_BUFFER) &&
+          util_format_get_max_channel_size(format) == 32 &&
+          !util_format_is_float(format) &&
+          !util_format_is_pure_integer(format))
+         return false;
 
       return true;
    }
@@ -349,8 +340,20 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_render_targets = 4;
    caps->max_viewports = 1;
 
+   /* PCO clamps gl_PointSize to the same range. */
+   caps->min_point_size = PVR_POINT_SIZE_RANGE_MIN;
+   caps->max_point_size = PVR_POINT_SIZE_RANGE_MAX;
+   caps->min_point_size_aa = PVR_POINT_SIZE_RANGE_MIN;
+   caps->max_point_size_aa = PVR_POINT_SIZE_RANGE_MAX;
+   caps->point_size_granularity = PVR_POINT_SIZE_GRANULARITY;
+
    /* Preserve the original gl_Position for XFB before lowering clip Z. */
    caps->viewport_transform_lowered = true;
+
+   /* The state tracker lowers the fixed-function alpha test into the
+    * fragment shader; the driver has no DSA alpha test state.
+    */
+   caps->alpha_test = false;
 
    /* Every attachment is addressed with its own extent and stride, so a
     * framebuffer may mix sizes. */
@@ -361,11 +364,15 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_varyings = 16;
    caps->max_texture_cube_levels = 13;
    caps->max_texture_3d_levels = 12;
-   /* TEXSTATE can describe more layers, but the array cap also covers
-    * renderable depth/stencil. Qualify twiddled ZLS on small nonzero mips
-    * and high slices before advertising the ES 3.0 minimum of 256.
+   /* TEXSTATE can describe up to 2048 layers, but PCO's software array
+    * indexing and the ZLS stride are 32-bit byte offsets. The layout rejects
+    * arrays whose layer stride or total span does not fit, so advertise the
+    * ES 3.0 minimum of 256 layers.
     */
-   caps->max_texture_array_layers = 64;
+   caps->max_texture_array_layers = 256;
+
+   /* The sampler DADJUST field covers [-15.996, 16.0]. */
+   caps->max_texture_lod_bias = 16.0f;
 
    /* PIPE_TEXTURE_RECT is unsupported. */
    caps->npot_textures = true;
@@ -376,6 +383,16 @@ powervr_init_caps(struct powervr_screen *screen)
     * left false and PCO asserts they are absent.
     */
    caps->max_texture_gather_components = 4;
+
+   /* The TPU border palette has 58 custom entries besides the six built-ins.
+    * Ask the state tracker to pass the sampled format with the border colour
+    * so the shared packer can swizzle and sRGB-encode each entry, and drop
+    * cached custom-border samplers when they are replaced so entries return
+    * to the palette.
+    */
+   caps->texture_border_color_quirk =
+      PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_FREEDRENO;
+   caps->disable_custom_border_color_caching = true;
 
    /* The PPP delivers fragment coordinates with an upper-left origin and
     * half-integer pixel centers.
@@ -426,6 +443,7 @@ powervr_init_caps(struct powervr_screen *screen)
     */
    caps->vs_instanceid = true;
    caps->vertex_element_instance_divisor = true;
+   caps->start_instance = true;
    caps->quads_follow_provoking_vertex_convention = true;
 
    /* Primitive restart is a VDM cut-index compare; the fixed GLES indices are
@@ -555,6 +573,63 @@ powervr_wait_unpublished(struct powervr_screen *screen, struct pvr_drm_bo *bo,
       const int64_t remaining = deadline ? deadline - os_time_get_nano() : 0;
       const bool ok = remaining > 0 && powervr_fence_wait(wait, remaining,
                                                            POWERVR_WAIT_PUBLISH);
+      pscreen->fence_reference(pscreen, &wait, NULL);
+      if (!ok)
+         return false;
+   }
+}
+
+bool
+powervr_wait_other_contexts(struct powervr_screen *screen,
+                            const struct powervr_context *ctx,
+                            const struct pvr_drm_bo *bo,
+                            bool cpu_write, bool dontblock)
+{
+   struct pipe_screen *pscreen = &screen->base;
+
+   for (;;) {
+      struct pipe_fence_handle *wait = NULL;
+      bool err = false;
+
+      simple_mtx_lock(&screen->writer_lock);
+      if (p_atomic_read(&screen->submit_unproven)) {
+         simple_mtx_unlock(&screen->writer_lock);
+         return false;
+      }
+      list_for_each_entry (struct powervr_batch, batch, &screen->accesses,
+                           access_link) {
+         if (batch->ctx == ctx)
+            continue;
+         util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+            if (ref->bo != bo || (!cpu_write && !ref->write))
+               continue;
+            enum powervr_wait_result st =
+               powervr_fence_wait_status(batch->fence, 0,
+                                         POWERVR_WAIT_SERVER_FENCE);
+            if (st == POWERVR_WAIT_COMPLETE)
+               break;
+            if (st == POWERVR_WAIT_ERROR)
+               err = true;
+            else
+               pscreen->fence_reference(pscreen, &wait, batch->fence);
+            break;
+         }
+         if (wait || err)
+            break;
+      }
+      simple_mtx_unlock(&screen->writer_lock);
+
+      if (err)
+         return false;
+      if (!wait)
+         return true;
+      if (dontblock) {
+         pscreen->fence_reference(pscreen, &wait, NULL);
+         return false;
+      }
+
+      const bool ok = powervr_fence_wait(wait, OS_TIMEOUT_INFINITE,
+                                         POWERVR_WAIT_SERVER_FENCE);
       pscreen->fence_reference(pscreen, &wait, NULL);
       if (!ok)
          return false;

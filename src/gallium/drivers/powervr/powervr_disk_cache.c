@@ -786,7 +786,8 @@ mark_registers(bool used[128], pco_range r, unsigned limit)
 }
 
 static bool
-graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_key *key)
+graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_key *key,
+               const struct pvr_device_info *dev)
 {
    const pco_vs_data *v = &a->data[0].vs;
    const pco_fs_data *f = &a->data[1].fs;
@@ -817,6 +818,8 @@ graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_ke
       enum pipe_format format = rt < PIPE_MAX_COLOR_BUFS ? key->fs_output_format[rt] : 0;
       REQUIRE(format < PIPE_FORMAT_COUNT && f->output_formats[i] == format);
       unsigned count = rt < PVR_MAX_COLOR_ATTACHMENTS ? powervr_pbe_accum_dwords(format) : 0;
+      if (count)
+         reg = align(reg, powervr_pbe_output_align(dev, count));
       REQUIRE(span(f->outputs[i], reg, count));
       reg += count;
    }
@@ -827,20 +830,24 @@ graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_ke
            (!f->uses.sample_locations || f->uses.sample_shading));
    for (unsigned i = 0; i < VARYING_SLOT_MAX; i++) {
       const bool generic = i >= VARYING_SLOT_VAR0 && i < VARYING_SLOT_VAR0 + MAX_VARYING;
+      const bool legacy = (i >= VARYING_SLOT_COL0 && i <= VARYING_SLOT_TEX7) ||
+                          (i >= VARYING_SLOT_BFC0 && i <= VARYING_SLOT_CLIP_VERTEX);
       pco_range r = f->varyings[i];
       REQUIRE(mark_registers(outputs, v->varyings[i], v->vtxouts) &&
               within(r, a->data[1].common.coeffs) &&
-              a->fs_interp[i] <= (generic ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_NONE));
+              a->fs_interp[i] <= ((generic || legacy) ? INTERP_MODE_NOPERSPECTIVE
+                                                      : INTERP_MODE_NONE));
       if (v->varyings[i].count && !generic) {
          REQUIRE(i == VARYING_SLOT_POS || i == VARYING_SLOT_PSIZ ||
                  i == VARYING_SLOT_VIEWPORT || i == VARYING_SLOT_LAYER ||
-                 i == VARYING_SLOT_CLIP_DIST0 || i == VARYING_SLOT_CLIP_DIST1);
+                 i == VARYING_SLOT_CLIP_DIST0 || i == VARYING_SLOT_CLIP_DIST1 ||
+                 legacy);
       }
       if (!r.count || i == VARYING_SLOT_POS)
          continue;
       REQUIRE(r.start == coeffs && r.count % 4 == 0 && r.count <= 16);
       if (i != VARYING_SLOT_PNTC) {
-         REQUIRE(generic && v->varyings[i].start >= 4 &&
+         REQUIRE((generic || legacy) && v->varyings[i].start >= 4 &&
                  v->varyings[i].count >= r.count / 4);
       }
       coeffs += r.count;
@@ -911,7 +918,7 @@ payload(struct wire *w, struct powervr_screen *screen,
       FIELD(a->fs_rt_mask);
       for (unsigned i = 0; i < VARYING_SLOT_MAX; i++)
          FIELD(a->fs_interp[i]);
-      REQUIRE(graphics_valid(a, k));
+      REQUIRE(graphics_valid(a, k, pvr_drm_info(screen->drm)));
    }
    return true;
 }

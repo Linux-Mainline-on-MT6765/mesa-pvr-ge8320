@@ -29,6 +29,7 @@
 #include "pdsc/programs/pdsc_descriptor.h"
 #include "pdsc/programs/pdsc_fence.h"
 #include "pdsc/programs/pdsc_vertex.h"
+#include "pds/pvr_pds.h"
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_draw.h"
@@ -962,7 +963,7 @@ test_sparse_full_clear(struct powervr_screen *screen)
       .nr_atts = 2,
       .att[1] = { .format = PIPE_FORMAT_R32G32_FLOAT },
    };
-   powervr_fb_add_color_slot(&fb, 1);
+   powervr_fb_add_color_slot(&fb, 1, &dev);
    struct powervr_batch batch = { .fb = &fb };
    struct powervr_context ctx = { .screen = screen, .fb = &fb, .recording = &batch };
    batch.ctx = &ctx;
@@ -1020,7 +1021,7 @@ test_color_resume(struct powervr_screen *screen)
             .pitch = 256, .width = 64, .height = 64,
             .phys_width = 64, .phys_height = 64, .twiddled = true,
          };
-         powervr_fb_add_color_slot(&fb, slot);
+         powervr_fb_add_color_slot(&fb, slot, &dev);
       }
       struct powervr_batch batch = { .ctx = &ctx, .fb = &fb, .rt = &rt,
                                      .vis_slot = UINT32_MAX };
@@ -1412,6 +1413,50 @@ test_submit_waits(struct powervr_screen *screen)
    screen->base.fence_reference(&screen->base, &ctx.pending_waits[0], NULL);
    ctx.num_pending_waits = 0;
 
+   /* A submit unrelated to the mapped BO consumed the producer wait.
+    * Producer's batch on screen->accesses pins bo (must block/refuse orphan),
+    * while local_bo untouched by producer must stay non-blocking & orphanable.
+    */
+   struct powervr_context producer = {
+      .screen = screen,
+      .base.screen = &screen->base,
+   };
+   list_inithead(&producer.submitted);
+   struct pvr_drm_bo map_bo = { 0 }, local_bo = { 0 };
+   struct powervr_resource map_res = {
+      .bo = &map_bo,
+      .vma = (struct pvr_drm_vma *)&map_bo,
+   };
+   struct powervr_resource local_res = {
+      .bo = &local_bo,
+      .vma = (struct pvr_drm_vma *)&local_bo,
+   };
+   struct powervr_batch *prod_batch = accept_mock_batch(&producer);
+   CHECK(powervr_batch_add_bo(prod_batch, &map_bo, false));
+   list_addtail(&prod_batch->access_link, &screen->accesses);
+   prod_batch->access_tracked = true;
+
+   screen->base.fence_reference(&screen->base, &ctx.pending_waits[0],
+                                prod_batch->fence);
+   ctx.num_pending_waits = 1;
+   accept_mock_batch(&ctx);
+   CHECK(!ctx.num_pending_waits);
+
+   wait_ret = -ETIME;
+   CHECK(!powervr_context_orphan_buffer(&ctx, &map_res));
+   CHECK(!powervr_context_sync_bo(&ctx, &map_bo, true, true,
+                                  POWERVR_WAIT_MAP_WRITE));
+   /* Unrelated local BO is untouched by producer and must not stall or block orphan. */
+   CHECK(powervr_context_orphan_buffer(&ctx, &local_res));
+   CHECK(powervr_context_sync_bo(&ctx, &local_bo, true, true,
+                                 POWERVR_WAIT_MAP_WRITE));
+
+   wait_ret = 0;
+   CHECK(powervr_context_sync_bo(&ctx, &map_bo, true, true,
+                                 POWERVR_WAIT_MAP_WRITE));
+   CHECK(powervr_context_wait_idle(&producer, POWERVR_WAIT_IDLE));
+   screen->base.fence_reference(&screen->base, &producer.last_submit, NULL);
+
    CHECK(powervr_context_wait_idle(&ctx, POWERVR_WAIT_IDLE));
    screen->base.fence_reference(&screen->base, &ctx.last_submit, NULL);
    powervr_timeline_unref(ctx.timeline);
@@ -1573,6 +1618,168 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 }
 
+static uint32_t indirect_args[5];
+
+static void *
+map_indirect_args(struct pipe_context *pctx, struct pipe_resource *res,
+                  unsigned level, unsigned usage, const struct pipe_box *box,
+                  struct pipe_transfer **transfer)
+{
+   CHECK(!box->x && box->width <= sizeof(indirect_args));
+   *transfer = (struct pipe_transfer *)indirect_args;
+   return indirect_args;
+}
+
+static void
+unmap_indirect_args(struct pipe_context *pctx, struct pipe_transfer *transfer)
+{
+   CHECK(transfer == (struct pipe_transfer *)indirect_args);
+}
+
+/* Draw with several base instances and read back the uploaded vertex PDS data.
+ * Instanced attributes must start base_instance elements further whatever
+ * their divisor, while the program (hence the divide and gl_InstanceID), the
+ * per-vertex attributes and the VDM index list stay the same.
+ */
+static void
+test_base_instance(struct powervr_context *ctx, struct powervr_batch *batch,
+                   struct powervr_resource *res)
+{
+   enum { COUNT = 6, INSTANCES = 7, START = 3 };
+   const struct pipe_vertex_buffer vbs[2] = {
+      { .buffer.resource = &res->base, .buffer_offset = 64 },
+      { .buffer.resource = &res->base, .buffer_offset = 4096 },
+   };
+   struct powervr_vertex_elements_state elems = {
+      .count = 5,
+      .elements = {
+         { .src_format = PIPE_FORMAT_R32G32_FLOAT, .src_stride = 8 },
+         { .src_format = PIPE_FORMAT_R32_FLOAT, .src_stride = 20, .src_offset = 4,
+           .vertex_buffer_index = 1, .instance_divisor = 1 },
+         { .src_format = PIPE_FORMAT_R32_FLOAT, .src_stride = 20, .src_offset = 8,
+           .vertex_buffer_index = 1, .instance_divisor = 3 },
+         /* Same buffer, but another rate and stride. */
+         { .src_format = PIPE_FORMAT_R32_FLOAT, .src_stride = 12, .src_offset = 16,
+           .vertex_buffer_index = 1, .instance_divisor = 2 },
+         { .src_format = PIPE_FORMAT_R32_FLOAT, .src_stride = 16, .src_offset = 12,
+           .vertex_buffer_index = 1 },
+      },
+   };
+   const uint32_t bases[] = { 0, 1, 5, 1000, UINT32_MAX };
+   struct powervr_vertex_elements_state *old_velems = ctx->velems;
+   const struct pipe_vertex_buffer old_vb = ctx->vbufs[0];
+   const unsigned old_width = res->base.width0;
+   const pco_data old_vs = shader.vs_data;
+   pco_data *vs = &shader.vs_data;
+   const uint8_t *code = NULL;
+   unsigned templates = 0;
+
+   for (unsigned i = 0; i < elems.count; i++)
+      vs->vs.attribs[VERT_ATTRIB_GENERIC0 + i] =
+         (pco_range){ .start = 2 * i, .count = i ? 1 : 2 };
+   vs->common.sys_vals[SYSTEM_VALUE_INSTANCE_ID] = (pco_range){ .start = 10, .count = 1 };
+   vs->common.sys_vals[SYSTEM_VALUE_BASE_INSTANCE] = (pco_range){ .start = 11, .count = 1 };
+   vs->common.vtxins = 12;
+   res->base.width0 = 65536;
+   ctx->velems = &elems;
+   ctx->base.set_vertex_buffers(&ctx->base, 2, vbs);
+   ctx->base.buffer_map = map_indirect_args;
+   ctx->base.buffer_unmap = unmap_indirect_args;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+
+   for (unsigned mode = 0; mode < 4; mode++) {
+      const bool indexed = mode & 1, indirect = mode & 2;
+
+      for (unsigned b = 0; b < ARRAY_SIZE(bases); b++) {
+         struct pipe_draw_info info = {
+            .mode = MESA_PRIM_TRIANGLES,
+            .index_size = indexed ? 2 : 0,
+            .index.resource = indexed ? &res->base : NULL,
+            .instance_count = indirect ? 0 : INSTANCES,
+            .start_instance = indirect ? 0 : bases[b],
+         };
+         const struct pipe_draw_start_count_bias draw = {
+            .start = indexed ? 0 : START, .count = COUNT,
+            .index_bias = indexed ? START : 0,
+         };
+         const struct pipe_draw_indirect_info args = {
+            .buffer = &res->base, .draw_count = 1,
+         };
+         const uint32_t words[2][5] = {
+            { COUNT, INSTANCES, START, bases[b] },
+            { COUNT, INSTANCES, 0, START, bases[b] },
+         };
+         memcpy(indirect_args, words[indexed], sizeof(indirect_args));
+
+         const unsigned before = batch->vdm.size;
+         ctx->base.draw_vbo(&ctx->base, &info, 0, indirect ? &args : NULL,
+                            indirect ? NULL : &draw, 1);
+         CHECK(batch->vdm.size > before);
+         CHECK(batch->prepared.base_instance == bases[b]);
+
+         /* Count, last instance and vertex offset end the index list. The
+          * base instance is not a VDM input.
+          */
+         const uint32_t *end = (const uint32_t *)
+            ((const uint8_t *)batch->vdm.data + batch->vdm.size);
+         CHECK(end[-3] == COUNT && end[-2] == INSTANCES - 1 && end[-1] == START);
+
+         /* All bases share one cached template and one program. */
+         const struct powervr_vs_pds_entry *entry = NULL;
+         unsigned valid = 0;
+         for (unsigned i = 0; i < POWERVR_VS_PDS_CACHE_ENTRIES; i++) {
+            const struct powervr_vs_pds_entry *e = &ctx->vs_pds_cache.entry[i];
+            valid += e->valid;
+            if (e->valid && e->last_use == ctx->vs_pds_cache.clock)
+               entry = e;
+         }
+         CHECK(entry && (entry->key.flags & PVR_PDS_VERTEX_FLAGS_INSTANCE_ID_REQUIRED));
+         /* This variant would add the base to gl_InstanceID. */
+         CHECK(!(entry->key.flags & PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_VARIANT));
+         if (!templates)
+            templates = valid;
+         CHECK(valid == templates);
+
+         const struct pvr_vs_template *t = entry->t;
+         const uint32_t *data =
+            (const uint32_t *)(arena + batch->prepared.vs.data_offset);
+         const uint8_t *upload = arena + batch->prepared.vs.code_offset;
+         if (!code)
+            code = upload;
+         CHECK(!memcmp(code, upload, t->code_dwords * sizeof(uint32_t)));
+
+         unsigned attribs = 0, sysvals = 0;
+         for (unsigned r = 0; r < t->reloc_count; r++) {
+            const struct pvr_vs_reloc *reloc = &t->relocs[r];
+            if (reloc->kind == PVR_VS_BASE_INSTANCE) {
+               /* gl_BaseInstance itself is the plain value. */
+               CHECK(data[reloc->dw] == bases[b]);
+               sysvals++;
+            } else if (reloc->kind == PVR_VS_VB_ADDR) {
+               const struct pipe_vertex_element *e = &elems.elements[reloc->binding];
+               const uint64_t addr = data[reloc->dw] |
+                                     (uint64_t)data[reloc->dw + 1] << 32;
+               const uint64_t start = res->dev_addr.addr +
+                  vbs[e->vertex_buffer_index].buffer_offset + e->src_offset;
+               const uint64_t skip = e->instance_divisor
+                  ? (uint64_t)bases[b] * e->src_stride : 0;
+               CHECK(addr == start + skip);
+               attribs |= BITFIELD_BIT(reloc->binding);
+            }
+         }
+         CHECK(attribs == BITFIELD_MASK(elems.count) && sysvals == 1);
+      }
+   }
+
+   ctx->base.buffer_map = NULL;
+   ctx->base.buffer_unmap = NULL;
+   ctx->base.set_vertex_buffers(&ctx->base, 1, &old_vb);
+   ctx->velems = old_velems;
+   res->base.width0 = old_width;
+   shader.vs_data = old_vs;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+}
+
 int main(void)
 {
    test_internal_draw_visibility();
@@ -1730,6 +1937,7 @@ int main(void)
    powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
 
    check_fs_static_reuse(&ctx, &batch, &info, draws);
+   test_base_instance(&ctx, &batch, &res);
    test_stencil_facing(&ctx, &batch);
    test_point_line_scissor(&ctx, &batch);
    test_late_clear(&ctx, &batch);

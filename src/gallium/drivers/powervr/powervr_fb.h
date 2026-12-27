@@ -16,6 +16,7 @@
 
 #include "powervr_pool.h"
 
+struct pvr_device_info;
 struct pvr_drm_fl;
 struct pvr_drm_hwrt;
 struct powervr_context;
@@ -107,7 +108,8 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
 struct powervr_framebuffer_state *
 powervr_framebuffer_state_create(struct powervr_context *ctx,
                                  const struct pipe_framebuffer_state *fb);
-void powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i);
+void powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i,
+                               const struct pvr_device_info *dev_info);
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
 

@@ -18,13 +18,23 @@
 
 static bool shared, deny_map, deny_order, deny_staging, failed;
 static unsigned count_order, count_maps, count_unmaps, count_dma;
-static unsigned count_exports;
+static unsigned count_exports, count_orphans;
 static uint64_t sync_flags[8];
 static int deny_sync, last_export_fd;
 static bool last_write, last_dontblock;
 static enum powervr_wait_reason last_reason;
 static uint8_t backing[4096];
-static struct pvr_drm_bo mock_bo;
+static struct pvr_drm_bo mock_bo = { .size = sizeof(backing) };
+
+/* Extra BOs for the idle map budget. Live mappings are counted per BO. */
+static struct pvr_drm_bo pool[40];
+static int pool_maps[ARRAY_SIZE(pool)];
+static uint8_t *pool_backing;
+
+static bool in_pool(const struct pvr_drm_bo *bo)
+{
+   return bo >= pool && bo < pool + ARRAY_SIZE(pool);
+}
 
 void *__real_malloc(size_t size);
 void *__wrap_malloc(size_t size);
@@ -43,7 +53,7 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
                              bool dontblock,
                              enum powervr_wait_reason reason)
 {
-   assert(bo == &mock_bo);
+   assert(bo == &mock_bo || in_pool(bo));
    count_order++;
    last_write = cpu_write;
    last_dontblock = dontblock;
@@ -53,6 +63,7 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
 bool powervr_context_orphan_buffer(struct powervr_context *ctx,
                                    struct powervr_resource *res)
 {
+   count_orphans++;
    return false;
 }
 enum pipe_reset_status powervr_context_reset_status(struct powervr_context *ctx)
@@ -62,20 +73,25 @@ enum pipe_reset_status powervr_context_reset_status(struct powervr_context *ctx)
 void powervr_context_mark_sync_failed(struct powervr_context *ctx) { failed = true; }
 int pvr_drm_bo_map(struct pvr_drm_bo *bo, void *addr, void **out)
 {
-   assert(bo == &mock_bo);
+   assert(bo == &mock_bo || in_pool(bo));
    count_maps++;
    if (deny_map)
       return -ENOMEM;
-   *out = backing;
+   if (in_pool(bo))
+      pool_maps[bo - pool]++;
+   *out = in_pool(bo) ? pool_backing : backing;
    return 0;
 }
 int pvr_drm_bo_unmap(struct pvr_drm_bo *bo, bool reserve)
 {
-   assert(bo == &mock_bo);
+   assert(bo == &mock_bo || in_pool(bo));
    count_unmaps++;
+   if (in_pool(bo))
+      assert(--pool_maps[bo - pool] >= 0);
    return 0;
 }
 bool pvr_drm_bo_is_shared(const struct pvr_drm_bo *bo) { return shared; }
+uint64_t pvr_drm_bo_size(const struct pvr_drm_bo *bo) { return bo->size; }
 int pvr_drm_bo_export(struct pvr_drm_bo *bo, int *out)
 {
    count_exports++;
@@ -168,6 +184,19 @@ check_buffer_map_cache(void)
    assert(count_unmaps == 2 && fcntl(idle_fd, F_GETFD) == -1 && errno == EBADF);
 
    reset();
+   ctx.timeline = (struct powervr_timeline *)&mock_bo;
+   const struct pipe_box whole = { .width = sizeof(backing), .height = 1, .depth = 1 };
+   const unsigned discard = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+   deny_order = true;
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE,
+                               &whole, &transfer));
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, discard | PIPE_MAP_DONTBLOCK,
+                               &whole, &transfer));
+   assert(!count_orphans);
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, discard, &whole, &transfer));
+   assert(count_orphans == 1);
+
+   reset();
    deny_sync = EIO;
    assert(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
                                &transfer));
@@ -177,9 +206,126 @@ check_buffer_map_cache(void)
    assert(count_unmaps == 1);
 }
 
+/* Upload one glyph to a linear square RGBA8 atlas held by pool[index]. */
+static void
+upload_glyph(struct powervr_context *ctx, unsigned index, unsigned size)
+{
+   static const uint32_t glyph[4] = { 0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10 };
+   const struct pipe_box box = { .x = 5, .y = 7, .width = 2, .height = 2, .depth = 1 };
+   struct powervr_resource res = { .bo = &pool[index] };
+
+   assert(powervr_layout_init(&res.layout, PIPE_FORMAT_B8G8R8A8_UNORM, size,
+                              size, 1, 1, 0, false, 4096, 1));
+   res.base.target = PIPE_TEXTURE_2D;
+   res.base.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+   res.base.width0 = res.base.height0 = size;
+   res.base.depth0 = res.base.array_size = 1;
+   res.size = pool[index].size = res.layout.total_size;
+   pipe_reference_init(&res.base.reference, 1);
+
+   count_dma = 0;
+   powervr_texture_subdata(&ctx->base, &res.base, 0, PIPE_MAP_WRITE, &box,
+                           glyph, 8, 0);
+   /* A cached mapping still orders and brackets every write. */
+   assert(count_dma == 2 && last_write && last_reason == POWERVR_WAIT_UPLOAD);
+   const uint32_t *texel = (const uint32_t *)(pool_backing +
+      powervr_layout_element_offset(&res.layout, 0, 0, 0, 5, 8));
+   assert(texel[0] == glyph[2] && texel[1] == glyph[3]);
+}
+
+static void
+check_budget(const struct powervr_context *ctx)
+{
+   uint64_t bytes = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+      if (ctx->idle_maps[i].bo)
+         bytes += ctx->idle_maps[i].bo->size;
+   }
+   assert(bytes == ctx->idle_map_bytes && bytes <= POWERVR_IDLE_MAP_TOTAL_BYTES);
+
+   uint64_t live = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(pool); i++)
+      live += pool_maps[i] * pool[i].size;
+   assert(live == bytes);
+}
+
+static void
+check_idle_map_budget(void)
+{
+   enum { MIB = 1 << 20 };
+   struct powervr_screen screen = {0};
+   struct powervr_context ctx = {.screen = &screen};
+   const unsigned atlases = POWERVR_IDLE_MAP_TOTAL_BYTES / (4 * MIB);
+
+   pool_backing = calloc(1, 16 * MIB);
+   assert(pool_backing);
+
+   /* A 4 MiB glyph atlas is mapped and exported once for all its uploads. */
+   reset();
+   for (unsigned i = 0; i < 100; i++) {
+      upload_glyph(&ctx, 0, 1024);
+      check_budget(&ctx);
+   }
+   assert(pool[0].size == 4 * MIB && ctx.idle_map_bytes == 4 * MIB);
+   assert(count_order == 100 && count_maps == 1 && count_exports == 1 && !count_unmaps);
+
+   /* Fill the budget, then touch the first atlas: the next one must evict the
+    * least recently used atlas, not the oldest slot.
+    */
+   for (unsigned i = 1; i < atlases; i++)
+      upload_glyph(&ctx, i, 1024);
+   upload_glyph(&ctx, 0, 1024);
+   assert(count_maps == atlases && !count_unmaps);
+   assert(ctx.idle_map_bytes == POWERVR_IDLE_MAP_TOTAL_BYTES);
+   upload_glyph(&ctx, atlases, 1024);
+   check_budget(&ctx);
+   assert(count_maps == atlases + 1 && count_unmaps == 1);
+   assert(pool_maps[0] == 1 && !pool_maps[1] && pool_maps[atlases] == 1);
+
+   /* The budget holds for many atlases in turn. */
+   for (unsigned i = 0; i < 3 * ARRAY_SIZE(pool); i++) {
+      upload_glyph(&ctx, i % ARRAY_SIZE(pool), 1024);
+      check_budget(&ctx);
+   }
+
+   /* An image above the per-BO limit is never kept and evicts nothing. */
+   const uint64_t before = ctx.idle_map_bytes;
+   const unsigned unmaps = count_unmaps;
+   upload_glyph(&ctx, 0, 2048);
+   assert(pool[0].size == 16 * MIB && !pool_maps[0]);
+   assert(ctx.idle_map_bytes == before && count_unmaps == unmaps + 1);
+   check_budget(&ctx);
+
+   /* Replacing a buffer's BO drops its mapping and its share of the budget. */
+   const unsigned last = ARRAY_SIZE(pool) - 1;
+   assert(pool_maps[last] == 1);
+   powervr_transfer_cache_evict_bo(&ctx, &pool[last]);
+   assert(!pool_maps[last] && ctx.idle_map_bytes == before - 4 * MIB);
+   check_budget(&ctx);
+
+   /* Small mappings are still limited by the number of slots. */
+   for (unsigned i = 0; i < ARRAY_SIZE(pool); i++) {
+      powervr_transfer_cache_evict_bo(&ctx, &pool[i]);
+      upload_glyph(&ctx, i, 64);
+      check_budget(&ctx);
+   }
+   assert(ctx.idle_map_bytes == ARRAY_SIZE(ctx.idle_maps) * pool[0].size);
+
+   const int fd = last_export_fd;
+   assert(fcntl(fd, F_GETFD) != -1);
+   powervr_transfer_cache_fini(&ctx);
+   assert(!ctx.idle_map_bytes && count_maps == count_unmaps);
+   assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+   check_budget(&ctx);
+   assert(!failed);
+   free(pool_backing);
+}
+
 int main(void)
 {
    check_buffer_map_cache();
+   check_idle_map_budget();
    struct powervr_screen screen = {0};
    struct powervr_context ctx = {.screen = &screen};
    struct powervr_resource res = {.bo = &mock_bo};

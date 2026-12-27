@@ -12,6 +12,8 @@
 #include "util/format/u_formats.h"
 #include "util/macros.h"
 
+#include "common/pvr_device_info.h"
+
 struct pvr_format;
 
 /* Gallium-side format lookup. It resolves the shared Rogue table plus the
@@ -46,6 +48,17 @@ powervr_pbe_accum_dwords(enum pipe_format format)
    uint32_t size = powervr_pbe_accum_format_size(format);
 
    return size ? DIV_ROUND_UP(size, 4) : 0;
+}
+
+/* PBE2 requires 64-bit and 128-bit source formats to start on an even
+ * output register.
+ */
+static inline unsigned
+powervr_pbe_output_align(const struct pvr_device_info *dev_info, unsigned dwords)
+{
+   return PVR_HAS_FEATURE(dev_info, pbe2_in_xe) && (dwords == 2 || dwords == 4)
+             ? 2
+             : 1;
 }
 
 #endif /* POWERVR_FORMAT_H */

@@ -44,8 +44,8 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
         run(damage)
         run('corrupt')
         run('warm')
-    run('cold', PCO_COISSUE='true')
-    run('warm', PCO_COISSUE='true')
+    run('cold', PCO_COISSUE='false')
+    run('warm', PCO_COISSUE='false')
 
     restart = Path(tmp) / 'exit'
     restart.mkdir()
