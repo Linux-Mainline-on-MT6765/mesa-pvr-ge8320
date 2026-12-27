@@ -346,7 +346,7 @@ use_gallium_abi(nir_shader *nir, pco_data *data, void *unused)
 static void
 test_fragment_feedback(const struct pvr_device_info *info)
 {
-   enum { OPAQUE, DISCARD, A2C, SAMPLE_MASK, DEPTH, BLEND, MSAA, VK };
+   enum { OPAQUE, DISCARD, A2C, SAMPLE_MASK, DEPTH, BLEND, MSAA, VK, VK_A2C };
    const struct {
       unsigned kind;
       uint32_t passtype;
@@ -358,7 +358,8 @@ test_fragment_feedback(const struct pvr_device_info *info)
       { DEPTH, ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK },
       { BLEND, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
       { MSAA, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
-      { VK, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { VK, ROGUE_TA_PASSTYPE_OPAQUE },
+      { VK_A2C, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
    };
    const struct pvr_device_runtime_info runtime = { 0 };
    pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
@@ -403,10 +404,11 @@ test_fragment_feedback(const struct pvr_device_info *info)
       };
       data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
       powervr_blend_options(&data.fs, &key);
+      const bool vk = kind == VK || kind == VK_A2C;
       const struct pco_lower_nir_opts opts = {
-         .is_vulkan = kind == VK,
-         .fs_1x_no_a2c = kind != A2C && kind != MSAA,
-         .lower_resources = kind == VK ? NULL : use_gallium_abi,
+         .is_vulkan = vk,
+         .fs_1x_no_a2c = kind != A2C && kind != MSAA && kind != VK_A2C,
+         .lower_resources = vk ? NULL : use_gallium_abi,
       };
       pco_preprocess_nir(pco, b.shader, &data);
       CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
@@ -427,11 +429,12 @@ test_fragment_feedback(const struct pvr_device_info *info)
             }
          }
       }
-      CHECK_EQ(feedback, kind != OPAQUE);
-      CHECK_EQ(!!vm, kind != OPAQUE);
-      CHECK_EQ(!!a2c, kind == A2C || kind == MSAA || kind == VK);
+      const bool opaque = kind == OPAQUE || kind == VK;
+      CHECK_EQ(feedback, !opaque);
+      CHECK_EQ(!!vm, !opaque);
+      CHECK_EQ(!!a2c, kind == A2C || kind == MSAA || kind == VK_A2C);
       CHECK_EQ(data.fs.uses.fbfetch, kind == BLEND);
-      CHECK_EQ(data.fs.uses.discard, kind != OPAQUE);
+      CHECK_EQ(data.fs.uses.discard, !opaque);
       CHECK_EQ(data.fs.uses.depth_feedback, kind == DEPTH);
 
       const struct powervr_ppp_params params = {
