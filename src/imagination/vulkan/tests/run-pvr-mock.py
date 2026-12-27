@@ -15,6 +15,7 @@ TARGETS = {
     "queue": ("pvr_arch_queue.c", "pvr_queue_mock_test.c",
               ("src/vulkan/runtime/vk_sync.c", "src/vulkan/util/vk_alloc.c")),
     "dynamic-render-info": ("pvr_arch_cmd_buffer.c", "pvr_dynamic_render_info_test.c", ()),
+    "fragment-metadata": ("pvr_arch_pipeline.c", "pvr_fragment_metadata_test.c", ()),
 }
 
 

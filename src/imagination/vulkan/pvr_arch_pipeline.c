@@ -964,6 +964,31 @@ pvr_graphics_pipeline_destroy(struct pvr_device *const device,
    vk_free2(&device->vk.alloc, allocator, gfx_pipeline);
 }
 
+static bool
+pvr_fs_preserves_color_attachment(const pco_fs_data *fs)
+{
+   STATIC_ASSERT(ARRAY_SIZE(fs->blend_opts.rt) >= PVR_MAX_COLOR_ATTACHMENTS);
+
+   for (unsigned u = 0; u < PVR_MAX_COLOR_ATTACHMENTS; u++) {
+      gl_frag_result location = FRAG_RESULT_DATA0 + u;
+
+      if (location == fs->z_replicate)
+         continue;
+
+      if (fs->output_formats[location] == PIPE_FORMAT_NONE)
+         continue;
+
+      /* An active color attachment with colorWriteMask == 0 or no shader
+       * output preserves prior pixels. Classifying the draw as OPAQUE would
+       * let ISP HSR evict underlying opaque draws and lose their color.
+       */
+      if (fs->blend_opts.rt[u].colormask == 0 || !fs->outputs[location].count)
+         return true;
+   }
+
+   return false;
+}
+
 static void
 pvr_fragment_state_metadata_init(struct pvr_fragment_shader_state *fragment_state,
                                  const pco_data *shader_data)
@@ -972,7 +997,8 @@ pvr_fragment_state_metadata_init(struct pvr_fragment_shader_state *fragment_stat
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
    else if (shader_data->fs.uses.discard)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
-   else if (shader_data->fs.uses.fbfetch)
+   else if (shader_data->fs.uses.fbfetch ||
+            pvr_fs_preserves_color_attachment(&shader_data->fs))
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
    else
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
