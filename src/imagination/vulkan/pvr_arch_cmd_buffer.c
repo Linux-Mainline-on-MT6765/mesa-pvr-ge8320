@@ -1685,6 +1685,29 @@ static VkResult pvr_render_targets_dataset_init(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render);
 
+/* Only merge for plain single-sampled renders with at most one color emit.
+ * On-chip input attachment reads aren't reported by uses.fbfetch, so exclude
+ * render passes that could have them.
+ */
+static bool
+pvr_can_merge_pixels(const struct pvr_sub_cmd *sub_cmd,
+                     const struct pvr_render_pass *pass,
+                     const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   const struct pvr_sub_cmd_gfx *gfx = &sub_cmd->gfx;
+
+   if (pass && (pass->subpass_count != 1 || pass->subpasses[0].input_count))
+      return false;
+
+   return !sub_cmd->is_suspend && !sub_cmd->is_resume &&
+          !gfx->frag_prevents_pixel_merging &&
+          !gfx->barrier_store && !gfx->barrier_load &&
+          gfx->job.samples == VK_SAMPLE_COUNT_1_BIT &&
+          hw_render->eot_surface_count <= 1 &&
+          !hw_render->tile_buffers_count && !hw_render->requires_frag_pr &&
+          !gfx->multiview_enabled;
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -2113,8 +2136,10 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->run_frag = true;
    }
 
-   /* TODO: Enable pixel merging when it's safe to do. */
-   job->disable_pixel_merging = true;
+   job->disable_pixel_merging =
+      !pvr_can_merge_pixels(cmd_buffer->state.current_sub_cmd,
+                            render_pass_info->pass,
+                            hw_render);
 
    return VK_SUCCESS;
 }
@@ -9042,6 +9067,9 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    sub_cmd->frag_uses_atomic_ops |= fs_data->common.uses.atomics;
    sub_cmd->frag_has_side_effects |= fs_data->common.uses.side_effects;
+   sub_cmd->frag_prevents_pixel_merging |= fs_data->fs.uses.fbfetch ||
+                                           fs_data->common.uses.side_effects ||
+                                           fs_data->common.uses.atomics;
    sub_cmd->frag_uses_texture_rw |= false;
    sub_cmd->vertex_uses_texture_rw |= false;
 
@@ -10204,6 +10232,8 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          sec_sub_cmd->gfx.job.get_vis_results;
       primary_sub_cmd->gfx.view_index_wanted |=
          sec_sub_cmd->gfx.view_index_wanted;
+      primary_sub_cmd->gfx.frag_prevents_pixel_merging |=
+         sec_sub_cmd->gfx.frag_prevents_pixel_merging;
 
       primary_sub_cmd->gfx.max_tiles_in_flight =
          MIN2(primary_sub_cmd->gfx.max_tiles_in_flight,

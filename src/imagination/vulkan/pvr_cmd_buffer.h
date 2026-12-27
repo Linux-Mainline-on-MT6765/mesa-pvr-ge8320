@@ -213,6 +213,11 @@ struct pvr_sub_cmd_gfx {
     */
    bool frag_has_side_effects;
 
+   /* True if any fragment shader used in this sub command reads the
+    * destination (blending, logic op, partial write mask) or has side effects.
+    */
+   bool frag_prevents_pixel_merging;
+
    /* True if any vertex shader used in this sub command contains both
     * texture reads and texture writes.
     */
