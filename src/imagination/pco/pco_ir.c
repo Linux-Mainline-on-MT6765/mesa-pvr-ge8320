@@ -53,6 +53,8 @@ bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
       PCO_PASS(progress, shader, pco_dce);
    } while (progress);
 
+   PCO_PASS(_, shader, pco_fuse_ditr);
+
    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
     * time a drc result is used.
     */

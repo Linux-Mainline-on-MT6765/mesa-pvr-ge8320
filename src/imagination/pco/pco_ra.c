@@ -875,13 +875,17 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       max_class_width = MAX2(max_class_width, stride);
       struct ra_class *ra_class = entry.data;
 
-      for (unsigned t = 0; t < ctx->allocable_temps - (stride - 1); ++t)
-         ra_class_add_reg(ra_class, t);
+      if (ctx->allocable_temps >= stride) {
+         for (unsigned t = 0; t <= ctx->allocable_temps - stride; ++t)
+            ra_class_add_reg(ra_class, t);
+      }
 
-      for (unsigned t = ctx->allocable_temps;
-           t < ctx->allocable_temps + ctx->allocable_vtxins - (stride - 1);
-           ++t)
-         ra_class_add_reg(ra_class, t);
+      if (ctx->allocable_vtxins >= stride) {
+         for (unsigned t = ctx->allocable_temps;
+              t <= ctx->allocable_temps + ctx->allocable_vtxins - stride;
+              ++t)
+            ra_class_add_reg(ra_class, t);
+      }
    }
 
    if (ctx->round_robin)

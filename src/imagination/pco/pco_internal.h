@@ -110,6 +110,7 @@ void pco_debug_init(void);
 enum pco_perf_option {
    PCO_PERF_COISSUE = BITFIELD_BIT(0),
    PCO_PERF_DELAY_WDF = BITFIELD_BIT(1),
+   PCO_PERF_FUSE_DITRP = BITFIELD_BIT(2),
 };
 
 static inline bool pco_coissue_enabled(void)
@@ -1867,6 +1868,7 @@ bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
 bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
+bool pco_fuse_ditr(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
 bool pco_delay_wdf(pco_shader *shader);
@@ -3238,6 +3240,12 @@ static inline bool pco_delay_wdf_enabled(void)
 {
    return debug_get_bool_option("PCO_DELAY_WDF", false) &&
           !pco_should_skip_pass("pco_delay_wdf");
+}
+
+static inline bool pco_fuse_ditrp_enabled(void)
+{
+   return debug_get_bool_option("PCO_FUSE_DITRP", true) &&
+          !pco_should_skip_pass("pco_fuse_ditr");
 }
 
 #define PCO_PASS(progress, shader, pass, ...)                 \
