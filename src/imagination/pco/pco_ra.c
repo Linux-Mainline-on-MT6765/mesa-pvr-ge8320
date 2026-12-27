@@ -1060,8 +1060,20 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
+         const struct vec_override *d =
+            pdest->val < num_ssas ? get_vec_override(overrides, pdest->val)
+                                  : NULL;
+         unsigned d_val =
+            d && pco_ref_is_ssa(d->ref) ? d->ref.val : pdest->val;
+
          pco_foreach_instr_src_ssa (psrc, instr) {
-            ra_add_node_interference(ra_graph, pdest->val, psrc->val);
+            const struct vec_override *s =
+               psrc->val < num_ssas ? get_vec_override(overrides, psrc->val)
+                                    : NULL;
+            unsigned s_val =
+               s && pco_ref_is_ssa(s->ref) ? s->ref.val : psrc->val;
+
+            ra_add_node_interference(ra_graph, d_val, s_val);
          }
       }
    }

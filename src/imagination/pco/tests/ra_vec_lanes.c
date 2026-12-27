@@ -188,6 +188,52 @@ test_spill_operands(pco_ctx *ctx)
    ralloc_free(shader);
 }
 
+/* Repeat > 1 instructions must interfere with the resolved override base of
+ * their sources and destinations, not just the raw SSA indices (B1).
+ */
+static void
+test_rpt_override_interference(pco_ctx *ctx)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+
+   pco_ref pad[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      pad[i] = pco_ref_new_ssa32(func);
+      pco_mbyp(&b, pad[i], pco_ref_hwreg(i, PCO_REG_CLASS_CONST));
+   }
+
+   pco_ref base = pco_ref_new_ssa(func, 32, 4);
+   pco_mbyp(&b, base, pco_ref_hwreg(4, PCO_REG_CLASS_CONST));
+
+   pco_ref comps[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      comps[i] = pco_ref_new_ssa32(func);
+      pco_comp(&b, comps[i], base, pco_ref_val16(i));
+   }
+
+   pco_ref alias = pco_ref_new_ssa(func, 32, 4);
+   pco_vec(&b, alias, 4, comps);
+
+   pco_ref dst = pco_ref_new_ssa32(func);
+   pco_instr *pck =
+      pco_pck(&b, dst, alias, .pck_fmt = PCO_PCK_FMT_U8888, .scale = true);
+   pco_instr_set_rpt(pck, 4);
+   pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), dst);
+   for (unsigned i = 0; i < 4; ++i)
+      pco_mbyp(&b, pco_ref_hwreg(1, PCO_REG_CLASS_PIXOUT), pad[i]);
+
+   CHECK(pco_ra(shader));
+   CHECK(pco_ref_is_temp(pck->dest[0]) && pco_ref_is_temp(pck->src[0]));
+   unsigned d = pck->dest[0].val;
+   unsigned s = pck->src[0].val;
+   /* Destination must not overlap any of the 4 repeated source lanes. */
+   CHECK(d < s || d >= s + 4);
+
+   ralloc_free(shader);
+}
+
 int
 main(void)
 {
@@ -211,6 +257,8 @@ main(void)
    test_spill_info(ctx, 3);
    test_case = "spilled operands";
    test_spill_operands(ctx);
+   test_case = "repeat override interference (B1)";
+   test_rpt_override_interference(ctx);
 
    ralloc_free(ctx);
    return EXIT_SUCCESS;
