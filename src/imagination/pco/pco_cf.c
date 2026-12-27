@@ -137,26 +137,27 @@ static bool ssa_used_outside_if(pco_func *func, pco_ref ref, pco_if *self_pif)
       }
    }
 
-   pco_foreach_cf_node_in_func (node, func) {
-      if (node->type == PCO_CF_NODE_TYPE_IF) {
-         pco_if *other = pco_cf_node_as_if(node);
-         if (other != self_pif && pco_ref_is_ssa(other->cond) &&
-             other->cond.val == ref.val)
-            return true;
-      }
+   pco_foreach_if_in_func (other, func) {
+      if (other != self_pif && pco_ref_is_ssa(other->cond) &&
+          other->cond.val == ref.val)
+         return true;
    }
 
    return false;
 }
 
-static bool ref_is_safe_to_hoist_to_prologue(pco_ref ref)
+static bool ref_is_safe_to_hoist_to_prologue(const pco_func *func, pco_ref ref)
 {
    if (pco_ref_is_ssa(ref) || pco_ref_is_imm(ref))
       return true;
    if (pco_ref_is_reg(ref)) {
       enum pco_reg_class cls = pco_ref_get_reg_class(ref);
-      return cls == PCO_REG_CLASS_CONST || cls == PCO_REG_CLASS_SHARED ||
-             cls == PCO_REG_CLASS_COEFF;
+      if (cls == PCO_REG_CLASS_CONST)
+         return true;
+      if ((func->parent_shader->stage == MESA_SHADER_VERTEX ||
+           func->parent_shader->stage == MESA_SHADER_FRAGMENT) &&
+          (cls == PCO_REG_CLASS_SHARED || cls == PCO_REG_CLASS_COEFF))
+         return true;
    }
    return false;
 }
@@ -219,12 +220,13 @@ static pco_instr *try_fold_if_cond_to_pcmp(pco_if *pif, pco_func *func,
       pco_instr *def = find_cond_def_in_prev_block(pif, pif->cond, false);
       if (def && def->op == PCO_OP_LOGICAL &&
           pco_instr_get_logiop(def) == PCO_LOGIOP_XNOR &&
-          pco_refs_are_equal(def->src[2], pco_zero, true) &&
-          pco_ref_is_null(def->src[1]) &&
+          pco_ref_is_null(def->src[0]) &&
+          pco_ref_is_null(def->src[2]) &&
+          pco_refs_are_equal(def->src[3], pco_zero, true) &&
           pco_instr_get_exec_cnd(def) == PCO_EXEC_CND_E1_ZX &&
           pco_instr_has_default_exec(def) &&
-          is_bool_producer_in_prev_block(pif, def->src[0])) {
-         pif->cond = def->src[0];
+          is_bool_producer_in_prev_block(pif, def->src[1])) {
+         pif->cond = def->src[1];
          *invert_cond = !*invert_cond;
          pco_instr_delete(def);
       }
@@ -236,8 +238,8 @@ static pco_instr *try_fold_if_cond_to_pcmp(pco_if *pif, pco_func *func,
       if (def && def->op == PCO_OP_BCMP &&
           pco_instr_get_exec_cnd(def) == PCO_EXEC_CND_E1_ZX &&
           pco_instr_has_default_exec(def) &&
-          ref_is_safe_to_hoist_to_prologue(def->src[0]) &&
-          ref_is_safe_to_hoist_to_prologue(def->src[1])) {
+          ref_is_safe_to_hoist_to_prologue(func, def->src[0]) &&
+          ref_is_safe_to_hoist_to_prologue(func, def->src[1])) {
          return def;
       }
    }
