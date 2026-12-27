@@ -14,6 +14,7 @@
 
 #include "pvr_iface.h"
 #include "vk_log.h"
+#include "vk_pipeline_cache.h"
 
 #include "hwdef/pvr_hw_utils.h"
 
@@ -27,6 +28,7 @@
 
 #include "pvr_border.h"
 #include "pvr_clear.h"
+#include "pvr_csb.h"
 #include "pvr_entrypoints.h"
 #include "pvr_framebuffer.h"
 #include "pvr_free_list.h"
@@ -45,6 +47,10 @@
 #include "pvr_usc.h"
 #include "util/os_misc.h"
 #include "util/u_debug.h"
+
+#ifdef HAVE_LIBDRM
+#include "vk_drm_syncobj.h"
+#endif
 
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
 #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
@@ -808,9 +814,21 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    ws->ops->get_heaps_info(ws, &device->heaps);
 
+   /* Used when the application doesn't provide a pipeline cache. */
+   device->vk.mem_cache =
+      vk_pipeline_cache_create(&device->vk,
+                               &(struct vk_pipeline_cache_create_info){
+                                  .weak_ref = true,
+                               },
+                               NULL);
+   if (!device->vk.mem_cache) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_vk_device_finish;
+   }
+
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
-      goto err_vk_device_finish;
+      goto err_vk_pipeline_cache_destroy;
 
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,
@@ -832,6 +850,13 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.vis_test_heap,
                             device,
                             PVR_SUBALLOCATOR_VIS_TEST_SIZE);
+
+   pvr_bo_pool_init(&device->csb_bo_pool,
+                    device->heaps.general_heap,
+                    device,
+                    PVR_CMD_BUFFER_CSB_BO_SIZE,
+                    PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                    PVR_CSB_BO_POOL_MAX_BOS);
 
    if (p_atomic_inc_return(&instance->active_device_count) >
        PVR_SECONDARY_DEVICE_THRESHOLD) {
@@ -891,6 +916,13 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_finish_tile_buffer_state;
 
+#ifdef HAVE_LIBDRM
+   /* Let WSI forward the present semaphores directly to the image fences. An
+    * empty queue submit would first wait on the CPU for all previous jobs.
+    */
+   if (vk_sync_type_is_drm_syncobj(device->ws->sync_types[0]))
+      device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+#endif
 
    pvr_device_init_default_sampler_state(device);
 
@@ -920,6 +952,12 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->load_op_cache_mtx, mtx_plain);
    list_inithead(&device->load_op_cache);
+
+   pvr_device_init_eot_cache(device);
+
+   simple_mtx_init(&device->rt_dataset_pool_mtx, mtx_plain);
+   list_inithead(&device->rt_dataset_pool);
+   device->rt_dataset_pool_count = 0;
 
    *pDevice = pvr_device_to_handle(device);
 
@@ -969,6 +1007,7 @@ err_pvr_finish_null_pages:
 err_dec_device_count:
    p_atomic_dec(&device->instance->active_device_count);
 
+   pvr_bo_pool_fini(&device->csb_bo_pool);
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
@@ -976,6 +1015,9 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_general);
 
    pvr_bo_store_destroy(device);
+
+err_vk_pipeline_cache_destroy:
+   vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
 
 err_vk_device_finish:
    vk_device_finish(&device->vk);
@@ -1015,6 +1057,10 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_arch_mrt_load_op_cache_fini(device);
    simple_mtx_destroy(&device->load_op_cache_mtx);
 
+   pvr_device_finish_eot_cache(device);
+
+   pvr_rt_dataset_pool_fini(device);
+
    pvr_device_dummy_rt_finish(device);
    pvr_arch_border_color_table_finish(device);
    pvr_robustness_buffer_finish(device);
@@ -1032,6 +1078,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_device_finish_pdsc_precomp_programs(device);
    pvr_free_list_destroy(device->global_free_list);
    pvr_finish_null_pages(device);
+   pvr_bo_pool_fini(&device->csb_bo_pool);
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
@@ -1040,6 +1087,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
+   vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }

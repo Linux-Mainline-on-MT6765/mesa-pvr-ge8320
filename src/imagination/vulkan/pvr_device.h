@@ -86,6 +86,8 @@ struct pvr_device {
    struct pvr_suballocator suballoc_usc;
    struct pvr_suballocator suballoc_vis_test;
 
+   struct pvr_bo_pool csb_bo_pool;
+
    struct {
       struct pvr_pds_upload pds;
       struct pvr_suballoc_bo *usc;
@@ -215,6 +217,18 @@ struct pvr_device {
    struct list_head load_op_cache;
    uint32_t load_op_cache_count;
 
+   /* Compiled end-of-tile programs, see pvr_gpu_upload_eot_usc(). */
+   struct {
+      simple_mtx_t mtx;
+      struct hash_table *entries;
+      struct list_head lru;
+   } eot_cache;
+
+#define PVR_RT_DATASET_POOL_MAX_ENTRIES 16U
+   simple_mtx_t rt_dataset_pool_mtx;
+   struct list_head rt_dataset_pool;
+   uint32_t rt_dataset_pool_count;
+
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
 };
@@ -280,6 +294,16 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             size_t code_size,
                             uint64_t code_alignment,
                             struct pvr_suballoc_bo **const pvr_bo_out);
+
+void pvr_device_init_eot_cache(struct pvr_device *device);
+void pvr_device_finish_eot_cache(struct pvr_device *device);
+
+struct pvr_eot_props;
+VkResult pvr_gpu_upload_eot_usc(struct pvr_device *device,
+                                struct pvr_eot_props *props,
+                                uint64_t code_alignment,
+                                struct pvr_suballoc_bo **const pvr_bo_out,
+                                uint32_t *const temps_out);
 
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);

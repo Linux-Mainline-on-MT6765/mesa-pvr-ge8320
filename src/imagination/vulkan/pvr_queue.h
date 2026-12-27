@@ -26,6 +26,8 @@ struct pvr_render_ctx;
 struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
 
+#define PVR_QUEUE_SYNC_POOL_SIZE 32U
+
 struct pvr_queue {
    struct vk_queue vk;
 
@@ -40,6 +42,12 @@ struct pvr_queue {
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
    /* Wait operations with no hardware destination stage (e.g. NONE). */
    struct vk_sync *completion_wait_sync;
+   /* Saved borrowed tail during a submit when its stage is overwritten. */
+   struct vk_sync *boundary_owned_sync;
+
+   /* Bounded LIFO pool of private binary syncobjs recycled per queue. */
+   struct vk_sync *sync_pool[PVR_QUEUE_SYNC_POOL_SIZE];
+   uint32_t sync_pool_count;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

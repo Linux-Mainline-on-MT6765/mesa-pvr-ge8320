@@ -182,11 +182,11 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
    /* When a render requires a PR the fw will wait for other renders to end,
     * free the PB space, unschedule any other vert/frag jobs and solely run the
     * PR on the whole device until completion.
-    * Thus we can safely use the same scratch buffer across multiple
-    * framebuffers as the scratch buffer is only used during PRs and only one PR
-    * can ever be executed at any one time.
+    * Thus we can safely reuse the same scratch buffer across multiple
+    * framebuffers as long as it is at least as large as required, since only
+    * one PR can ever be executed at any one time.
     */
-   if (store->head_ref && store->head_ref->size == size) {
+   if (store->head_ref && store->head_ref->size >= size) {
       buffer = store->head_ref;
    } else {
       VkResult result;

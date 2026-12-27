@@ -396,6 +396,7 @@ VkResult pvr_arch_render_target_dataset_create(
    if (!rt_dataset)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   list_inithead(&rt_dataset->link);
    rt_dataset->device = device;
    rt_dataset->width = width;
    rt_dataset->height = height;
