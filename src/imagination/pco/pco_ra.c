@@ -63,6 +63,7 @@ typedef struct _pco_ra_ctx {
    unsigned allocable_temps;
    unsigned allocable_vtxins;
    unsigned allocable_interns;
+   bool round_robin;
 
    unsigned temp_alloc_offset;
    unsigned spilled_temps;
@@ -822,6 +823,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ra_class_add_reg(ra_class, t);
    }
 
+   if (ctx->round_robin)
+      ra_set_allocate_round_robin(ra_regs);
    ra_set_finalize(ra_regs, NULL);
 
    struct ra_graph *ra_graph = ra_alloc_interference_graph(ra_regs, num_vars);
@@ -1413,12 +1416,24 @@ bool pco_ra(pco_shader *shader)
          ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
          ctx.allocable_temps = max_temps;
       }
+      /* Round-robin avoids immediate WAR/WAW reuse that blocks P0/P1
+       * co-issue without exceeding the optimal TEMP tier.
+       */
+      ctx.round_robin = (pco_ctx_perf_options(shader->ctx) & PCO_PERF_COISSUE) &&
+                        !shader->is_internal &&
+                        func->type == PCO_FUNC_TYPE_ENTRYPOINT &&
+                        ctx.state == PCO_RA_CTX_STATE_OPTIMAL;
       progress |= preproc_vecs(func);
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          progress |= pco_ra_func(func, &ctx);
          if (shader->ra_failed)
             return false;
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
+            if (ctx.round_robin) {
+               /* Retry the optimal tier densely before expanding temps. */
+               ctx.round_robin = false;
+               continue;
+            }
             /* Fallback to maximum temp allocation in case optimal allocation
              * fails
              */
