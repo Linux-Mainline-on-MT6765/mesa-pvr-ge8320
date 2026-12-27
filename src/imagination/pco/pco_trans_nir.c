@@ -2659,7 +2659,11 @@ trans_preamble(trans_ctx *tctx,
  * \brief Translates an RGBA8 blend into PCO.
  *
  * The order of the sources and all of the operand clamps are the ones that were
- * run on a GE8320 and compared with the exact results.
+ * run on a GE8320 and compared with the exact results, except for DST_IN,
+ * SRC_OUT, SRC_IN and DST_OVER. These have only been checked with a model of the
+ * instructions. As far as possible, they use operands that were run separately:
+ * this is why the sources aren't in the same order, and why DST_OVER doesn't use
+ * a single u8mad (its addends have never been run with U8 components).
  *
  * \param[in,out] tctx Translation context.
  * \param[in] intr The nir intrinsic instruction.
@@ -2747,6 +2751,8 @@ static pco_instr *trans_f16sop_blend(trans_ctx *tctx,
 
    case PCO_F16SOP_BLEND_MULINV:
    case PCO_F16SOP_BLEND_MULINV_KEEP_A:
+   case PCO_F16SOP_BLEND_DST_OUT:
+   case PCO_F16SOP_BLEND_DST_IN:
       return pco_f16sop_u8mad(
          &tctx->b,
          dest,
@@ -2759,8 +2765,61 @@ static pco_instr *trans_f16sop_blend(trans_ctx *tctx,
          .sop_args = PCO_SOP_SELS(S0_U8_0, S0_U8_2, S0_U8_1, S0_U8_3),
          .sop_coefs = PCO_SOP_SELS(S1, S4, S2, S3),
          .sop_addends = PCO_SOP_SELS(ZERO, ZERO, ZERO, ZERO1),
-         .sop_oneminus = coef_mask,
+         .sop_oneminus = blend == PCO_F16SOP_BLEND_DST_IN ? 0 : coef_mask,
          .sop_clamp = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_X);
+
+   case PCO_F16SOP_BLEND_SRC_OUT:
+   case PCO_F16SOP_BLEND_SRC_IN:
+      return pco_f16sop_u8mad(
+         &tctx->b,
+         dest,
+         dst,
+         g,
+         a,
+         pco_zero,
+         b,
+         r,
+         .sop_args = PCO_SOP_SELS(S5, S4, S1, S2),
+         .sop_coefs = PCO_SOP_SELS(S0_U8_3, S0_U8_3, S0_U8_3, S0_U8_3),
+         .sop_addends = PCO_SOP_SELS(ZERO, ZERO, ZERO, ZERO1),
+         .sop_oneminus = blend == PCO_F16SOP_BLEND_SRC_IN ? 0 : coef_mask,
+         .sop_clamp = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_X);
+
+   case PCO_F16SOP_BLEND_DST_OVER: {
+      const uint32_t clamp =
+         PCO_SOP_B | PCO_SOP_D | PCO_SOP_E | PCO_SOP_F | PCO_SOP_G;
+
+      /* As for ALPHA, the second instruction still needs dst's alpha. */
+      pco_ref rg = pco_ref_new_ssa32(tctx->func);
+      pco_f16sop_u8(&tctx->b,
+                    rg,
+                    dst,
+                    r,
+                    g,
+                    b,
+                    a,
+                    pco_zero,
+                    .sop_args = PCO_SOP_SELS(S0_U8_0, S1, S0_U8_1, S2),
+                    .sop_coefs = PCO_SOP_SELS(ZERO, S0_U8_3, ZERO, S0_U8_3),
+                    .sop_oneminus = coef_mask,
+                    .sop_clamp = clamp,
+                    .sop_out = PCO_SOP_OUT_U8(0, 1));
+
+      return pco_f16sop_u8(&tctx->b,
+                           dest,
+                           rg,
+                           r,
+                           g,
+                           b,
+                           a,
+                           pco_zero,
+                           .sop_args = PCO_SOP_SELS(S0_U8_2, S3, S0_U8_3, S4),
+                           .sop_coefs =
+                              PCO_SOP_SELS(ZERO, S0_U8_3, ZERO, S0_U8_3),
+                           .sop_oneminus = coef_mask,
+                           .sop_clamp = clamp,
+                           .sop_out = PCO_SOP_OUT_U8(2, 3));
+   }
 
    default:
       break;

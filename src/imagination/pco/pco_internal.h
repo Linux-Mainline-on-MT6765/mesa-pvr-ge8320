@@ -113,6 +113,7 @@ enum pco_perf_option {
    PCO_PERF_FUSE_DITRP = BITFIELD_BIT(2),
    PCO_PERF_F16SOP = BITFIELD_BIT(3),
    PCO_PERF_PREAMBLE = BITFIELD_BIT(4),
+   PCO_PERF_F16SOP_UNTESTED = BITFIELD_BIT(5),
 };
 
 static inline bool pco_coissue_enabled(void)
@@ -128,6 +129,12 @@ static inline bool pco_preamble_enabled(void)
 static inline bool pco_f16sop_enabled(void)
 {
    return debug_get_bool_option("PCO_F16SOP", true);
+}
+
+/* Blends whose exact instructions haven't been run on hardware yet. */
+static inline bool pco_f16sop_untested_enabled(void)
+{
+   return debug_get_bool_option("PCO_F16SOP_UNTESTED", false);
 }
 
 typedef struct _pco_cf_node pco_cf_node;
@@ -1861,10 +1868,18 @@ enum pco_f16sop_blend {
    /* As above, but with different alpha equations. */
    PCO_F16SOP_BLEND_ALPHA_PREMUL_A, /** ALPHA; a = src.a + dst.a * (1 - src.a) */
    PCO_F16SOP_BLEND_MULINV_KEEP_A, /** MULINV; a = dst.a */
+
+   /* Porter-Duff operators. */
+   PCO_F16SOP_BLEND_DST_OUT, /** dst * (1 - src.a) */
+   PCO_F16SOP_BLEND_DST_IN, /** dst * src.a */
+   PCO_F16SOP_BLEND_SRC_OUT, /** src * (1 - dst.a) */
+   PCO_F16SOP_BLEND_SRC_IN, /** src * dst.a */
+   PCO_F16SOP_BLEND_DST_OVER, /** dst + src * (1 - dst.a) */
 };
 
 bool pco_nir_lower_blend_f16sop(nir_shader *shader,
-                                nir_lower_blend_options *opts);
+                                nir_lower_blend_options *opts,
+                                bool allow_untested);
 bool pco_nir_opt_pack_unpack(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled);
 bool pco_nir_lower_alu(nir_shader *shader);

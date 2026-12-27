@@ -261,12 +261,14 @@ static nir_builder blend_shader(bool const_alpha)
 }
 
 /* Returns the kind of blending the store has been lowered to. */
-static enum pco_f16sop_blend lower_blend(nir_lower_blend_options opts,
-                                         bool const_alpha)
+static enum pco_f16sop_blend lower_blend_opt(nir_lower_blend_options opts,
+                                             bool const_alpha,
+                                             bool allow_untested)
 {
    nir_builder b = blend_shader(const_alpha);
    const enum pipe_format format = opts.rt[0].format;
-   const bool progress = pco_nir_lower_blend_f16sop(b.shader, &opts);
+   const bool progress =
+      pco_nir_lower_blend_f16sop(b.shader, &opts, allow_untested);
    nir_validate_shader(b.shader, "after pco_nir_lower_blend_f16sop");
 
    enum pco_f16sop_blend blend = PCO_F16SOP_BLEND_NONE;
@@ -292,10 +294,90 @@ static enum pco_f16sop_blend lower_blend(nir_lower_blend_options opts,
    CHECK(blends == progress && loads == progress);
    CHECK(opts.rt[0].format == (progress ? PIPE_FORMAT_NONE : format));
    CHECK(b.shader->info.fs.uses_fbfetch_output == progress);
-   CHECK(!progress || !pco_nir_lower_blend_f16sop(b.shader, &opts));
+   CHECK(!progress ||
+         !pco_nir_lower_blend_f16sop(b.shader, &opts, allow_untested));
 
    ralloc_free(b.shader);
    return blend;
+}
+
+static enum pco_f16sop_blend lower_blend(nir_lower_blend_options opts,
+                                         bool const_alpha)
+{
+   return lower_blend_opt(opts, const_alpha, false);
+}
+
+static void test_lower_porter_duff(void)
+{
+   static const struct {
+      const char *name;
+      enum pco_f16sop_blend blend;
+      nir_lower_blend_channel rgb, alpha;
+      bool tested, const_alpha;
+   } cases[] = {
+      { "dst out",
+        PCO_F16SOP_BLEND_DST_OUT,
+        CHAN(ZERO, INV_SRC_ALPHA),
+        CHAN(ZERO, INV_SRC_COLOR),
+        .tested = true },
+      { "dst in",
+        PCO_F16SOP_BLEND_DST_IN,
+        CHAN(ZERO, SRC_ALPHA),
+        CHAN(ZERO, SRC_COLOR) },
+      { "src out",
+        PCO_F16SOP_BLEND_SRC_OUT,
+        CHAN(INV_DST_ALPHA, ZERO),
+        CHAN(INV_DST_COLOR, ZERO),
+        .const_alpha = true },
+      { "src in",
+        PCO_F16SOP_BLEND_SRC_IN,
+        CHAN(DST_ALPHA, ZERO),
+        CHAN(DST_COLOR, ZERO) },
+      { "dst over",
+        PCO_F16SOP_BLEND_DST_OVER,
+        CHAN(INV_DST_ALPHA, ONE),
+        CHAN(INV_DST_COLOR, ONE) },
+   };
+   static const enum pipe_format formats[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_B8G8R8A8_UNORM,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const nir_lower_blend_channel rgb = cases[i].rgb, alpha = cases[i].alpha;
+      const enum pco_f16sop_blend blend = cases[i].blend;
+      test_case = cases[i].name;
+
+      for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+         nir_lower_blend_options opts = blend_options(formats[f], rgb, rgb);
+
+         CHECK(lower_blend_opt(opts, false, true) == blend);
+         CHECK(lower_blend_opt(opts, false, false) ==
+               (cases[i].tested ? blend : PCO_F16SOP_BLEND_NONE));
+         CHECK(lower_blend_opt(opts, true, true) ==
+               (cases[i].const_alpha ? blend : PCO_F16SOP_BLEND_NONE));
+
+         /* Color factors are the same thing for alpha, but not for color. */
+         opts = blend_options(formats[f], rgb, alpha);
+         CHECK(lower_blend_opt(opts, false, true) == blend);
+         opts = blend_options(formats[f], alpha, rgb);
+         CHECK(lower_blend_opt(opts, false, true) != blend);
+
+         opts.rt[0] = blend_options(formats[f], rgb, rgb).rt[0];
+         opts.rt[0].alpha = (nir_lower_blend_channel)CHAN(ONE, ZERO);
+         CHECK(!lower_blend_opt(opts, false, true));
+      }
+
+      CHECK(!lower_blend_opt(blend_options(PIPE_FORMAT_R8G8B8A8_SRGB, rgb, rgb),
+                             false,
+                             true));
+      CHECK(!lower_blend_opt(blend_options(PIPE_FORMAT_R16G16B16A16_FLOAT,
+                                           rgb,
+                                           rgb),
+                             false,
+                             true));
+   }
+   test_case = NULL;
 }
 
 static void test_lower_blend(void)
@@ -385,7 +467,9 @@ static void test_pack_unpack(void)
 
 /* The words of each kind of blending are the ones which ran on a GE8320, except
  * the last one of "alpha, premul a": its first half comes from "alpha", and the
- * other one is the second half of another word which ran too.
+ * other one is the second half of another word which ran too. The ones after
+ * "dst out" haven't run yet: they come from a model of the instructions, which
+ * gives results within 1 LSB of the exact ones.
  */
 static void test_blend_words(pco_ctx *ctx)
 {
@@ -415,6 +499,26 @@ static void test_blend_words(pco_ctx *ctx)
         PCO_F16SOP_BLEND_MULINV_KEEP_A,
         { "8472430f46f0a8b94000cf995900" },
         { 4, 0, 1, -1, 2, -1 } },
+      { "dst out",
+        PCO_F16SOP_BLEND_DST_OUT,
+        { "8472430f46f0a8b94000cf995900" },
+        { 4, 0, 1, 3, 2, -1 } },
+      { "dst in",
+        PCO_F16SOP_BLEND_DST_IN,
+        { "8472430046f0a8b94000cf995900" },
+        { 4, 0, 1, 3, 2, -1 } },
+      { "src out",
+        PCO_F16SOP_BLEND_SRC_OUT,
+        { "84bbbb0f46f078324000f8995900" },
+        { 4, 1, 3, -1, 2, 0 } },
+      { "src in",
+        PCO_F16SOP_BLEND_SRC_IN,
+        { "84bbbb0046f078324000f8995900" },
+        { 4, 1, 3, -1, 2, 0 } },
+      { "dst over",
+        PCO_F16SOP_BLEND_DST_OVER,
+        { "84b9b94fc0fa28394000ad", "84b9b9efc0fa4a7b4000a7" },
+        { 4, 0, 1, 2, 3, -1 } },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -509,6 +613,12 @@ static void test_option(void)
    set_test_option("PCO_F16SOP", "1");
    CHECK(pco_get_perf_options() == options);
    set_test_option("PCO_F16SOP", NULL);
+
+   /* Off by default. */
+   CHECK(!(options & PCO_PERF_F16SOP_UNTESTED));
+   set_test_option("PCO_F16SOP_UNTESTED", "1");
+   CHECK(pco_get_perf_options() == (options | PCO_PERF_F16SOP_UNTESTED));
+   set_test_option("PCO_F16SOP_UNTESTED", NULL);
    test_case = NULL;
 }
 
@@ -522,6 +632,7 @@ int main(void)
    test_fields(ctx);
    test_legalize(ctx);
    test_lower_blend();
+   test_lower_porter_duff();
    test_pack_unpack();
    test_blend_words(ctx);
    test_option();

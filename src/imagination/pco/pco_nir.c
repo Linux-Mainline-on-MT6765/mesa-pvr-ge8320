@@ -1237,7 +1237,11 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       nir_lower_blend_options blend_opts = data->fs.blend_opts;
       const bool f16sop = !internal && use_f16sop(ctx);
       if (f16sop)
-         NIR_PASS(_, nir, pco_nir_lower_blend_f16sop, &blend_opts);
+         NIR_PASS(_,
+                  nir,
+                  pco_nir_lower_blend_f16sop,
+                  &blend_opts,
+                  pco_ctx_perf_options(ctx) & PCO_PERF_F16SOP_UNTESTED);
       NIR_PASS(_, nir, nir_lower_blend, &blend_opts);
       /* The ZERO factor is built as 1.0 - 1.0. Fold it before the preamble pass
        * hoists it, otherwise the multiplications by zero can't be removed.

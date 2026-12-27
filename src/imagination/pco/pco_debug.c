@@ -114,6 +114,7 @@ uint32_t pco_get_perf_options(void)
           (pco_delay_wdf_enabled() ? PCO_PERF_DELAY_WDF : 0) |
           (pco_fuse_ditrp_enabled() ? PCO_PERF_FUSE_DITRP : 0) |
           (pco_f16sop_enabled() ? PCO_PERF_F16SOP : 0) |
+          (pco_f16sop_untested_enabled() ? PCO_PERF_F16SOP_UNTESTED : 0) |
           (pco_preamble_enabled() ? PCO_PERF_PREAMBLE : 0);
 }
 
