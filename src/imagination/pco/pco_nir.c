@@ -1289,8 +1289,13 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
    }
 
-   if (!nir->info.internal &&
-       (PCO_DEBUG(PREAMBLE) || (pco_ctx_perf_options(ctx) & PCO_PERF_PREAMBLE))) {
+   /* Only Vulkan kicks the preamble shader (Gallium keeps sec_shader_addr = 0
+    * and rejects preamble artifacts in its linked disk cache).
+    */
+   const bool preamble_on =
+      PCO_DEBUG(PREAMBLE) ||
+      (opts->is_vulkan && (pco_ctx_perf_options(ctx) & PCO_PERF_PREAMBLE));
+   if (!nir->info.internal && preamble_on) {
       NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_scalar_math |
                                             nir_reassociate_cse_heuristic);
 
