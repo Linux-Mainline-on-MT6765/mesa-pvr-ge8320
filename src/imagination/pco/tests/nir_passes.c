@@ -145,6 +145,7 @@ check_lower_vec_load_preamble(unsigned bit_size)
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   pco_nir_options(),
                                                   "vec_load_preamble");
+   b.shader->info.internal = false;
    nir_def *v = nir_load_preamble(&b, 2, bit_size, .base = 0);
    nir_def *c0 = nir_channel(&b, v, 0);
    nir_def *c1 = nir_channel(&b, v, 1);
