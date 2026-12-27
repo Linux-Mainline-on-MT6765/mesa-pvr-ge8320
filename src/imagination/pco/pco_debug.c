@@ -101,6 +101,12 @@ void pco_debug_init(void)
    util_call_once(&flag, pco_debug_init_once);
 }
 
+uint64_t pco_get_debug_options(void)
+{
+   pco_debug_init();
+   return pco_debug;
+}
+
 uint32_t pco_get_perf_options(void)
 {
    pco_debug_init();

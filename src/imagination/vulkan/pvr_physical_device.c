@@ -1091,11 +1091,17 @@ static bool pvr_physical_device_setup_pipeline_cache(
 #ifdef ENABLE_SHADER_CACHE
    char device_id[BLAKE3_KEY_LEN * 2 + 1];
    char driver_id[BLAKE3_KEY_LEN * 2 + 1];
+   const uint64_t pco_debug_flags = pco_get_debug_options();
+   const uint32_t pco_perf_flags = pco_get_perf_options();
+   assert(!(pco_debug_flags >> 32));
+   const uint64_t driver_flags =
+      (pco_debug_flags & UINT32_MAX) | ((uint64_t)pco_perf_flags << 32);
 
    _mesa_blake3_format(device_id, pdevice->device_uuid);
    _mesa_blake3_format(driver_id, pdevice->cache_uuid);
 
-   pdevice->vk.disk_cache = disk_cache_create(device_id, driver_id, 0U);
+   pdevice->vk.disk_cache =
+      disk_cache_create(device_id, driver_id, driver_flags);
    return !!pdevice->vk.disk_cache;
 #else
    return true;

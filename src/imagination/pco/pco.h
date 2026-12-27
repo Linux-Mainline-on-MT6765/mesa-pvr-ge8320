@@ -117,8 +117,9 @@ bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
 void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 
-/* Effective shader performance flags, packed for pipeline cache keys.
+/* Effective shader debug and performance flags, packed for pipeline cache keys.
  * Persistent-cache users freeze the flags once, before compiling shaders. */
+uint64_t pco_get_debug_options(void);
 uint32_t pco_get_perf_options(void);
 void pco_freeze_perf_options(pco_ctx *ctx);
 uint32_t pco_ctx_perf_options(const pco_ctx *ctx);
