@@ -360,6 +360,11 @@ powervr_init_caps(struct powervr_screen *screen)
    /* Preserve the original gl_Position for XFB before lowering clip Z. */
    caps->viewport_transform_lowered = true;
 
+   /* The state tracker lowers the fixed-function alpha test into the
+    * fragment shader; the driver has no DSA alpha test state.
+    */
+   caps->alpha_test = false;
+
    /* Every attachment is addressed with its own extent and stride, so a
     * framebuffer may mix sizes. */
    caps->mixed_framebuffer_sizes = true;
