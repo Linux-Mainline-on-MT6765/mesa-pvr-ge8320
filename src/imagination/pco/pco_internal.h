@@ -1824,6 +1824,7 @@ bool pco_const_imms(pco_shader *shader);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);
+bool pco_dce_self_copies(pco_shader *shader);
 bool pco_post_ra_legalize(pco_shader *shader);
 bool pco_pre_ra_legalize(pco_shader *shader);
 bool pco_end(pco_shader *shader);

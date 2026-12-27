@@ -953,3 +953,43 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
 
    return progress;
 }
+
+/**
+ * \brief Removes redundant post-RA self-copies (mbyp rX, rX).
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_dce_self_copies(pco_shader *shader)
+{
+   assert(!shader->is_grouped);
+
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (instr->op != PCO_OP_MBYP ||
+             !pco_instr_has_plain_scalar_alu_shape(instr))
+            continue;
+
+         if (instr->link.prev != &instr->parent_block->instrs &&
+             list_entry(instr->link.prev, pco_instr, link)->op ==
+                PCO_OP_BR_SKIP_NEXT)
+            continue;
+
+         pco_ref dest = instr->dest[0];
+         pco_ref src = instr->src[0];
+         if (!pco_ref_is_hwreg(dest) || !pco_ref_is_hwreg(src) ||
+             (dest.reg_class != PCO_REG_CLASS_TEMP &&
+              dest.reg_class != PCO_REG_CLASS_VTXIN) ||
+             pco_ref_has_mods_set(dest) || pco_ref_has_mods_set(src) ||
+             !pco_refs_are_equal(dest, src, true))
+            continue;
+
+         pco_instr_delete(instr);
+         progress = true;
+      }
+   }
+
+   return progress;
+}

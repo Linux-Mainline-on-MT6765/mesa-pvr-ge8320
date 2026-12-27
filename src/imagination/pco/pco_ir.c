@@ -62,6 +62,7 @@ bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
    if (shader->ra_failed)
       return false;
    PCO_PASS(_, shader, pco_post_ra_legalize);
+   PCO_PASS(_, shader, pco_dce_self_copies);
    PCO_PASS(_, shader, pco_end);
    /* The optional scheduling passes also honor PCO_PASS's skip predicate
     * when called directly, and use it in the pipeline cache options.
