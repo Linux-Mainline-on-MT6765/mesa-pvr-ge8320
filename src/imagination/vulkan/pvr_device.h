@@ -86,6 +86,8 @@ struct pvr_device {
    struct pvr_suballocator suballoc_usc;
    struct pvr_suballocator suballoc_vis_test;
 
+   struct pvr_bo_pool csb_bo_pool;
+
    struct {
       struct pvr_pds_upload pds;
       struct pvr_suballoc_bo *usc;

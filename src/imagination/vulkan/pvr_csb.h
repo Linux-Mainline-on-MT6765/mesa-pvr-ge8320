@@ -66,7 +66,8 @@
 /**
  * \brief Size of the individual csb buffer object.
  */
-#define PVR_CMD_BUFFER_CSB_BO_SIZE 4096
+#define PVR_CMD_BUFFER_CSB_BO_SIZE (16U * 1024U)
+#define PVR_CSB_BO_POOL_MAX_BOS 16U
 
 struct pvr_device;
 

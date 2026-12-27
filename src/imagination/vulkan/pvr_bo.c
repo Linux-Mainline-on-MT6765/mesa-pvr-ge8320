@@ -513,6 +513,7 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
       .heap = heap,
    };
 
+   list_inithead(&allocator->bo_cache);
    simple_mtx_init(&allocator->mtx, mtx_plain);
 }
 
@@ -526,7 +527,12 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
 void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
 {
    pvr_bo_free(allocator->device, allocator->bo);
-   pvr_bo_free(allocator->device, allocator->bo_cached);
+
+   list_for_each_entry_safe (struct pvr_bo, bo, &allocator->bo_cache, link) {
+      list_del(&bo->link);
+      pvr_bo_free(allocator->device, bo);
+   }
+   allocator->bo_cache_count = 0;
 
    simple_mtx_destroy(&allocator->mtx);
 }
@@ -534,6 +540,29 @@ void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
 static inline struct pvr_bo *pvr_bo_get_ref(struct pvr_bo *bo)
 {
    p_atomic_inc(&bo->ref_count);
+
+   return bo;
+}
+
+/* Must be called with allocator->mtx held. Returns a BO that must be freed via
+ * pvr_bo_free() after releasing allocator->mtx, or NULL if kept alive/cached.
+ */
+static struct pvr_bo *
+pvr_suballocator_release_bo_locked(struct pvr_suballocator *allocator,
+                                   struct pvr_bo *bo)
+{
+   if (!bo || !p_atomic_dec_zero(&bo->ref_count))
+      return NULL;
+
+   /* Restore ref_count to 1 now that this thread holds the sole reference. */
+   p_atomic_set(&bo->ref_count, 1);
+
+   if (allocator->bo_cache_count < PVR_SUBALLOCATOR_MAX_CACHED_BOS &&
+       bo->bo->size <= (uint64_t)allocator->default_size * 2U) {
+      list_add(&bo->link, &allocator->bo_cache);
+      allocator->bo_cache_count++;
+      return NULL;
+   }
 
    return bo;
 }
@@ -562,6 +591,7 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
       &allocator->device->pdevice->dev_info;
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
    struct pvr_suballoc_bo *suballoc_bo;
+   struct pvr_bo *bo_to_free = NULL;
    uint32_t alloc_size, aligned_size;
    VkResult result;
 
@@ -585,7 +615,7 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
    if (allocator->bo) {
       uint32_t aligned_offset = ALIGN_POT(allocator->next_offset, align);
 
-      if (aligned_offset + aligned_size <= allocator->bo->bo->size) {
+      if ((uint64_t)aligned_offset + aligned_size <= allocator->bo->bo->size) {
          suballoc_bo->allocator = allocator;
          suballoc_bo->bo = pvr_bo_get_ref(allocator->bo);
          suballoc_bo->dev_addr =
@@ -602,23 +632,46 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
          simple_mtx_unlock(&allocator->mtx);
 
          return VK_SUCCESS;
-      } else {
-         pvr_bo_free(allocator->device, allocator->bo);
-         allocator->bo = NULL;
       }
+
+      if (p_atomic_read(&allocator->bo->ref_count) == 1 &&
+          aligned_size <= allocator->bo->bo->size &&
+          (allocator->bo->vma->dev_addr.addr & (align - 1)) == 0) {
+         /* All previous sub-allocations from this BO are already freed;
+          * recycle it from offset 0 without touching the winsys.
+          */
+         suballoc_bo->allocator = allocator;
+         suballoc_bo->bo = pvr_bo_get_ref(allocator->bo);
+         suballoc_bo->dev_addr = allocator->bo->vma->dev_addr;
+         suballoc_bo->offset = 0;
+         suballoc_bo->size = aligned_size;
+
+         allocator->next_offset = aligned_size;
+
+         if (zero_on_alloc)
+            memset(pvr_bo_suballoc_get_map_addr(suballoc_bo), 0, aligned_size);
+
+         *suballoc_bo_out = suballoc_bo;
+         simple_mtx_unlock(&allocator->mtx);
+
+         return VK_SUCCESS;
+      }
+
+      bo_to_free =
+         pvr_suballocator_release_bo_locked(allocator, allocator->bo);
+      allocator->bo = NULL;
    }
 
    alloc_size = MAX2(aligned_size, ALIGN_POT(allocator->default_size, align));
 
-   if (allocator->bo_cached) {
-      struct pvr_winsys_bo *bo_cached = allocator->bo_cached->bo;
-
-      if (alloc_size <= bo_cached->size)
-         allocator->bo = allocator->bo_cached;
-      else
-         pvr_bo_free(allocator->device, allocator->bo_cached);
-
-      allocator->bo_cached = NULL;
+   list_for_each_entry_safe (struct pvr_bo, cached, &allocator->bo_cache, link) {
+      if (alloc_size <= cached->bo->size &&
+          (cached->vma->dev_addr.addr & (align - 1)) == 0) {
+         list_del(&cached->link);
+         allocator->bo_cache_count--;
+         allocator->bo = cached;
+         break;
+      }
    }
 
    if (!allocator->bo) {
@@ -629,8 +682,9 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                             PVR_BO_ALLOC_FLAG_CPU_MAPPED,
                             &allocator->bo);
       if (result != VK_SUCCESS) {
-         vk_free(&allocator->device->vk.alloc, suballoc_bo);
          simple_mtx_unlock(&allocator->mtx);
+         pvr_bo_free(allocator->device, bo_to_free);
+         vk_free(&allocator->device->vk.alloc, suballoc_bo);
          return result;
       }
    }
@@ -649,6 +703,8 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
    *suballoc_bo_out = suballoc_bo;
    simple_mtx_unlock(&allocator->mtx);
 
+   pvr_bo_free(allocator->device, bo_to_free);
+
    return VK_SUCCESS;
 }
 
@@ -661,21 +717,116 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
  */
 void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo)
 {
+   struct pvr_suballocator *allocator;
+   struct pvr_bo *bo_to_free;
+
    if (!suballoc_bo)
       return;
 
-   simple_mtx_lock(&suballoc_bo->allocator->mtx);
+   allocator = suballoc_bo->allocator;
 
-   if (p_atomic_read(&suballoc_bo->bo->ref_count) == 1 &&
-       !suballoc_bo->allocator->bo_cached) {
-      suballoc_bo->allocator->bo_cached = suballoc_bo->bo;
-   } else {
-      pvr_bo_free(suballoc_bo->allocator->device, suballoc_bo->bo);
+   simple_mtx_lock(&allocator->mtx);
+   bo_to_free = pvr_suballocator_release_bo_locked(allocator, suballoc_bo->bo);
+   simple_mtx_unlock(&allocator->mtx);
+
+   pvr_bo_free(allocator->device, bo_to_free);
+   vk_free(&allocator->device->vk.alloc, suballoc_bo);
+}
+
+void pvr_bo_pool_init(struct pvr_bo_pool *pool,
+                      struct pvr_winsys_heap *heap,
+                      struct pvr_device *device,
+                      uint64_t bo_size,
+                      uint64_t flags,
+                      uint32_t max_bos)
+{
+   *pool = (struct pvr_bo_pool){
+      .device = device,
+      .heap = heap,
+      .bo_size = bo_size,
+      .flags = flags,
+      .max_bos = max_bos,
+   };
+
+   list_inithead(&pool->bo_list);
+   simple_mtx_init(&pool->mtx, mtx_plain);
+}
+
+void pvr_bo_pool_fini(struct pvr_bo_pool *pool)
+{
+   struct list_head to_free;
+
+   list_inithead(&to_free);
+
+   simple_mtx_lock(&pool->mtx);
+   list_splicetail(&pool->bo_list, &to_free);
+   list_inithead(&pool->bo_list);
+   pool->bo_count = 0;
+   simple_mtx_unlock(&pool->mtx);
+
+   list_for_each_entry_safe (struct pvr_bo, bo, &to_free, link) {
+      list_del(&bo->link);
+      pvr_bo_free(pool->device, bo);
    }
 
-   simple_mtx_unlock(&suballoc_bo->allocator->mtx);
+   simple_mtx_destroy(&pool->mtx);
+}
 
-   vk_free(&suballoc_bo->allocator->device->vk.alloc, suballoc_bo);
+VkResult pvr_bo_pool_alloc(struct pvr_bo_pool *pool,
+                           uint64_t alignment,
+                           struct pvr_bo **const bo_out)
+{
+   struct pvr_bo *bo = NULL;
+
+   assert(util_is_power_of_two_nonzero64(alignment));
+
+   simple_mtx_lock(&pool->mtx);
+   list_for_each_entry_safe (struct pvr_bo, entry, &pool->bo_list, link) {
+      if ((entry->vma->dev_addr.addr & (alignment - 1)) == 0) {
+         list_del(&entry->link);
+         pool->bo_count--;
+         bo = entry;
+         break;
+      }
+   }
+   simple_mtx_unlock(&pool->mtx);
+
+   if (bo) {
+      assert(p_atomic_read(&bo->ref_count) == 1);
+      *bo_out = bo;
+      return VK_SUCCESS;
+   }
+
+   return pvr_bo_alloc(pool->device,
+                       pool->heap,
+                       pool->bo_size,
+                       alignment,
+                       pool->flags,
+                       bo_out);
+}
+
+void pvr_bo_pool_free(struct pvr_bo_pool *pool, struct pvr_bo *bo)
+{
+   if (!bo)
+      return;
+
+   if (!p_atomic_dec_zero(&bo->ref_count))
+      return;
+
+   simple_mtx_lock(&pool->mtx);
+   if (pool->bo_count < pool->max_bos &&
+       bo->bo->size >= pool->bo_size &&
+       (!(pool->flags & PVR_BO_ALLOC_FLAG_CPU_MAPPED) || bo->bo->map)) {
+      p_atomic_set(&bo->ref_count, 1);
+      list_add(&bo->link, &pool->bo_list);
+      pool->bo_count++;
+      simple_mtx_unlock(&pool->mtx);
+      return;
+   }
+   simple_mtx_unlock(&pool->mtx);
+
+   p_atomic_set(&bo->ref_count, 1);
+   pvr_bo_free(pool->device, bo);
 }
 
 /**
