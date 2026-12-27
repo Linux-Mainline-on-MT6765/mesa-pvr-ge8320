@@ -289,9 +289,10 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
 
-   util_dynarray_foreach (&cmd_buffer->retired_bos, struct pvr_bo *, bo)
-      pvr_bo_free(cmd_buffer->device, *bo);
-   util_dynarray_fini(&cmd_buffer->retired_bos);
+   list_for_each_entry_safe (struct pvr_bo, bo, &cmd_buffer->retired_bos, link) {
+      list_del(&bo->link);
+      pvr_bo_free(cmd_buffer->device, bo);
+   }
 
    /* At the end of any graphics job, all of these get moved elsewhere */
    assert(list_is_empty(&cmd_buffer->deferred_clears));
@@ -381,7 +382,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    cmd_buffer->depth_bias_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->scissor_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->deferred_csb_commands = UTIL_DYNARRAY_INIT;
-   cmd_buffer->retired_bos = UTIL_DYNARRAY_INIT;
+   list_inithead(&cmd_buffer->retired_bos);
 
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
@@ -5922,7 +5923,7 @@ pvr_cmd_buffer_get_spill_scratch_info(struct pvr_cmd_buffer *cmd_buffer,
        * recorded with its dev_addr remain valid.
        */
       if (slot->bo)
-         util_dynarray_append(&cmd_buffer->retired_bos, slot->bo);
+         list_add(&slot->bo->link, &cmd_buffer->retired_bos);
 
       slot->bo = new_bo;
       slot->total_size = total_size;

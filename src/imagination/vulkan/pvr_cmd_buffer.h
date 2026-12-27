@@ -704,7 +704,7 @@ struct pvr_cmd_buffer {
    struct pvr_cmd_buffer_spill_scratch scratch[PVR_STAGE_ALLOCATION_COUNT];
 
    /* Previous spill/scratch BOs replaced by larger ones; freed on reset. */
-   struct util_dynarray retired_bos;
+   struct list_head retired_bos;
 
    struct list_head sub_cmds;
 
