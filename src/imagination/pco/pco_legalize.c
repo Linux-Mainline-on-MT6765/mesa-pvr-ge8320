@@ -132,6 +132,30 @@ static bool try_swap_srcs(pco_instr *instr)
 }
 
 /**
+ * \brief Whether an F16SOP source has to go through a temp.
+ *
+ * These instructions have only been validated with temps and the zero
+ * constant.
+ *
+ * \param[in] instr PCO instr.
+ * \param[in] src Source of the instruction.
+ * \return True if a mov is needed.
+ */
+static bool f16sop_src_needs_mov(const pco_instr *instr, pco_ref src)
+{
+   if (!pco_op_is_f16sop(instr->op))
+      return false;
+
+   if (pco_ref_is_idx_reg(src))
+      return true;
+
+   return pco_ref_is_reg(src) &&
+          pco_ref_get_reg_class(src) != PCO_REG_CLASS_VIRT &&
+          pco_ref_get_reg_class(src) != PCO_REG_CLASS_TEMP &&
+          !pco_refs_are_equal(src, pco_zero, true);
+}
+
+/**
  * \brief Try to legalize an instruction's hardware source mappings.
  *
  * \param[in,out] instr PCO instr.
@@ -167,7 +191,8 @@ static bool try_legalize_src_mappings(pco_instr *instr,
 
       enum pco_io mapped_src = PCO_IO_S0 + info->src_intrn_map[src_index] - 1;
 
-      if (ref_src_map_valid(*psrc, mapped_src, &needs_s124))
+      if (ref_src_map_valid(*psrc, mapped_src, &needs_s124) &&
+          !f16sop_src_needs_mov(instr, *psrc))
          continue;
 
       insert_mov_ref(instr, psrc, needs_s124);

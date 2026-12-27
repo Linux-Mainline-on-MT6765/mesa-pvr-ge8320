@@ -3027,6 +3027,68 @@ static inline bool pco_refs_are_overlapping_regs(pco_ref ref0, pco_ref ref1)
    return ref0_start <= ref1_end && ref1_start <= ref0_end;
 }
 
+/** F16SOP operand selectors. Sources are F32 unless specified otherwise. */
+enum pco_sop_sel {
+   PCO_SOP_SEL_S0_F16_LO = 0,
+   PCO_SOP_SEL_S0_F16_HI = 1,
+   PCO_SOP_SEL_S1 = 2,
+   PCO_SOP_SEL_S2_F16_LO = 3,
+   PCO_SOP_SEL_S2_F16_HI = 4,
+   PCO_SOP_SEL_S3_F16_LO = 5,
+   PCO_SOP_SEL_S3_F16_HI = 6,
+   PCO_SOP_SEL_S4 = 7,
+   PCO_SOP_SEL_S5 = 8,
+   PCO_SOP_SEL_ZERO = 9,
+   PCO_SOP_SEL_S1_F16_LO = 10,
+   PCO_SOP_SEL_S1_F16_HI = 11,
+   PCO_SOP_SEL_S4_F16_LO = 12,
+   PCO_SOP_SEL_S4_F16_HI = 13,
+
+   /* Second table; not available in the short form. */
+   PCO_SOP_SEL_S5_F16_LO = 16,
+   PCO_SOP_SEL_S5_F16_HI = 17,
+   PCO_SOP_SEL_S0 = 18,
+   PCO_SOP_SEL_S2 = 19,
+   PCO_SOP_SEL_S3 = 20,
+   PCO_SOP_SEL_ZERO1 = 21,
+
+   /* S0 is the only source with U8 components. */
+   PCO_SOP_SEL_S0_U8_0 = 24,
+   PCO_SOP_SEL_S0_U8_1 = 25,
+   PCO_SOP_SEL_S0_U8_2 = 26,
+   PCO_SOP_SEL_S0_U8_3 = 27,
+};
+
+/** Packs selectors for the args (a..d), coefs (e..h) or addends (v..y). */
+#define PCO_SOP_SELS(s0, s1, s2, s3)                                \
+   ((PCO_SOP_SEL_##s0) | (PCO_SOP_SEL_##s1) << 5 |                  \
+    (PCO_SOP_SEL_##s2) << 10 | (PCO_SOP_SEL_##s3) << 15)
+
+/** F16SOP operands, for the oneminus/clamp/abs/neg/flr masks. */
+enum pco_sop_opnd {
+   PCO_SOP_A = BITFIELD_BIT(0),
+   PCO_SOP_B = BITFIELD_BIT(1),
+   PCO_SOP_C = BITFIELD_BIT(2),
+   PCO_SOP_D = BITFIELD_BIT(3),
+   PCO_SOP_E = BITFIELD_BIT(4),
+   PCO_SOP_F = BITFIELD_BIT(5),
+   PCO_SOP_G = BITFIELD_BIT(6),
+   PCO_SOP_H = BITFIELD_BIT(7),
+   PCO_SOP_V = BITFIELD_BIT(8),
+   PCO_SOP_W = BITFIELD_BIT(9),
+   PCO_SOP_X = BITFIELD_BIT(10),
+   PCO_SOP_Y = BITFIELD_BIT(11),
+};
+
+/** U8 destination component of j and k. */
+#define PCO_SOP_OUT_U8(j, k) ((j) | (k) << 2)
+
+static inline bool pco_op_is_f16sop(enum pco_op op)
+{
+   return op == PCO_OP_F16SOP || op == PCO_OP_F16SOP_U8 ||
+          op == PCO_OP_F16SOP_U8MAD;
+}
+
 /**
  * \brief Checks a reference has a valid hardware source mapping.
  *

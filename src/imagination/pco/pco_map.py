@@ -199,6 +199,14 @@ enum_map(OM_PCK_FMT.t, F_PCK_FORMAT, [
    ('one', 'one'),
 ])
 
+for sop_op_mod in [OM_SOP_JOP, OM_SOP_KOP]:
+   enum_map(sop_op_mod.t, F_SOP_OP, [
+      ('add', 'add'),
+      ('sub', 'sub'),
+      ('min', 'min'),
+      ('max', 'max'),
+   ])
+
 enum_map(OM_SCHED.t, F_SCHED_CTRL, [
    ('none', 'none'),
    ('swap', 'swap'),
@@ -1148,6 +1156,52 @@ encode_map(O_UNPCK,
       ])
    ],
    op_ref_maps=[('0', ['ft0'], ['s0'])]
+)
+
+encode_map(O_F16SOP,
+   encodings=[
+      (I_F16SOP, [
+         ('coefs', OM_SOP_COEFS),
+         ('oneminus', OM_SOP_ONEMINUS),
+         ('out', OM_SOP_OUT),
+         ('jop', OM_SOP_JOP),
+         ('kop', OM_SOP_KOP)
+      ])
+   ],
+   op_ref_maps=[('0', ['w0'], ['s0', 's1', 's2', 's3', 's4', 's5'])]
+)
+
+encode_map(O_F16SOP_U8,
+   encodings=[
+      (I_F16SOP_U8, [
+         ('args', OM_SOP_ARGS),
+         ('coefs', OM_SOP_COEFS),
+         ('oneminus', OM_SOP_ONEMINUS),
+         ('out', OM_SOP_OUT),
+         ('jop', OM_SOP_JOP),
+         ('kop', OM_SOP_KOP),
+         ('clamp', OM_SOP_CLAMP),
+         ('neg', OM_SOP_NEG),
+         ('abs', OM_SOP_ABS)
+      ])
+   ],
+   op_ref_maps=[('0', ['w0'], ['s0', 's1', 's2', 's3', 's4', 's5'])]
+)
+
+encode_map(O_F16SOP_U8MAD,
+   encodings=[
+      (I_F16SOP_U8MAD, [
+         ('args', OM_SOP_ARGS),
+         ('coefs', OM_SOP_COEFS),
+         ('addends', OM_SOP_ADDENDS),
+         ('oneminus', OM_SOP_ONEMINUS),
+         ('flr', OM_SOP_FLR),
+         ('clamp', OM_SOP_CLAMP),
+         ('neg', OM_SOP_NEG),
+         ('abs', OM_SOP_ABS)
+      ])
+   ],
+   op_ref_maps=[('0', ['w0'], ['s0', 's1', 's2', 's3', 's4', 's5'])]
 )
 
 encode_map(O_TST,
@@ -2232,6 +2286,24 @@ group_map(O_UNPCK,
    iss=[('is[4]', 'ft0')],
    dests=[('w[0]', ('0', DEST(0)), 'ft0')]
 )
+
+# These write W0 directly and don't have internal source selection.
+for sop in [O_F16SOP, O_F16SOP_U8, O_F16SOP_U8MAD]:
+   group_map(sop,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0'),
+         ('olchk', OM_OLCHK),
+         ('w1p', False),
+         ('w0p', True),
+         ('cc', OM_EXEC_CND),
+         ('end', OM_END),
+         ('atom', OM_ATOM),
+         ('rpt', 1)
+      ]),
+      enc_ops=[('0', sop)],
+      srcs=[(f's[{i}]', ('0', SRC(i)), f's{i}') for i in range(6)],
+      dests=[('w[0]', ('0', DEST(0)), 'w0')]
+   )
 
 group_map(O_MOVWM,
    hdr=(I_IGRP_HDR_MAIN, [
