@@ -781,6 +781,67 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          (struct vec_override){ .ref = src, .offset = offset };
    }
 
+   /* Alias contiguous sub-vector VEC(COMP(P, k), COMP(P, k+1), ...) onto P
+    * when all sources are unmodified scalar 32-bit components of the same
+    * root SSA vector in consecutive order.
+    */
+   bool *is_override_target = rzalloc_array(ra_regs, bool, num_ssas);
+   for (unsigned s = 0; s < num_ssas; ++s) {
+      const struct vec_override *so = get_vec_override(overrides, s);
+      if (so && pco_ref_is_ssa(so->ref) && so->ref.val < num_ssas)
+         is_override_target[so->ref.val] = true;
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op != PCO_OP_VEC || instr->num_srcs < 2)
+         continue;
+
+      pco_ref dest = instr->dest[0];
+      if (!pco_ref_is_ssa(dest) || dest.val >= num_ssas ||
+          get_vec_override(overrides, dest.val) ||
+          is_override_target[dest.val] ||
+          pco_ref_get_bits(dest) != 32 ||
+          pco_ref_get_chans(dest) != instr->num_srcs)
+         continue;
+
+      pco_ref base_ref = pco_ref_null();
+      unsigned base_off = 0;
+      bool match = true;
+
+      for (unsigned j = 0; j < instr->num_srcs; ++j) {
+         pco_ref src = instr->src[j];
+         if (!pco_ref_is_ssa(src) || src.val >= num_ssas ||
+             pco_ref_get_bits(src) != 32 || !pco_ref_is_scalar(src) ||
+             pco_ref_has_mods_set(src) || !BITSET_TEST(comps, src.val)) {
+            match = false;
+            break;
+         }
+
+         const struct vec_override *so = get_vec_override(overrides, src.val);
+         if (!so || !pco_ref_is_ssa(so->ref) || so->ref.val >= num_ssas ||
+             so->ref.val == dest.val) {
+            match = false;
+            break;
+         }
+
+         if (j == 0) {
+            base_ref = so->ref;
+            base_off = so->offset;
+         } else if (!pco_refs_are_equal(so->ref, base_ref, true) ||
+                    so->offset != base_off + j) {
+            match = false;
+            break;
+         }
+      }
+
+      if (match && !get_vec_override(overrides, base_ref.val) &&
+          base_off + instr->num_srcs <= pco_ref_get_chans(base_ref)) {
+         overrides[dest.val] =
+            (struct vec_override){ .ref = base_ref, .offset = base_off };
+         is_override_target[base_ref.val] = true;
+      }
+   }
+
    /* Allocate classes. */
    struct hash_table_u64 *ra_classes = _mesa_hash_table_u64_create(ra_regs);
    pco_foreach_instr_in_func (instr, func) {
