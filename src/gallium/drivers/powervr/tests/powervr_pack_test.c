@@ -3134,6 +3134,85 @@ test_vertex_format_support(void)
                                         PIPE_BIND_VERTEX_BUFFER));
 }
 
+static void
+test_blend_srgb_zero_zero(const struct pvr_device_info *info)
+{
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                   pco_nir_options(),
+                                                   "blend srgb zero zero");
+   b.shader->info.internal = false;
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec4_type(), "v");
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_vec4_type(), "color");
+   color->data.location = FRAG_RESULT_DATA0;
+   nir_def *v = nir_load_var(&b, in);
+   nir_store_var(&b, color, v, 0xf);
+
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   const struct powervr_variant_key key = {
+      .fs_output_format = { PIPE_FORMAT_R8G8B8A8_SRGB },
+      .blend_rt = {{
+         .colormask = 0xf,
+         .blend_enable = true,
+         .rgb_func = PIPE_BLEND_ADD,
+         .alpha_func = PIPE_BLEND_ADD,
+         .rgb_src = PIPE_BLENDFACTOR_ZERO,
+         .alpha_src = PIPE_BLENDFACTOR_ZERO,
+         .rgb_dst = PIPE_BLENDFACTOR_ZERO,
+         .alpha_dst = PIPE_BLENDFACTOR_ZERO,
+      }},
+   };
+   data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
+   powervr_blend_options(&data.fs, &key);
+   const struct pco_lower_nir_opts opts = {
+      .is_vulkan = false,
+      .fs_1x_no_a2c = true,
+      .lower_resources = use_gallium_abi,
+   };
+   pco_preprocess_nir(pco, b.shader, &data);
+   CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
+   CHECK(pco_postprocess_nir(pco, b.shader, &data));
+
+   /* ZERO/ZERO must produce zero, not poison the result with the unused
+    * destination.  The first packed output dword holds R and G.
+    */
+   bool found_zero_rgb = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_component(intr) != 0)
+            continue;
+         nir_def *src = intr->src[0].ssa;
+         if (nir_def_is_intrinsic(src)) {
+            nir_intrinsic_instr *pack = nir_def_as_intrinsic(src);
+            if (pack->intrinsic == nir_intrinsic_pack_pco)
+               src = pack->src[0].ssa;
+         }
+         if (!nir_def_is_const(src))
+            continue;
+         const nir_load_const_instr *c = nir_def_as_load_const(src);
+         bool all_zero = true;
+         for (unsigned i = 0; i < c->def.num_components; i++) {
+            if (nir_const_value_as_float(c->value[i], c->def.bit_size) != 0.0f)
+               all_zero = false;
+         }
+         found_zero_rgb = all_zero;
+      }
+   }
+   CHECK(found_zero_rgb);
+   ralloc_free(b.shader);
+   ralloc_free(pco);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -3178,6 +3257,7 @@ int main(void)
    test_native_rt_formats();
    test_layered_attachment_formats();
    test_vertex_format_support();
+   test_blend_srgb_zero_zero(&info);
    test_cdm_end();
    test_cdm_pds_data_units();
    test_cdm_fw_stream(&info);

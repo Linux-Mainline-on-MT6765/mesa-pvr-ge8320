@@ -976,10 +976,18 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
             src, src1, dst, bconst, c,
             chan.src_factor, rt->format);
 
-         pdst = nir_blend_factor(
-            b, pdst,
-            src, src1, dst, bconst, c,
-            chan.dst_factor, rt->format);
+         if (channel_uses_dest(chan)) {
+            pdst = nir_blend_factor(
+               b, pdst,
+               src, src1, dst, bconst, c,
+               chan.dst_factor, rt->format);
+         } else {
+            /* The destination is undef when it isn't used, so don't let the
+             * zero destination factor turn it into a NaN that poisons the
+             * blend result.
+             */
+            pdst = zero;
+         }
       }
 
       channels[c] = nir_blend_func(b, chan.func, psrc, pdst);
