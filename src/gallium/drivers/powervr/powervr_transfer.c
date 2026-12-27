@@ -503,16 +503,13 @@ powervr_transfer_create(struct pipe_context *pctx,
       !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
       !res->scanout && res->bo && !pvr_drm_bo_is_shared(res->bo);
 
-   /* Orphan busy private buffers on whole-resource discard or full overwrite
-    * so streaming VBO/UBO/IBO writes do not stall on prior GPU batches.
+   /* A write-only map can leave bytes untouched even if it spans the BO.
+    * Orphaning may flush recording work, so keep nonblocking maps out.
     */
-   const bool full_overwrite = is_buffer && box->x == 0 &&
-      (unsigned)box->width == pres->width0 &&
-      !(usage & PIPE_MAP_FLUSH_EXPLICIT);
    const bool can_orphan = is_buffer && ctx->timeline &&
       (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ) &&
-      !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DIRECTLY)) &&
-      ((usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) || full_overwrite) &&
+      !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DIRECTLY | PIPE_MAP_DONTBLOCK)) &&
+      (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) &&
       !(pres->flags & special_storage) &&
       !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
                       PIPE_BIND_STREAM_OUTPUT)) &&
@@ -865,6 +862,9 @@ powervr_buffer_subdata(struct pipe_context *pctx,
    struct pipe_transfer *trans;
    void *map;
 
+   if (!offset && size == pres->width0)
+      usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+
    map = powervr_buffer_map(pctx, pres, 0, usage | PIPE_MAP_WRITE, &box,
                             &trans);
    if (!map)
@@ -1088,8 +1088,11 @@ powervr_buffer_copy_region(struct pipe_context *pctx,
    if (!src_map)
       return;
 
-   dst_map = powervr_buffer_map(pctx, dst, 0, PIPE_MAP_WRITE, dst_box,
-                                &dst_trans);
+   unsigned usage = PIPE_MAP_WRITE;
+   if (!dst_box->x && bytes == dst->width0)
+      usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+
+   dst_map = powervr_buffer_map(pctx, dst, 0, usage, dst_box, &dst_trans);
    if (!dst_map) {
       pctx->buffer_unmap(pctx, src_trans);
       return;

@@ -18,7 +18,7 @@
 
 static bool shared, deny_map, deny_order, deny_staging, failed;
 static unsigned count_order, count_maps, count_unmaps, count_dma;
-static unsigned count_exports;
+static unsigned count_exports, count_orphans;
 static uint64_t sync_flags[8];
 static int deny_sync, last_export_fd;
 static bool last_write, last_dontblock;
@@ -63,6 +63,7 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
 bool powervr_context_orphan_buffer(struct powervr_context *ctx,
                                    struct powervr_resource *res)
 {
+   count_orphans++;
    return false;
 }
 enum pipe_reset_status powervr_context_reset_status(struct powervr_context *ctx)
@@ -181,6 +182,19 @@ check_buffer_map_cache(void)
           count_dma == 8 && count_unmaps == 1);
    powervr_transfer_cache_fini(&ctx);
    assert(count_unmaps == 2 && fcntl(idle_fd, F_GETFD) == -1 && errno == EBADF);
+
+   reset();
+   ctx.timeline = (struct powervr_timeline *)&mock_bo;
+   const struct pipe_box whole = { .width = sizeof(backing), .height = 1, .depth = 1 };
+   const unsigned discard = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+   deny_order = true;
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE,
+                               &whole, &transfer));
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, discard | PIPE_MAP_DONTBLOCK,
+                               &whole, &transfer));
+   assert(!count_orphans);
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, discard, &whole, &transfer));
+   assert(count_orphans == 1);
 
    reset();
    deny_sync = EIO;
