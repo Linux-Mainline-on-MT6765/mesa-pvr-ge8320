@@ -1417,12 +1417,14 @@ bool pco_ra(pco_shader *shader)
          ctx.allocable_temps = max_temps;
       }
       /* Round-robin avoids immediate WAR/WAW reuse that blocks P0/P1
-       * co-issue without exceeding the optimal TEMP tier.
+       * co-issue without exceeding the optimal TEMP tier. Skip tiny shaders
+       * where spreading a 4-channel vector breaks copy coalescing.
        */
       ctx.round_robin = (pco_ctx_perf_options(shader->ctx) & PCO_PERF_COISSUE) &&
                         !shader->is_internal &&
                         func->type == PCO_FUNC_TYPE_ENTRYPOINT &&
-                        ctx.state == PCO_RA_CTX_STATE_OPTIMAL;
+                        ctx.state == PCO_RA_CTX_STATE_OPTIMAL &&
+                        func->next_ssa >= 16;
       progress |= preproc_vecs(func);
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          progress |= pco_ra_func(func, &ctx);
