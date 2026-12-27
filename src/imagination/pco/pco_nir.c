@@ -1326,7 +1326,12 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
 
    pco_nir_opt(ctx, nir, data, true, resources_ok);
 
-   NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
+   /* Allow holes for FS inputs so a dropped middle component (e.g. after
+    * folding a ZERO blend factor) does not split one DITRP span into two
+    * fenced iterations. POS and flat inputs are re-scalarized immediately below.
+    */
+   NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in,
+            nir->info.stage == MESA_SHADER_FRAGMENT);
 
    /* Special case for frag coords:
     * - x,y come from (non-consecutive) special regs - always scalar.
