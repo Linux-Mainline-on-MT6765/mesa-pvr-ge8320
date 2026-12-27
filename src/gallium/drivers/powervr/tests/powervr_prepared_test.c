@@ -1481,26 +1481,49 @@ test_geom_overlap_waits(struct powervr_screen *screen)
     */
    first->rt = second->rt = NULL;
 
-   /* A submit unrelated to the mapped BO consumed the producer wait. */
-   struct powervr_context producer = { .screen = screen };
-   struct pvr_drm_bo map_bo = { 0 };
+   /* A submit unrelated to the mapped BO consumed the producer wait.
+    * Producer's batch on screen->accesses pins bo (must block/refuse orphan),
+    * while local_bo untouched by producer must stay non-blocking & orphanable.
+    */
+   struct powervr_context producer = {
+      .screen = screen,
+      .base.screen = &screen->base,
+   };
+   list_inithead(&producer.submitted);
+   struct pvr_drm_bo map_bo = { 0 }, local_bo = { 0 };
    struct powervr_resource map_res = {
       .bo = &map_bo,
       .vma = (struct pvr_drm_vma *)&map_bo,
    };
-   ctx.pending_waits[0] = powervr_fence_create(&producer, false);
-   CHECK(ctx.pending_waits[0]);
+   struct powervr_resource local_res = {
+      .bo = &local_bo,
+      .vma = (struct pvr_drm_vma *)&local_bo,
+   };
+   struct powervr_batch *prod_batch = accept_mock_batch(&producer);
+   CHECK(powervr_batch_add_bo(prod_batch, &map_bo, false));
+   list_addtail(&prod_batch->access_link, &screen->accesses);
+   prod_batch->access_tracked = true;
+
+   screen->base.fence_reference(&screen->base, &ctx.pending_waits[0],
+                                prod_batch->fence);
    ctx.num_pending_waits = 1;
    accept_mock_batch(&ctx);
    CHECK(!ctx.num_pending_waits);
+
    wait_ret = -ETIME;
    CHECK(!powervr_context_orphan_buffer(&ctx, &map_res));
    CHECK(!powervr_context_sync_bo(&ctx, &map_bo, true, true,
                                   POWERVR_WAIT_MAP_WRITE));
+   /* Unrelated local BO is untouched by producer and must not stall or block orphan. */
+   CHECK(powervr_context_orphan_buffer(&ctx, &local_res));
+   CHECK(powervr_context_sync_bo(&ctx, &local_bo, true, true,
+                                 POWERVR_WAIT_MAP_WRITE));
+
    wait_ret = 0;
    CHECK(powervr_context_sync_bo(&ctx, &map_bo, true, true,
                                  POWERVR_WAIT_MAP_WRITE));
-   CHECK(list_is_empty(&ctx.submitted));
+   CHECK(powervr_context_wait_idle(&producer, POWERVR_WAIT_IDLE));
+   screen->base.fence_reference(&screen->base, &producer.last_submit, NULL);
 
    CHECK(powervr_context_wait_idle(&ctx, POWERVR_WAIT_IDLE));
    screen->base.fence_reference(&screen->base, &ctx.last_submit, NULL);

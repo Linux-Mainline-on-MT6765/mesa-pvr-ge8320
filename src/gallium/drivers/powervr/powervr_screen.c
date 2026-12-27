@@ -563,6 +563,63 @@ powervr_wait_unpublished(struct powervr_screen *screen, struct pvr_drm_bo *bo,
 }
 
 bool
+powervr_wait_other_contexts(struct powervr_screen *screen,
+                            const struct powervr_context *ctx,
+                            const struct pvr_drm_bo *bo,
+                            bool cpu_write, bool dontblock)
+{
+   struct pipe_screen *pscreen = &screen->base;
+
+   for (;;) {
+      struct pipe_fence_handle *wait = NULL;
+      bool err = false;
+
+      simple_mtx_lock(&screen->writer_lock);
+      if (p_atomic_read(&screen->submit_unproven)) {
+         simple_mtx_unlock(&screen->writer_lock);
+         return false;
+      }
+      list_for_each_entry (struct powervr_batch, batch, &screen->accesses,
+                           access_link) {
+         if (batch->ctx == ctx)
+            continue;
+         util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+            if (ref->bo != bo || (!cpu_write && !ref->write))
+               continue;
+            enum powervr_wait_result st =
+               powervr_fence_wait_status(batch->fence, 0,
+                                         POWERVR_WAIT_SERVER_FENCE);
+            if (st == POWERVR_WAIT_COMPLETE)
+               break;
+            if (st == POWERVR_WAIT_ERROR)
+               err = true;
+            else
+               pscreen->fence_reference(pscreen, &wait, batch->fence);
+            break;
+         }
+         if (wait || err)
+            break;
+      }
+      simple_mtx_unlock(&screen->writer_lock);
+
+      if (err)
+         return false;
+      if (!wait)
+         return true;
+      if (dontblock) {
+         pscreen->fence_reference(pscreen, &wait, NULL);
+         return false;
+      }
+
+      const bool ok = powervr_fence_wait(wait, OS_TIMEOUT_INFINITE,
+                                         POWERVR_WAIT_SERVER_FENCE);
+      pscreen->fence_reference(pscreen, &wait, NULL);
+      if (!ok)
+         return false;
+   }
+}
+
+bool
 powervr_share_bo(struct powervr_screen *screen, struct pvr_drm_bo *bo)
 {
    struct pipe_screen *pscreen = &screen->base;

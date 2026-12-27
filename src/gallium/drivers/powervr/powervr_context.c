@@ -451,23 +451,28 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
          return false;
    }
 
-   /* Queued cross-context waits are explicit dependencies: drain them before
-    * touching the BO, but never block for a DONTBLOCK map.
-    */
-   if (ctx->num_pending_waits) {
-      if (dontblock)
-         return false;
-
-      if (!powervr_context_drain_pending_waits(ctx))
-         return false;
-   }
-
    struct powervr_batch *last = NULL;
+   bool has_server_wait = ctx->num_pending_waits != 0;
 
    list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link) {
-      /* A server wait covers the producer's BOs, not just this batch's. */
-      if (batch->has_server_wait || powervr_batch_accesses_bo(batch, bo, cpu_write))
+      has_server_wait |= batch->has_server_wait;
+      if (powervr_batch_accesses_bo(batch, bo, cpu_write))
          last = batch;
+   }
+
+   if (!powervr_context_wait_through(ctx, last, dontblock, reason))
+      return false;
+
+   /* Server waits only come from other contexts on this screen (foreign
+    * fences wait synchronously in powervr_fence_server_sync). Check
+    * screen->accesses for the exact producer batch touching bo instead of
+    * stalling on unrelated consumer draws.
+    */
+   if (has_server_wait &&
+       !powervr_wait_other_contexts(ctx->screen, ctx, bo, cpu_write, dontblock)) {
+      if (!dontblock)
+         powervr_context_mark_sync_failed(ctx);
+      return false;
    }
 
    /* DMA_BUF_SYNC START can only see published fences. Cover an earlier
@@ -475,8 +480,7 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
     * As for DMA_BUF_SYNC itself, callers serialize new work against the
     * lifetime of the CPU epoch.
     */
-   return powervr_context_wait_through(ctx, last, dontblock, reason) &&
-          powervr_wait_unpublished(ctx->screen, bo, cpu_write, dontblock);
+   return powervr_wait_unpublished(ctx->screen, bo, cpu_write, dontblock);
 }
 
 bool powervr_context_orphan_buffer(struct powervr_context *ctx,
@@ -491,7 +495,7 @@ bool powervr_context_orphan_buffer(struct powervr_context *ctx,
    pvr_dev_addr_t new_addr;
    uint32_t page_size;
 
-   if (!ctx->timeline || ctx->num_pending_waits ||
+   if (!ctx->timeline ||
        !res->bo || !res->vma || res->cpu_offset || res->scanout ||
        pvr_drm_bo_is_shared(res->bo) ||
        powervr_context_reset_status(ctx) != PIPE_NO_RESET)
@@ -508,12 +512,19 @@ bool powervr_context_orphan_buffer(struct powervr_context *ctx,
          return false;
    }
 
+   bool has_server_wait = ctx->num_pending_waits != 0;
    list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link) {
-      if (batch->has_server_wait)
-         return false;
+      has_server_wait |= batch->has_server_wait;
       if (powervr_batch_accesses_bo(batch, res->bo, true))
          last = batch;
    }
+
+   /* Do not orphan if another context on this screen holds a live access to
+    * this BO; unrelated server waits must not disable local orphaning.
+    */
+   if (has_server_wait &&
+       !powervr_wait_other_contexts(screen, ctx, res->bo, true, true))
+      return false;
 
    /* Already idle on the GPU: reuse in place without allocating. */
    if (!last)
