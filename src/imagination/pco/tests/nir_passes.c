@@ -38,6 +38,76 @@ build_discard_exit_shader(unsigned alu_count, bool has_depth, bool feedback_in_i
    return b.shader;
 }
 
+static nir_shader *
+build_discard_exit_deriv_shader(bool deriv_in_region,
+                                bool deriv_after_feedback,
+                                bool deriv_uses_region,
+                                bool deriv_transitive)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "discard_exit_deriv");
+   nir_def *in = nir_load_preamble(&b, 2, 32, .base = 0);
+   nir_def *x = nir_channel(&b, in, 0);
+   nir_def *cond = nir_feq_imm(&b, nir_channel(&b, in, 1), 0.0f);
+
+   nir_def *acc = x;
+   for (unsigned i = 0; i < 16; ++i)
+      acc = nir_fadd(&b, acc, x);
+
+   nir_def *deriv = NULL;
+   if (deriv_in_region)
+      deriv = nir_ddx(&b, acc);
+
+   nir_isp_feedback_pco(&b, cond, nir_undef(&b, 1, 32));
+
+   if (deriv_after_feedback) {
+      nir_def *src = deriv_uses_region ? acc : x;
+      if (deriv_transitive)
+         src = nir_fmul(&b, src, nir_imm_float(&b, 2.0f));
+      deriv = nir_ddx(&b, src);
+   }
+
+   nir_frag_store_pco(&b, deriv ? nir_fadd(&b, acc, deriv) : acc, .base = 0);
+   return b.shader;
+}
+
+static void
+check_discard_exit_deriv(void)
+{
+   pco_fs_data fs = { 0 };
+
+   {
+      test_case = "discard_exit_deriv_in_region";
+      nir_shader *nir = build_discard_exit_deriv_shader(true, false, true, false);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      ralloc_free(nir);
+   }
+
+   {
+      test_case = "discard_exit_deriv_after_feedback_region";
+      nir_shader *nir = build_discard_exit_deriv_shader(false, true, true, false);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      ralloc_free(nir);
+   }
+
+   {
+      test_case = "discard_exit_deriv_after_feedback_outside";
+      nir_shader *nir = build_discard_exit_deriv_shader(false, true, false, false);
+      CHECK(pco_nir_opt_discard_exit(nir, &fs));
+      nir_validate_shader(nir, "after deriv_after_feedback_outside");
+      ralloc_free(nir);
+   }
+
+   {
+      test_case = "discard_exit_deriv_after_feedback_transitive";
+      nir_shader *nir = build_discard_exit_deriv_shader(false, true, true, true);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      ralloc_free(nir);
+   }
+   test_case = NULL;
+}
+
 /* P6: pco_nir_opt_discard_exit positive (>=16 ALU) and negative guards. */
 static void
 check_discard_exit(void)
@@ -367,6 +437,7 @@ main(void)
    pco_ctx *ctx = test_context("ge8320", &dev);
 
    check_discard_exit();
+   check_discard_exit_deriv();
    check_trans_conv_f2f16(ctx, nir_op_f2f16_rtne, false);
    check_trans_conv_f2f16(ctx, nir_op_f2f16_rtz, true);
    check_trans_conv_f2f16(ctx, nir_op_f2f16, true);

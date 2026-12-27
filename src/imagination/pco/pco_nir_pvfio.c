@@ -1795,6 +1795,64 @@ static bool collect_outside_def(nir_def *def, void *data)
    return true;
 }
 
+static bool
+instr_is_quadgroup(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_intrinsic &&
+       nir_intrinsic_has_semantic(nir_instr_as_intrinsic(instr),
+                                  NIR_INTRINSIC_QUADGROUP))
+      return true;
+
+   return instr->type == nir_instr_type_tex &&
+          nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+}
+
+static bool
+def_reaches_quadgroup(nir_def *def, void *data)
+{
+   struct util_dynarray *visited = data;
+
+   util_dynarray_foreach (visited, nir_def *, d) {
+      if (*d == def)
+         return true;
+   }
+   util_dynarray_append(visited, def);
+
+   nir_foreach_use (src, def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->pass_flags == DISCARD_EXIT_SKIP)
+         continue;
+      if (instr_is_quadgroup(use))
+         return false;
+      if (!nir_foreach_def(use, def_reaches_quadgroup, visited))
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+region_used_by_quadgroup(nir_function_impl *impl)
+{
+   struct util_dynarray visited = { 0 };
+   bool used = false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->pass_flags == DISCARD_EXIT_SKIP &&
+             !nir_foreach_def(instr, def_reaches_quadgroup, &visited)) {
+            used = true;
+            break;
+         }
+      }
+      if (used)
+         break;
+   }
+
+   util_dynarray_fini(&visited);
+   return used;
+}
+
 /**
  * \brief Classifies everything between the discard condition and the feedback.
  *
@@ -1911,6 +1969,15 @@ bool pco_nir_opt_discard_exit(nir_shader *shader, const pco_fs_data *fs)
        !classify_region(first, begin, &feedback->instr, true)) {
       ASSERTED bool skip = classify_region(first, begin, &feedback->instr, false);
       assert(skip);
+   }
+
+   /* Skipped values are undef for discarded pixels. A derivative or other
+    * quad-group operation outside the region still reads them from the other
+    * pixels in the quad, so keep the shader unchanged.
+    */
+   if (region_used_by_quadgroup(impl)) {
+      nir_instr_remove(begin);
+      return nir_no_progress(impl);
    }
 
    /* Leave the remaining framebuffer reads and their users right before the feedback. */
