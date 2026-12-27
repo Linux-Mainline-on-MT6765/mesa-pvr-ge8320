@@ -29,6 +29,7 @@
 #include "util/u_screen.h"
 
 #include "common/pvr_device_info.h"
+#include "common/pvr_limits.h"
 #include "common/pvr_rogue_format.h"
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
@@ -348,6 +349,13 @@ powervr_init_caps(struct powervr_screen *screen)
    /* Up to four color attachments; one viewport. */
    caps->max_render_targets = 4;
    caps->max_viewports = 1;
+
+   /* PCO clamps gl_PointSize to the same range. */
+   caps->min_point_size = PVR_POINT_SIZE_RANGE_MIN;
+   caps->max_point_size = PVR_POINT_SIZE_RANGE_MAX;
+   caps->min_point_size_aa = PVR_POINT_SIZE_RANGE_MIN;
+   caps->max_point_size_aa = PVR_POINT_SIZE_RANGE_MAX;
+   caps->point_size_granularity = PVR_POINT_SIZE_GRANULARITY;
 
    /* Preserve the original gl_Position for XFB before lowering clip Z. */
    caps->viewport_transform_lowered = true;
