@@ -127,7 +127,7 @@ static inline bool pco_preamble_enabled(void)
 
 static inline bool pco_f16sop_enabled(void)
 {
-   return debug_get_bool_option("PCO_F16SOP", false);
+   return debug_get_bool_option("PCO_F16SOP", true);
 }
 
 typedef struct _pco_cf_node pco_cf_node;

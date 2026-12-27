@@ -497,17 +497,17 @@ static void test_blend_words(pco_ctx *ctx)
    test_case = NULL;
 }
 
-/* Off by default; the option ends up in the disk cache key. */
+/* On by default; the option ends up in the disk cache key. */
 static void test_option(void)
 {
    test_case = "PCO_F16SOP";
    set_test_option("PCO_F16SOP", NULL);
    const uint32_t options = pco_get_perf_options();
-   CHECK(!(options & PCO_PERF_F16SOP));
+   CHECK(options & PCO_PERF_F16SOP);
    set_test_option("PCO_F16SOP", "0");
-   CHECK(pco_get_perf_options() == options);
+   CHECK(pco_get_perf_options() == (options & ~PCO_PERF_F16SOP));
    set_test_option("PCO_F16SOP", "1");
-   CHECK(pco_get_perf_options() == (options | PCO_PERF_F16SOP));
+   CHECK(pco_get_perf_options() == options);
    set_test_option("PCO_F16SOP", NULL);
    test_case = NULL;
 }
