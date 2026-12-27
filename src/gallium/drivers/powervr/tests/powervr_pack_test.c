@@ -3102,6 +3102,38 @@ test_layered_attachment_formats(void)
    }
 }
 
+static void
+test_vertex_format_support(void)
+{
+   /* PVI passes 32-bit channels through raw, so u_vbuf must convert any
+    * 32-bit format that is not float or pure integer.
+    */
+   const enum pipe_format converted[] = {
+      PIPE_FORMAT_R32_SNORM,
+      PIPE_FORMAT_R32G32B32A32_SNORM,
+      PIPE_FORMAT_R32_UNORM,
+      PIPE_FORMAT_R32G32B32A32_UNORM,
+      PIPE_FORMAT_R32_SSCALED,
+      PIPE_FORMAT_R32G32B32A32_SSCALED,
+      PIPE_FORMAT_R32_FIXED,
+      PIPE_FORMAT_R32G32B32A32_FIXED,
+   };
+   const enum pipe_format raw[] = {
+      PIPE_FORMAT_R32_SINT,
+      PIPE_FORMAT_R32G32B32A32_SINT,
+      PIPE_FORMAT_R32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(converted); i++)
+      CHECK(!powervr_is_format_supported(NULL, converted[i], PIPE_BUFFER, 0, 0,
+                                         PIPE_BIND_VERTEX_BUFFER));
+   for (unsigned i = 0; i < ARRAY_SIZE(raw); i++)
+      CHECK(powervr_is_format_supported(NULL, raw[i], PIPE_BUFFER, 0, 0,
+                                        PIPE_BIND_VERTEX_BUFFER));
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -3145,6 +3177,7 @@ int main(void)
    test_a8r8g8b8_format();
    test_native_rt_formats();
    test_layered_attachment_formats();
+   test_vertex_format_support();
    test_cdm_end();
    test_cdm_pds_data_units();
    test_cdm_fw_stream(&info);

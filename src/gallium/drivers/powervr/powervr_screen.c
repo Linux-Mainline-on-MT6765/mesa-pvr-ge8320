@@ -131,24 +131,14 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
          return false;
 
       /* PVI passes 32-bit channels through as raw words. Let u_vbuf
-       * convert scaled integers and GL_FIXED to floats, but keep pure
-       * integer shader inputs bit-exact.
+       * convert normalized, scaled and fixed-point integers to floats,
+       * but keep pure integer shader inputs bit-exact.
        */
-      if (bind & PIPE_BIND_VERTEX_BUFFER) {
-         if (util_format_get_max_channel_size(format) == 32 &&
-             util_format_is_scaled(format))
-            return false;
-
-         switch (format) {
-         case PIPE_FORMAT_R32_FIXED:
-         case PIPE_FORMAT_R32G32_FIXED:
-         case PIPE_FORMAT_R32G32B32_FIXED:
-         case PIPE_FORMAT_R32G32B32A32_FIXED:
-            return false;
-         default:
-            break;
-         }
-      }
+      if ((bind & PIPE_BIND_VERTEX_BUFFER) &&
+          util_format_get_max_channel_size(format) == 32 &&
+          !util_format_is_float(format) &&
+          !util_format_is_pure_integer(format))
+         return false;
 
       return true;
    }
