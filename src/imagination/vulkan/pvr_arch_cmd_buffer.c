@@ -338,11 +338,11 @@ PVR_PER_ARCH(ResetCommandBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    /* The common entry point skips INITIAL buffers, which may still hold the
-    * arrays retained by an earlier reset.
+    * arrays and private BOs retained by an earlier reset.
     */
    if (cmd_buffer->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL &&
        (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
-      pvr_cmd_buffer_reset_retained_arrays(cmd_buffer, true);
+      pvr_cmd_buffer_free_resources(cmd_buffer, true);
 
    return vk_common_ResetCommandBuffer(commandBuffer, flags);
 }
