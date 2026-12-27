@@ -124,6 +124,8 @@ uint32_t pco_get_perf_options(void);
 void pco_freeze_perf_options(pco_ctx *ctx);
 uint32_t pco_ctx_perf_options(const pco_ctx *ctx);
 bool pco_disk_cache_allowed(void);
+/* Same, for users which have the debug options in their cache keys. */
+bool pco_pipeline_cache_allowed(void);
 
 pco_data *pco_shader_data(pco_shader *shader);
 

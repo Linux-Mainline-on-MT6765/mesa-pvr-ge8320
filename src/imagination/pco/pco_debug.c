@@ -128,8 +128,13 @@ uint32_t pco_ctx_perf_options(const pco_ctx *ctx)
    return ctx && ctx->perf_frozen ? ctx->perf_options : pco_get_perf_options();
 }
 
-bool pco_disk_cache_allowed(void)
+bool pco_pipeline_cache_allowed(void)
 {
    pco_debug_init();
-   return !pco_debug && !pco_debug_print && !*pco_skip_passes;
+   return !pco_debug_print && !*pco_skip_passes;
+}
+
+bool pco_disk_cache_allowed(void)
+{
+   return pco_pipeline_cache_allowed() && !pco_debug;
 }

@@ -14,6 +14,7 @@
 
 #include "pvr_iface.h"
 #include "vk_log.h"
+#include "vk_pipeline_cache.h"
 
 #include "hwdef/pvr_hw_utils.h"
 
@@ -813,9 +814,21 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    ws->ops->get_heaps_info(ws, &device->heaps);
 
+   /* Used when the application doesn't provide a pipeline cache. */
+   device->vk.mem_cache =
+      vk_pipeline_cache_create(&device->vk,
+                               &(struct vk_pipeline_cache_create_info){
+                                  .weak_ref = true,
+                               },
+                               NULL);
+   if (!device->vk.mem_cache) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_vk_device_finish;
+   }
+
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
-      goto err_vk_device_finish;
+      goto err_vk_pipeline_cache_destroy;
 
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,
@@ -1003,6 +1016,9 @@ err_dec_device_count:
 
    pvr_bo_store_destroy(device);
 
+err_vk_pipeline_cache_destroy:
+   vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
+
 err_vk_device_finish:
    vk_device_finish(&device->vk);
 
@@ -1071,6 +1087,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
+   vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }

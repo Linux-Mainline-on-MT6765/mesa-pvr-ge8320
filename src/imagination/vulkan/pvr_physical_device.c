@@ -35,6 +35,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_instance.h"
 #include "pvr_macros.h"
+#include "pvr_pipeline_cache.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
 
@@ -118,7 +119,7 @@ void pvr_physical_device_free_pipeline_cache(
    disk_cache_destroy(pdevice->vk.disk_cache);
    pdevice->vk.disk_cache = NULL;
 #else
-   assert(pdevice->vk.disk_cache);
+   assert(!pdevice->vk.disk_cache);
 #endif /* ENABLE_SHADER_CACHE */
 }
 
@@ -1085,7 +1086,8 @@ static bool pvr_physical_device_get_properties(
    return true;
 }
 
-static bool pvr_physical_device_setup_pipeline_cache(
+/* Running without a disk cache isn't an error. */
+static void pvr_physical_device_setup_pipeline_cache(
    struct pvr_physical_device *const pdevice)
 {
 #ifdef ENABLE_SHADER_CACHE
@@ -1102,9 +1104,6 @@ static bool pvr_physical_device_setup_pipeline_cache(
 
    pdevice->vk.disk_cache =
       disk_cache_create(device_id, driver_id, driver_flags);
-   return !!pdevice->vk.disk_cache;
-#else
-   return true;
 #endif /* ENABLE_SHADER_CACHE */
 }
 
@@ -1130,7 +1129,7 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
     * namespace from reusing entries written for the removed compiled-pipeline
     * cache.
     */
-   static const char cache_version[] = "pvr-vk-cache-2";
+   static const char cache_version[] = "pvr-vk-cache-3";
    static const char *cache_str = "cache";
    blake3_hasher blake3_ctx;
 
@@ -1142,6 +1141,10 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
    _mesa_blake3_update(&blake3_ctx,
                      cache_version,
                      sizeof(cache_version) - 1);
+   /* Entries have to come from the same compiler and structure layouts. */
+   _mesa_blake3_update(&blake3_ctx,
+                     pdevice->instance->driver_build_sha,
+                     sizeof(pdevice->instance->driver_build_sha));
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 
@@ -1345,14 +1348,10 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
 
    pvr_physical_device_setup_uuids(pdevice);
 
-   if (!pvr_physical_device_setup_pipeline_cache(pdevice)) {
-      result = vk_errorf(NULL,
-                         VK_ERROR_INITIALIZATION_FAILED,
-                         "Failed to get driver build sha.");
-      goto err_vk_physical_device_finish;
-   }
+   pvr_physical_device_setup_pipeline_cache(pdevice);
 
    pdevice->vk.supported_sync_types = ws->sync_types;
+   pdevice->vk.pipeline_cache_import_ops = pvr_pipeline_cache_import_ops;
 
    pvr_physical_device_init_pdsc(pdevice);
 
@@ -1381,8 +1380,6 @@ err_free_pco_ctx:
 
 err_free_pipeline_cache:
    pvr_physical_device_free_pipeline_cache(pdevice);
-
-err_vk_physical_device_finish:
    vk_physical_device_finish(&pdevice->vk);
 
 err_vk_memory_budget_release:
