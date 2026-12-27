@@ -1227,6 +1227,10 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, fs_1x_no_a2c);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+      /* The ZERO factor is built as 1.0 - 1.0. Fold it before the preamble pass
+       * hoists it, otherwise the multiplications by zero can't be removed.
+       */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
 
       nir_opt_peephole_select_options peep_opts = {
          .limit = 0,
