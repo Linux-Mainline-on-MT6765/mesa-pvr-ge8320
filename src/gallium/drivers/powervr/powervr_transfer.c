@@ -45,6 +45,13 @@ struct powervr_cpu_access {
    bool cacheable;
 };
 
+/* Largest BO whose idle mapping is kept: a 1024x1024 RGBA8 glyph atlas takes
+ * 4 MiB, while a full-screen image stays out. The total bounds what one
+ * context can pin, since a cached mapping also outlives its resource.
+ */
+#define POWERVR_IDLE_MAP_MAX_BYTES (UINT64_C(8) << 20)
+#define POWERVR_IDLE_MAP_TOTAL_BYTES (UINT64_C(16) << 20)
+
 struct powervr_transfer {
    struct pipe_transfer base;
 
@@ -204,22 +211,50 @@ powervr_cpu_fini(struct powervr_cpu_access *cpu)
    };
 }
 
+/* Take an entry out of the cache. The caller owns its mapping and fd. */
+static struct powervr_idle_map
+powervr_take_idle_map(struct powervr_context *ctx, struct powervr_idle_map *idle)
+{
+   const struct powervr_idle_map taken = *idle;
+   const uint64_t size = pvr_drm_bo_size(idle->bo);
+
+   assert(ctx->idle_map_bytes >= size);
+   ctx->idle_map_bytes -= size;
+   idle->bo = NULL;
+   return taken;
+}
+
 static void
-powervr_evict_idle_map(struct powervr_idle_map *idle)
+powervr_evict_idle_map(struct powervr_context *ctx, struct powervr_idle_map *idle)
 {
    if (!idle->bo)
       return;
 
-   close(idle->fd);
-   pvr_drm_bo_unmap(idle->bo, false);
-   idle->bo = NULL;
+   const struct powervr_idle_map old = powervr_take_idle_map(ctx, idle);
+   close(old.fd);
+   pvr_drm_bo_unmap(old.bo, false);
+}
+
+/* Whether the mapping of this resource may stay cached between accesses.
+ * Shared storage always goes through a fresh mapping and sync epoch.
+ */
+static bool
+powervr_idle_map_allowed(const struct powervr_resource *res)
+{
+   const unsigned special_storage = PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+      PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER;
+
+   return res->bo && !(res->base.flags & special_storage) &&
+          !(res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+          !pvr_drm_bo_is_shared(res->bo) &&
+          pvr_drm_bo_size(res->bo) <= POWERVR_IDLE_MAP_MAX_BYTES;
 }
 
 void
 powervr_transfer_cache_fini(struct powervr_context *ctx)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++)
-      powervr_evict_idle_map(&ctx->idle_maps[i]);
+      powervr_evict_idle_map(ctx, &ctx->idle_maps[i]);
 }
 
 void
@@ -231,7 +266,7 @@ powervr_transfer_cache_evict_bo(struct powervr_context *ctx,
 
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
       if (ctx->idle_maps[i].bo == bo)
-         powervr_evict_idle_map(&ctx->idle_maps[i]);
+         powervr_evict_idle_map(ctx, &ctx->idle_maps[i]);
    }
 }
 
@@ -242,21 +277,42 @@ powervr_cpu_cache_idle(struct powervr_context *ctx,
    if (!cpu->cacheable || cpu->fd < 0 || pvr_drm_bo_is_shared(cpu->bo))
       return;
 
-   struct powervr_idle_map *idle = NULL;
+   const uint64_t size = pvr_drm_bo_size(cpu->bo);
+   assert(size <= POWERVR_IDLE_MAP_MAX_BYTES);
+
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
       if (ctx->idle_maps[i].bo == cpu->bo)
          return;
-      if (!ctx->idle_maps[i].bo && !idle)
-         idle = &ctx->idle_maps[i];
    }
-   if (!idle) {
-      idle = &ctx->idle_maps[ctx->idle_map_next];
-      ctx->idle_map_next = (ctx->idle_map_next + 1) % ARRAY_SIZE(ctx->idle_maps);
-      powervr_evict_idle_map(idle);
+
+   /* Evict the least recently used mappings until one slot and enough of the
+    * byte budget are free.
+    */
+   struct powervr_idle_map *idle;
+   while (true) {
+      struct powervr_idle_map *oldest = NULL;
+
+      idle = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+         struct powervr_idle_map *slot = &ctx->idle_maps[i];
+         if (!slot->bo)
+            idle = slot;
+         else if (!oldest || slot->last_use < oldest->last_use)
+            oldest = slot;
+      }
+      if (idle && ctx->idle_map_bytes + size <= POWERVR_IDLE_MAP_TOTAL_BYTES)
+         break;
+      powervr_evict_idle_map(ctx, oldest);
    }
 
    assert(!cpu->started);
-   *idle = (struct powervr_idle_map){ cpu->bo, cpu->map, cpu->fd };
+   *idle = (struct powervr_idle_map){
+      .bo = cpu->bo,
+      .map = cpu->map,
+      .fd = cpu->fd,
+      .last_use = ++ctx->idle_map_clock,
+   };
+   ctx->idle_map_bytes += size;
    cpu->map = NULL;
    cpu->fd = -1;
 }
@@ -278,11 +334,11 @@ powervr_cpu_begin(struct powervr_context *ctx, struct powervr_cpu_access *cpu,
 
    if (cacheable) {
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
-         struct powervr_idle_map *idle = &ctx->idle_maps[i];
-         if (idle->bo == bo) {
-            cpu->map = idle->map;
-            cpu->fd = idle->fd;
-            idle->bo = NULL;
+         if (ctx->idle_maps[i].bo == bo) {
+            const struct powervr_idle_map idle =
+               powervr_take_idle_map(ctx, &ctx->idle_maps[i]);
+            cpu->map = idle.map;
+            cpu->fd = idle.fd;
             break;
          }
       }
@@ -478,7 +534,7 @@ powervr_transfer_create(struct pipe_context *pctx,
       ordered = true;
    }
 
-   /* Keep idle native maps of 1 MiB or less for buffers and direct textures.
+   /* Keep small enough idle native maps for buffers and direct textures.
     * Special transfers use no context-local cache (THREAD_SAFE can be
     * concurrent). Neither the wait above nor the sync epoch below is cached.
     */
@@ -486,9 +542,7 @@ powervr_transfer_create(struct pipe_context *pctx,
       PIPE_MAP_UNSYNCHRONIZED;
    const bool cacheable = (is_buffer || !res->layout.twiddled) &&
       (usage & PIPE_MAP_WRITE) &&
-      !(usage & (~cache_flags | PIPE_MAP_ONCE)) && res->size <= 1024 * 1024 &&
-      !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
-      res->bo && !pvr_drm_bo_is_shared(res->bo);
+      !(usage & (~cache_flags | PIPE_MAP_ONCE)) && powervr_idle_map_allowed(res);
    trans->sync_flags = powervr_transfer_sync_flags(usage);
    if (!powervr_cpu_begin(ctx, &trans->cpu, res->bo,
                           is_buffer || !res->layout.twiddled ? usage : 0,
@@ -928,12 +982,7 @@ powervr_texture_subdata(struct pipe_context *pctx,
          ordered = false;
 
       if (ordered) {
-         const unsigned special_storage = PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
-            PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER;
-         const bool cacheable = res->size <= 1024 * 1024 &&
-            !(pres->flags & special_storage) &&
-            !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
-            res->bo && !pvr_drm_bo_is_shared(res->bo);
+         const bool cacheable = powervr_idle_map_allowed(res);
          struct powervr_cpu_access cpu;
 
          if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true,

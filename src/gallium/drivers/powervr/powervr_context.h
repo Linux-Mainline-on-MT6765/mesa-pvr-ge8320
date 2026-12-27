@@ -104,14 +104,17 @@ struct powervr_context {
    bool indirect_draw_readback;
 
    /* Idle CPU mappings only; each entry owns one winsys map reference and
-    * one PRIME fd, but never an active DMA-BUF sync epoch.
+    * one PRIME fd, but never an active DMA-BUF sync epoch. The map reference
+    * keeps the BO alive, so the summed BO sizes are bounded too.
     */
    struct powervr_idle_map {
       struct pvr_drm_bo *bo;
       void *map;
       int fd;
+      uint64_t last_use;
    } idle_maps[32];
-   unsigned idle_map_next;
+   uint64_t idle_map_bytes;
+   uint64_t idle_map_clock;
 
    struct powervr_shader_state *vs;
    struct powervr_shader_state *fs;
