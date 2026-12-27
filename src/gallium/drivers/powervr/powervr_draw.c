@@ -708,6 +708,8 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    struct powervr_vs_pds_key key = { 0 };
    struct powervr_vs_pds_entry *entry;
    struct pvr_vs_binding bindings[PIPE_MAX_ATTRIBS] = { 0 };
+   pvr_dev_addr_t vb_addr[PIPE_MAX_ATTRIBS] = { 0 };
+   uint8_t dma_vb[PIPE_MAX_ATTRIBS];
    unsigned upload_sizes[PIPE_MAX_ATTRIBS] = { 0 };
    struct pvr_vs_template_sizes sizes;
    struct pvr_vs_template *t;
@@ -728,7 +730,6 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
       .usc_heap_size = pvr_drm_heap_size(usc_heap),
    };
    uint32_t dma_count = 0;
-   uint32_t binding_count = 0;
 
    pvr_pds_setup_doutu(&input.usc_task_control,
                         0,
@@ -752,7 +753,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          continue;
 
       const unsigned b = elem->vertex_buffer_index;
-      if (b >= ctx->num_vbufs || b >= ARRAY_SIZE(bindings) ||
+      if (b >= ctx->num_vbufs || b >= ARRAY_SIZE(vb_addr) ||
           elem->src_stride > UINT16_MAX)
          return false;
 
@@ -778,7 +779,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
              end > INT32_MAX || end > SIZE_MAX - vb->buffer_offset)
             return false;
          upload_sizes[b] = MAX2(upload_sizes[b], (unsigned)end);
-      } else if (!bindings[b].bound) {
+      } else {
          /* Resource VMAs (including PRIME mappings) are immutable for
           * their pinned lifetime. A new shader can activate another slot.
           */
@@ -792,18 +793,19 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
                                                vb->buffer_offset);
             p->resolved |= BITFIELD_BIT(b);
          }
-         bindings[b].addr = p->bases[b];
-         bindings[b].bound = true;
+         vb_addr[b] = p->bases[b];
       }
 
-      dma = &dmas[dma_count++];
+      dma_vb[dma_count] = b;
+      dma = &dmas[dma_count];
       *dma = (struct pvr_pds_vertex_dma){
          .offset = elem->src_offset,
          .stride = elem->src_stride,
          .size_in_dwords = attrib_range->count,
          .attrib_size_in_bytes = desc->block.bits / 8,
          .destination = attrib_range->start,
-         .binding_index = elem->vertex_buffer_index,
+         /* One binding per attribute: see the base instance offset below. */
+         .binding_index = dma_count++,
          .divisor = elem->instance_divisor ? elem->instance_divisor : 1,
       };
 
@@ -862,30 +864,44 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          .binding_index = dmas[i].binding_index,
          .divisor = dmas[i].divisor,
       };
-
-      binding_count = MAX2(binding_count, (uint32_t)dmas[i].binding_index + 1);
    }
 
-   for (uint32_t i = 0; i < binding_count; i++) {
+   for (uint32_t i = 0; i < ARRAY_SIZE(upload_sizes); i++) {
       if (!upload_sizes[i])
          continue;
 
       const struct pipe_vertex_buffer *vb = &ctx->vbufs[i];
       const uint8_t *data = vb->buffer.user;
       if (!powervr_upload_user_data(ctx, batch, data + vb->buffer_offset,
-                                    upload_sizes[i], 4, &bindings[i].addr))
+                                    upload_sizes[i], 4, &vb_addr[i]))
          return false;
-      bindings[i].bound = true;
    }
 
-   args.binding_count = binding_count;
+   /* An instanced attribute reads element base_instance + instance / divisor.
+    * Move its address instead of using the base instance variant of the PDS
+    * program: that one adds the base to the instance ID register, but
+    * gl_InstanceID must not include it. Wrap at the 40-bit VA size: other DMA
+    * fields sit above the address, and an absurd base must not reach them.
+    */
+   for (uint32_t i = 0; i < dma_count; i++) {
+      const uint64_t first = dmas[i].flags & PVR_PDS_VERTEX_DMA_FLAGS_INSTANCE_RATE
+         ? (uint64_t)params->base_instance * dmas[i].stride : 0;
+
+      bindings[i] = (struct pvr_vs_binding){
+         .addr = PVR_DEV_ADDR((vb_addr[dma_vb[i]].addr + first) &
+                              BITFIELD64_MASK(40)),
+         .bound = true,
+      };
+   }
+
+   args.binding_count = dma_count;
 
    entry = powervr_vs_pds_cache_find(&ctx->vs_pds_cache, &key);
    if (entry) {
       t = entry->t;
       code = entry->code;
    } else {
-      if (!pvr_vs_template_measure(&input, false, false, binding_count,
+      if (!pvr_vs_template_measure(&input, false, false, dma_count,
                                    dev_info, &sizes))
          return false;
 
@@ -897,7 +913,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          return false;
       }
 
-      if (!pvr_vs_template_emit(&input, false, false, binding_count, dev_info,
+      if (!pvr_vs_template_emit(&input, false, false, dma_count, dev_info,
                                 &sizes, t, sizes.template_bytes, code,
                                 sizes.code_dwords)) {
          FREE(t);

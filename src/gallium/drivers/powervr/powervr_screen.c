@@ -426,6 +426,7 @@ powervr_init_caps(struct powervr_screen *screen)
     */
    caps->vs_instanceid = true;
    caps->vertex_element_instance_divisor = true;
+   caps->start_instance = true;
    caps->quads_follow_provoking_vertex_convention = true;
 
    /* Primitive restart is a VDM cut-index compare; the fixed GLES indices are
