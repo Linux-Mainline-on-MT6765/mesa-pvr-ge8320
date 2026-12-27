@@ -29,9 +29,72 @@ check_vreg_copies(void)
    ralloc_free(func->parent_shader);
 }
 
+static void
+check_sat_fusion(void)
+{
+   nir_shader nir = { .info.stage = MESA_SHADER_FRAGMENT };
+   pco_builder b = test_builder(NULL, &nir);
+   pco_func *func = b.func;
+   pco_ref in = pco_ref_new_vreg(func);
+   pco_ref out[4], res[6];
+   for (unsigned i = 0; i < ARRAY_SIZE(out); ++i)
+      out[i] = pco_ref_new_vreg(func);
+   for (unsigned i = 0; i < ARRAY_SIZE(res); ++i)
+      res[i] = pco_ref_new_ssa32(func);
+
+   /* A single use is fused. */
+   pco_instr *fused = pco_fmad(&b, res[0], in, in, pco_one);
+   pco_fadd(&b, res[1], res[0], pco_zero, .sat = true);
+   pco_mbyp(&b, out[0], res[1]);
+
+   /* The unclamped value is still needed. */
+   pco_instr *shared = pco_fmul(&b, res[2], in, in);
+   pco_fadd(&b, res[3], res[2], pco_zero, .sat = true);
+   pco_mbyp(&b, out[1], res[2]);
+   pco_mbyp(&b, out[2], res[3]);
+
+   /* A clamped sum is not a plain saturate. */
+   pco_instr *sum = pco_fmul(&b, res[4], in, in);
+   pco_fadd(&b, res[5], res[4], pco_one, .sat = true);
+   pco_mbyp(&b, out[3], res[5]);
+
+   CHECK(pco_opt(func->parent_shader));
+   CHECK(pco_instr_get_sat(fused));
+   CHECK(!pco_instr_get_sat(shared) && !pco_instr_get_sat(sum));
+
+   unsigned adds = 0;
+   pco_foreach_instr_in_func (instr, func)
+      adds += instr->op == PCO_OP_FADD;
+   CHECK(adds == 2);
+   ralloc_free(func->parent_shader);
+}
+
+/* x = sat(x * x), with the previous x still being read in between. */
+static void
+check_sat_fusion_order(void)
+{
+   nir_shader nir = { .info.stage = MESA_SHADER_FRAGMENT };
+   pco_builder b = test_builder(NULL, &nir);
+   pco_func *func = b.func;
+   pco_ref x = pco_ref_new_vreg(func), out = pco_ref_new_vreg(func);
+   pco_ref mul = pco_ref_new_ssa32(func), sat = pco_ref_new_ssa32(func);
+
+   pco_instr *instr = pco_fmul(&b, mul, x, x);
+   pco_fadd(&b, out, x, pco_one);
+   pco_fadd(&b, sat, mul, pco_zero, .sat = true);
+   pco_mbyp(&b, x, sat);
+
+   pco_opt(func->parent_shader);
+   CHECK(pco_ref_is_ssa(instr->dest[0]) && !pco_instr_get_sat(instr));
+   ralloc_free(func->parent_shader);
+}
+
 int
 main(void)
 {
+   check_sat_fusion();
+   check_sat_fusion_order();
+
    nir_shader nir = { .info.stage = MESA_SHADER_COMPUTE };
    pco_builder b = test_builder(NULL, &nir);
    pco_func *func = b.func;

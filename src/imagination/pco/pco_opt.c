@@ -291,6 +291,40 @@ static bool is_drc_write(pco_instr *instr)
 }
 
 /**
+ * \brief Checks if a saturate can become a modifier of its only source.
+ *
+ * nir_op_fsat is translated to fadd.sat x, 0. All of the float main ops go
+ * through the same output saturation, so set it on the instruction writing x.
+ *
+ * The saturate may already write a mutable register, whose write can't be moved
+ * over other instructions.
+ *
+ * \param[in] instr Instruction writing x.
+ * \param[in] use The only use of x.
+ * \return True if the saturate can be back-propagated.
+ */
+static bool can_fuse_sat(pco_instr *instr, const struct pco_use *use)
+{
+   pco_instr *sat = use->instr;
+
+   if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
+       instr->op != PCO_OP_FMAD)
+      return false;
+
+   if (sat->op != PCO_OP_FADD || !pco_instr_get_sat(sat) ||
+       use->psrc != &sat->src[0] ||
+       !pco_refs_are_equal(sat->src[1], pco_zero, true))
+      return false;
+
+   if (is_skip_target(instr) || is_skip_target(sat))
+      return false;
+
+   return pco_ref_is_ssa(sat->dest[0]) ||
+          (instr->parent_block == sat->parent_block &&
+           pco_next_instr(instr) == sat);
+}
+
+/**
  * \brief Tries to back-propagate an instruction.
  *
  * \param[in] uses Global list of uses.
@@ -316,7 +350,7 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    if (pco_ref_has_mods_set(*use->psrc))
       return false;
 
-   if (use->instr->op != PCO_OP_MOV &&
+   if (use->instr->op != PCO_OP_MOV && !can_fuse_sat(instr, use) &&
        !(is_plain_vreg_alu(instr) && is_plain_vreg_copy(use->instr) &&
          pco_ref_is_vreg(use->instr->dest[0]) &&
          !pco_ref_has_mods_set(*pdest_to) &&
