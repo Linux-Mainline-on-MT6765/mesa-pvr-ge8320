@@ -351,6 +351,18 @@ static bool find_coissue_window(const struct list_head *pending,
    return false;
 }
 
+static void pco_set_main_phase_variant(pco_igrp *igrp, pco_instr *instr,
+                                       enum pco_op_phase phase)
+{
+   switch (instr->op) {
+   case PCO_OP_FADD: igrp->variant.instr[phase].main = pco_fadd_variant(instr); break;
+   case PCO_OP_FMUL: igrp->variant.instr[phase].main = pco_fmul_variant(instr); break;
+   case PCO_OP_FMAD: igrp->variant.instr[phase].main = pco_fmad_variant(instr); break;
+   case PCO_OP_MBYP: igrp->variant.instr[phase].main = pco_mbyp_variant(instr); break;
+   default: UNREACHABLE("Not a co-issue ALU op");
+   }
+}
+
 static void pco_map_pair_phase(pco_igrp *igrp, pco_instr *instr, unsigned slot)
 {
    enum pco_op_phase phase = slot ? PCO_OP_PHASE_1 : PCO_OP_PHASE_0;
@@ -374,13 +386,7 @@ static void pco_map_pair_phase(pco_igrp *igrp, pco_instr *instr, unsigned slot)
    igrp->dests.w[slot] = instr->dest[0];
    instr->dest[0] = pco_ref_io(ft);
 
-   switch (instr->op) {
-   case PCO_OP_FADD: igrp->variant.instr[phase].main = pco_fadd_variant(instr); break;
-   case PCO_OP_FMUL: igrp->variant.instr[phase].main = pco_fmul_variant(instr); break;
-   case PCO_OP_FMAD: igrp->variant.instr[phase].main = pco_fmad_variant(instr); break;
-   case PCO_OP_MBYP: igrp->variant.instr[phase].main = pco_mbyp_variant(instr); break;
-   default: UNREACHABLE("Not a co-issue ALU op");
-   }
+   pco_set_main_phase_variant(igrp, instr, phase);
 }
 
 static pco_igrp *emit_coissue_pair(pco_builder *b, pco_instr *first,
@@ -395,6 +401,247 @@ static pco_igrp *emit_coissue_pair(pco_builder *b, pco_instr *first,
    igrp->hdr.alutype = PCO_ALUTYPE_MAIN;
    pco_map_pair_phase(igrp, first, 0);
    pco_map_pair_phase(igrp, second, 1);
+   emit_igrp(b, igrp, offset_bytes);
+   return igrp;
+}
+
+static bool commute_tst_op(enum pco_tst_op_main op, enum pco_tst_op_main *out)
+{
+   switch (op) {
+   case PCO_TST_OP_MAIN_EQUAL:
+      *out = PCO_TST_OP_MAIN_EQUAL;
+      return true;
+   case PCO_TST_OP_MAIN_NOTEQUAL:
+      *out = PCO_TST_OP_MAIN_NOTEQUAL;
+      return true;
+   case PCO_TST_OP_MAIN_LESS:
+      *out = PCO_TST_OP_MAIN_GREATER;
+      return true;
+   case PCO_TST_OP_MAIN_LEQUAL:
+      *out = PCO_TST_OP_MAIN_GEQUAL;
+      return true;
+   case PCO_TST_OP_MAIN_GREATER:
+      *out = PCO_TST_OP_MAIN_LESS;
+      return true;
+   case PCO_TST_OP_MAIN_GEQUAL:
+      *out = PCO_TST_OP_MAIN_LEQUAL;
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Match a plain scalar ALU (P0) directly feeding a BCMP/MIN/MAX (P2).
+ *
+ * The ALU always executes in P0 (writing ft0) and the other compare operand
+ * passes through P1 (mbyp -> ft1). When the ALU feeds src[1] of MIN/MAX,
+ * commuting the test (y > x ? x : y for min, y < x ? x : y for max) preserves
+ * exact IEEE-754 behavior for NaN, -0.0, +0.0, and +/-Inf (both return y on
+ * unordered or equal). When cmp->dest[0] != alu->dest[0], w1 also writes ft0
+ * back to alu->dest[0] so any later consumer of the ALU result sees the exact
+ * same register state.
+ */
+static bool can_coissue_alu_p2_cmp(const pco_instr *alu, const pco_instr *cmp,
+                                   unsigned num_temps, bool *feeds_1_out)
+{
+   if (!alu || !cmp ||
+       (cmp->op != PCO_OP_BCMP && cmp->op != PCO_OP_MIN &&
+        cmp->op != PCO_OP_MAX) ||
+       !pco_instr_has_plain_scalar_alu_shape(cmp) ||
+       cmp->num_dests != 1 || cmp->num_srcs != 2)
+      return false;
+
+   if (!is_coissue_reg(cmp->dest[0], num_temps, 0, false) ||
+       pco_ref_has_mods_set(cmp->dest[0]))
+      return false;
+
+   unsigned alu_dst = alu->dest[0].val;
+   bool feeds_0 = pco_ref_is_hwreg(cmp->src[0]) &&
+                  cmp->src[0].reg_class == PCO_REG_CLASS_TEMP &&
+                  cmp->src[0].val == alu_dst;
+   bool feeds_1 = pco_ref_is_hwreg(cmp->src[1]) &&
+                  cmp->src[1].reg_class == PCO_REG_CLASS_TEMP &&
+                  cmp->src[1].val == alu_dst;
+
+   /* Reject if neither or both operands read alu->dest[0] (P1 would read the
+    * pre-ALU register value when both inputs reference alu_dst).
+    */
+   if (feeds_0 == feeds_1)
+      return false;
+
+   pco_ref fed = cmp->src[feeds_1 ? 1 : 0];
+   if (!pco_ref_is_scalar(fed) || pco_ref_get_bits(fed) != 32 ||
+       pco_ref_has_mods_set(fed))
+      return false;
+
+   /* The non-ALU operand uses P1 MBYP on S3 (3-bit bank, 11-bit index). */
+   pco_ref other = cmp->src[feeds_1 ? 0 : 1];
+   if (!is_coissue_reg(other, num_temps, 0, true) ||
+       !ref_src_map_valid(other, PCO_IO_S3, NULL) ||
+       other.flr || other.elem || other.oneminus || other.clamp)
+      return false;
+
+   if (cmp->op == PCO_OP_BCMP) {
+      enum pco_tst_op_main tst_op = pco_instr_get_tst_op_main(cmp);
+      enum pco_tst_op_main unused_op;
+      if (!commute_tst_op(tst_op, &unused_op))
+         return false;
+   }
+
+   *feeds_1_out = feeds_1;
+   return true;
+}
+
+static bool can_commute_movi32_before_alu(const pco_instr *alu,
+                                          const pco_instr *mid,
+                                          unsigned num_temps)
+{
+   if (!mid || mid->op != PCO_OP_MOVI32 ||
+       !pco_instr_has_plain_scalar_alu_shape(mid) ||
+       mid->num_dests != 1 || mid->num_srcs != 1 ||
+       !pco_ref_is_imm(mid->src[0]))
+      return false;
+
+   if (!is_coissue_reg(mid->dest[0], num_temps, 0, false) ||
+       pco_ref_has_mods_set(mid->dest[0]))
+      return false;
+
+   unsigned mid_dst = mid->dest[0].val;
+   return mid_dst != alu->dest[0].val && !coissue_reads_temp(alu, mid_dst);
+}
+
+static pco_igrp *emit_coissue_alu_p2_cmp(pco_builder *b, pco_instr *alu,
+                                         pco_instr *cmp, bool feeds_1,
+                                         unsigned *offset_bytes)
+{
+   const bool is_bcmp = cmp->op == PCO_OP_BCMP;
+   const bool dual_write = alu->dest[0].val != cmp->dest[0].val;
+   pco_igrp *igrp = pco_igrp_create(b->func);
+
+   igrp->hdr.oporg = PCO_OPORG_P0_P1_P2;
+   igrp->hdr.w1p = dual_write;
+   igrp->hdr.w0p = true;
+   igrp->hdr.cc = pco_map_exec_cnd_to_cc(PCO_EXEC_CND_E1_ZX);
+   igrp->hdr.rpt = 1;
+   igrp->hdr.alutype = PCO_ALUTYPE_MAIN;
+
+   /* Phase 0: producer ALU -> ft0. */
+   list_del(&alu->link);
+   igrp->instrs[PCO_OP_PHASE_0] = alu;
+   alu->phase = PCO_OP_PHASE_0;
+   alu->parent_igrp = igrp;
+   ralloc_steal(igrp, alu);
+
+   for (unsigned j = 0; j < alu->num_srcs; ++j) {
+      igrp->srcs.s[j] = alu->src[j];
+      alu->src[j] = pco_ref_io(PCO_IO_S0 + j);
+      pco_ref_xfer_mods(&alu->src[j], &igrp->srcs.s[j], true);
+   }
+
+   pco_ref alu_dest = alu->dest[0];
+   alu->dest[0] = pco_ref_io(PCO_IO_FT0);
+   pco_set_main_phase_variant(igrp, alu, PCO_OP_PHASE_0);
+
+   /* Phase 1: MBYP for the other compare operand on S3 -> ft1. */
+   pco_ref other = cmp->src[feeds_1 ? 0 : 1];
+   pco_instr *p1 = pco_mbyp_(b->func, pco_ref_io(PCO_IO_FT1), other);
+   ralloc_steal(igrp, p1);
+   p1->phase = PCO_OP_PHASE_1;
+   p1->parent_igrp = igrp;
+   igrp->instrs[PCO_OP_PHASE_1] = p1;
+
+   igrp->srcs.s[3] = p1->src[0];
+   p1->src[0] = pco_ref_io(PCO_IO_S3);
+   pco_ref_xfer_mods(&p1->src[0], &igrp->srcs.s[3], true);
+   igrp->variant.instr[PCO_OP_PHASE_1].main = pco_mbyp_variant(p1);
+
+   /* Phase 2: TST (+ PCK.ZERO for BCMP) + MOVC. */
+   enum pco_tst_type_main tst_type = pco_instr_get_tst_type_main(cmp);
+   enum pco_tst_op_main tst_op;
+   if (is_bcmp) {
+      tst_op = pco_instr_get_tst_op_main(cmp);
+      if (feeds_1) {
+         ASSERTED bool ok = commute_tst_op(tst_op, &tst_op);
+         assert(ok);
+      }
+   } else if (cmp->op == PCO_OP_MIN) {
+      tst_op = feeds_1 ? PCO_TST_OP_MAIN_GREATER : PCO_TST_OP_MAIN_LESS;
+   } else {
+      assert(cmp->op == PCO_OP_MAX);
+      tst_op = feeds_1 ? PCO_TST_OP_MAIN_LESS : PCO_TST_OP_MAIN_GREATER;
+   }
+
+   pco_instr *tst = pco_tst_(b->func,
+                             pco_ref_io(PCO_IO_FTT),
+                             pco_ref_null(),
+                             pco_ref_io(PCO_IO_IS1),
+                             pco_ref_io(PCO_IO_IS2),
+                             .tst_op_main = tst_op,
+                             .tst_type_main = tst_type,
+                             .phase2end = !is_bcmp);
+   ralloc_steal(igrp, tst);
+   tst->phase = PCO_OP_PHASE_2_TST;
+   tst->parent_igrp = igrp;
+   igrp->instrs[PCO_OP_PHASE_2_TST] = tst;
+   igrp->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(tst);
+
+   if (is_bcmp) {
+      pco_instr *pck = pco_pck_(b->func,
+                                pco_ref_io(PCO_IO_FT2),
+                                pco_ref_null(),
+                                .pck_fmt = PCO_PCK_FMT_ZERO);
+      ralloc_steal(igrp, pck);
+      pck->phase = PCO_OP_PHASE_2_PCK;
+      pck->parent_igrp = igrp;
+      igrp->instrs[PCO_OP_PHASE_2_PCK] = pck;
+      igrp->variant.instr[PCO_OP_PHASE_2_PCK].main = pco_pck_variant(pck);
+
+      /* Place pco_true in the first free FTE-reachable slot: s1 (MBYP),
+       * s2 (FADD/FMUL), or s5 (FMAD, with dummy s4 = sc0).
+       */
+      if (alu->num_srcs == 1) {
+         igrp->srcs.s[1] = pco_true;
+         igrp->iss.is[0] = pco_ref_io(PCO_IO_S1);
+      } else if (alu->num_srcs == 2) {
+         igrp->srcs.s[2] = pco_true;
+         igrp->iss.is[0] = pco_ref_io(PCO_IO_S2);
+      } else {
+         assert(alu->num_srcs == 3);
+         igrp->srcs.s[4] = pco_zero;
+         igrp->srcs.s[5] = pco_true;
+         igrp->iss.is[0] = pco_ref_io(PCO_IO_S5);
+      }
+   }
+
+   pco_ref movw0 = is_bcmp ? pco_ref_io(PCO_IO_FTE)
+                           : pco_ref_io(feeds_1 ? PCO_IO_FT1 : PCO_IO_FT0);
+   pco_ref is4 = is_bcmp ? pco_ref_io(PCO_IO_FT2)
+                         : pco_ref_io(feeds_1 ? PCO_IO_FT0 : PCO_IO_FT1);
+
+   pco_instr *movc = pco_movc_(b->func,
+                               pco_ref_io(PCO_IO_W0),
+                               dual_write ? pco_ref_io(PCO_IO_W1) : pco_ref_null(),
+                               pco_ref_io(PCO_IO_FTT),
+                               movw0,
+                               pco_ref_io(PCO_IO_IS4),
+                               dual_write ? pco_ref_io(PCO_IO_FT0) : pco_ref_null(),
+                               dual_write ? pco_ref_io(PCO_IO_IS5) : pco_ref_null());
+   ralloc_steal(igrp, movc);
+   movc->phase = PCO_OP_PHASE_2_MOV;
+   movc->parent_igrp = igrp;
+   igrp->instrs[PCO_OP_PHASE_2_MOV] = movc;
+   igrp->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movc_variant(movc);
+
+   igrp->iss.is[1] = pco_ref_io(PCO_IO_FT0);
+   igrp->iss.is[2] = pco_ref_io(PCO_IO_FT1);
+   igrp->iss.is[4] = is4;
+   igrp->dests.w[0] = cmp->dest[0];
+   if (dual_write) {
+      igrp->iss.is[5] = pco_ref_io(PCO_IO_FT0);
+      igrp->dests.w[1] = alu_dest;
+   }
+
+   pco_instr_delete(cmp);
    emit_igrp(b, igrp, offset_bytes);
    return igrp;
 }
@@ -443,17 +690,35 @@ bool pco_group_instrs(pco_shader *shader)
                   ? NULL
                   : list_entry(instr->link.next, pco_instr, link);
 
-            const bool pair_candidates = func_temps && !skip_next_pending &&
-               is_coissue_alu_candidate(instr, func_temps) &&
+            const bool alu_head = func_temps && !skip_next_pending &&
+               is_coissue_alu_candidate(instr, func_temps);
+            const bool pair_candidates = alu_head &&
                is_coissue_alu_candidate(next, func_temps);
+            pco_instr *third =
+               next && next->link.next != &pending_instrs
+                  ? list_entry(next->link.next, pco_instr, link)
+                  : NULL;
             pco_instr *p0, *p1;
             pco_instr *window[4] = { instr, next };
+            bool feeds_1 = false;
             if (pair_candidates && pair_coissue_order(instr, next, &p0, &p1)) {
                igrp = emit_coissue_pair(&b, p0, p1, &offset_bytes);
             } else if (pair_candidates &&
                        find_coissue_window(&pending_instrs, window, func_temps)) {
                emit_coissue_pair(&b, window[0], window[1], &offset_bytes);
                igrp = emit_coissue_pair(&b, window[2], window[3], &offset_bytes);
+            } else if (alu_head &&
+                       can_coissue_alu_p2_cmp(instr, next, func_temps, &feeds_1)) {
+               igrp = emit_coissue_alu_p2_cmp(&b, instr, next, feeds_1,
+                                              &offset_bytes);
+            } else if (alu_head &&
+                       can_commute_movi32_before_alu(instr, next, func_temps) &&
+                       can_coissue_alu_p2_cmp(instr, third, func_temps, &feeds_1)) {
+               pco_igrp *imm_igrp = pco_igrp_create(func);
+               pco_map_igrp(imm_igrp, next);
+               emit_igrp(&b, imm_igrp, &offset_bytes);
+               igrp = emit_coissue_alu_p2_cmp(&b, instr, third, feeds_1,
+                                              &offset_bytes);
             } else {
                skip_next_pending = (instr->op == PCO_OP_BR_SKIP_NEXT);
                igrp = pco_igrp_create(func);

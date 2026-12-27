@@ -588,6 +588,186 @@ static void test_lookahead_barriers(pco_ctx *ctx)
    }
 }
 
+static void test_c3_alu_p2_cmp(pco_ctx *ctx)
+{
+   set_coissue(true);
+
+   /* 1. BCMP P0=fmul, true=s2 (single write when cmp dst == alu dst). */
+   {
+      test_case = "C3 BCMP P0=fmul true=s2 single-write";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_instr *mul = pco_fmul(&b, temp(9), temp(7), temp(3));
+      pco_bcmp(&b, temp(9), temp(9), temp(10),
+               .tst_op_main = PCO_TST_OP_MAIN_LESS,
+               .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+      finish_pair(&b);
+
+      CHECK(pco_group_instrs(shader));
+      CHECK(count_igrps(b.func) == 3);
+      pco_igrp *g = mul->parent_igrp;
+      CHECK(g->hdr.oporg == PCO_OPORG_P0_P1_P2);
+      CHECK(g->hdr.w0p && !g->hdr.w1p && g->hdr.da == 9);
+      CHECK(g->instrs[PCO_OP_PHASE_0] == mul);
+      CHECK(g->instrs[PCO_OP_PHASE_1]->op == PCO_OP_MBYP);
+      CHECK(g->instrs[PCO_OP_PHASE_2_TST]->op == PCO_OP_TST);
+      CHECK(pco_instr_get_tst_op_main(g->instrs[PCO_OP_PHASE_2_TST]) ==
+            PCO_TST_OP_MAIN_LESS);
+      CHECK(g->instrs[PCO_OP_PHASE_2_PCK]->op == PCO_OP_PCK);
+      CHECK(pco_ref_get_io(g->iss.is[0]) == PCO_IO_S2);
+      CHECK(pco_refs_are_equal(g->srcs.s[2], pco_true, true));
+      CHECK(g->dests.w[0].val == 9 && pco_ref_is_null(g->dests.w[1]));
+      validate_and_encode(shader, "after C3 bcmp s2");
+      ralloc_free(shader);
+   }
+
+   /* 2. BCMP P0=fmul, true=s2, w1=ft0 (dual write when cmp dst != alu dst). */
+   {
+      test_case = "C3 BCMP P0=fmul true=s2 dual-write w1=ft0";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_instr *mul = pco_fmul(&b, temp(9), temp(7), temp(3));
+      pco_bcmp(&b, temp(11), temp(9), temp(10),
+               .tst_op_main = PCO_TST_OP_MAIN_LESS,
+               .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+      finish_pair(&b);
+
+      CHECK(pco_group_instrs(shader));
+      CHECK(count_igrps(b.func) == 3);
+      pco_igrp *g = mul->parent_igrp;
+      CHECK(g->hdr.oporg == PCO_OPORG_P0_P1_P2);
+      CHECK(g->hdr.w0p && g->hdr.w1p && g->hdr.da == 9);
+      CHECK(pco_ref_get_io(g->iss.is[0]) == PCO_IO_S2);
+      CHECK(pco_ref_get_io(g->iss.is[5]) == PCO_IO_FT0);
+      CHECK(g->dests.w[0].val == 11 && g->dests.w[1].val == 9);
+      validate_and_encode(shader, "after C3 bcmp s2 dual");
+      ralloc_free(shader);
+   }
+
+   /* 3. BCMP P0=fmad, true=s5, w1=ft0 (s4=sc0, s5=sc143, is0=s5). */
+   {
+      test_case = "C3 BCMP P0=fmad true=s5 dual-write";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_instr *mad = pco_fmad(&b, temp(9), temp(1), temp(2),
+                                pco_ref_hwreg(4, PCO_REG_CLASS_SHARED));
+      pco_bcmp(&b, temp(11), temp(10), temp(9),
+               .tst_op_main = PCO_TST_OP_MAIN_LEQUAL,
+               .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+      finish_pair(&b);
+
+      CHECK(pco_group_instrs(shader));
+      CHECK(count_igrps(b.func) == 3);
+      pco_igrp *g = mad->parent_igrp;
+      CHECK(g->hdr.oporg == PCO_OPORG_P0_P1_P2);
+      CHECK(g->hdr.w0p && g->hdr.w1p);
+      CHECK(pco_ref_get_io(g->iss.is[0]) == PCO_IO_S5);
+      CHECK(pco_refs_are_equal(g->srcs.s[4], pco_zero, true));
+      CHECK(pco_refs_are_equal(g->srcs.s[5], pco_true, true));
+      /* feeds_1: x <= y commuted to y >= x. */
+      CHECK(pco_instr_get_tst_op_main(g->instrs[PCO_OP_PHASE_2_TST]) ==
+            PCO_TST_OP_MAIN_GEQUAL);
+      CHECK(g->dests.w[0].val == 11 && g->dests.w[1].val == 9);
+      validate_and_encode(shader, "after C3 bcmp fmad s5");
+      ralloc_free(shader);
+   }
+
+   /* 4. MIN/MAX with feeds_0 and feeds_1 (exact NaN / -0.0 preservation)
+    *    and dual write w1=ft0.
+    */
+   for (unsigned is_max = 0; is_max < 2; ++is_max) {
+      for (unsigned feeds_1 = 0; feeds_1 < 2; ++feeds_1) {
+         for (unsigned dual = 0; dual < 2; ++dual) {
+            test_case = is_max ? "C3 MAX P0+P2" : "C3 MIN P0+P2";
+            pco_builder b = make_builder(ctx);
+            pco_shader *shader = b.func->parent_shader;
+            pco_instr *alu = is_max
+               ? pco_fmad(&b, temp(4), temp(1), temp(2), temp(3))
+               : pco_fmul(&b, temp(4), temp(1), temp(2));
+            pco_ref s0 = feeds_1 ? pco_ref_neg(temp(5)) : temp(4);
+            pco_ref s1 = feeds_1 ? temp(4) : pco_ref_neg(temp(5));
+            pco_ref dst = temp(dual ? 6 : 4);
+            if (is_max)
+               pco_max(&b, dst, s0, s1, .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+            else
+               pco_min(&b, dst, s0, s1, .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+            finish_pair(&b);
+
+            CHECK(pco_group_instrs(shader));
+            CHECK(count_igrps(b.func) == 3);
+            pco_igrp *g = alu->parent_igrp;
+            CHECK(g->hdr.oporg == PCO_OPORG_P0_P1_P2);
+            CHECK(g->hdr.w0p && g->hdr.w1p == (bool)dual && g->hdr.da == 7);
+            CHECK(g->instrs[PCO_OP_PHASE_1]->src[0].neg);
+            enum pco_tst_op_main expect_tst =
+               (is_max ^ feeds_1) ? PCO_TST_OP_MAIN_GREATER : PCO_TST_OP_MAIN_LESS;
+            CHECK(pco_instr_get_tst_op_main(g->instrs[PCO_OP_PHASE_2_TST]) == expect_tst);
+            /* When feeds_1: movw0 = ft1 (= x), is4 = ft0 (= y), so unordered
+             * (NaN) or equal (-0.0 vs +0.0) still returns y.
+             */
+            pco_instr *movc = g->instrs[PCO_OP_PHASE_2_MOV];
+            CHECK(pco_ref_get_io(movc->src[1]) == (feeds_1 ? PCO_IO_FT1 : PCO_IO_FT0));
+            CHECK(pco_ref_get_io(g->iss.is[4]) == (feeds_1 ? PCO_IO_FT0 : PCO_IO_FT1));
+            CHECK(g->dests.w[0].val == (dual ? 6u : 4u));
+            if (dual) {
+               CHECK(g->dests.w[1].val == 4u);
+               CHECK(pco_ref_get_io(g->iss.is[5]) == PCO_IO_FT0);
+            }
+            validate_and_encode(shader, "after C3 minmax");
+            ralloc_free(shader);
+         }
+      }
+   }
+
+   /* 5. MOVI32 commuting bridge (r3_cutout pattern: fmul; movi32 0.1f; bcmp). */
+   {
+      test_case = "C3 MOVI32 bridge (fmul + movi32 + bcmp)";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_instr *mul = pco_fmul(&b, temp(9), temp(7), temp(3));
+      pco_movi32(&b, temp(10), pco_ref_imm32(0x3dcccccd));
+      pco_bcmp(&b, temp(11), temp(9), temp(10),
+               .tst_op_main = PCO_TST_OP_MAIN_LESS,
+               .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+      finish_pair(&b);
+
+      CHECK(pco_group_instrs(shader));
+      CHECK(count_igrps(b.func) == 4); /* movi32 + fused + 2 nops */
+      pco_igrp *g = mul->parent_igrp;
+      CHECK(g->hdr.oporg == PCO_OPORG_P0_P1_P2);
+      CHECK(g->hdr.w0p && g->hdr.w1p);
+      CHECK(g->dests.w[0].val == 11 && g->dests.w[1].val == 9);
+      validate_and_encode(shader, "after C3 movi32 bridge");
+      ralloc_free(shader);
+   }
+
+   /* 6. Rejections: both srcs = alu_dst, mod on fed src, cmp.end, WAR movi32. */
+   enum { REJ_BOTH_SRCS, REJ_FED_NEG, REJ_CMP_END, REJ_MOVI32_WAR, REJ_OFF };
+   for (unsigned mode = 0; mode <= REJ_OFF; ++mode) {
+      test_case = "C3 rejections";
+      set_coissue(mode != REJ_OFF);
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_instr *mul = pco_fmul(&b, temp(9), temp(7), temp(3));
+      if (mode == REJ_MOVI32_WAR)
+         pco_movi32(&b, temp(7), pco_ref_imm32(0x3dcccccd));
+      pco_ref s0 = mode == REJ_FED_NEG ? pco_ref_neg(temp(9)) : temp(9);
+      pco_ref s1 = mode == REJ_BOTH_SRCS ? temp(9) : temp(10);
+      pco_bcmp(&b, temp(11), s0, s1,
+               .tst_op_main = PCO_TST_OP_MAIN_LESS,
+               .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+               .end = mode == REJ_CMP_END);
+      if (mode != REJ_CMP_END)
+         finish_pair(&b);
+
+      CHECK(pco_group_instrs(shader));
+      CHECK(mul->parent_igrp->hdr.oporg == PCO_OPORG_P0);
+      validate_and_encode(shader, "after C3 rejection");
+      ralloc_free(shader);
+   }
+   set_coissue(true);
+}
+
 int
 main(void)
 {
@@ -606,6 +786,7 @@ main(void)
    test_banked_bypass(ctx);
    test_lookahead(ctx);
    test_lookahead_barriers(ctx);
+   test_c3_alu_p2_cmp(ctx);
    ralloc_free(other_gpu);
    ralloc_free(ctx);
    return 0;
