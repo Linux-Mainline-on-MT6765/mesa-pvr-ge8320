@@ -1480,6 +1480,28 @@ test_geom_overlap_waits(struct powervr_screen *screen)
     * real teardown would unref them.
     */
    first->rt = second->rt = NULL;
+
+   /* A submit unrelated to the mapped BO consumed the producer wait. */
+   struct powervr_context producer = { .screen = screen };
+   struct pvr_drm_bo map_bo = { 0 };
+   struct powervr_resource map_res = {
+      .bo = &map_bo,
+      .vma = (struct pvr_drm_vma *)&map_bo,
+   };
+   ctx.pending_waits[0] = powervr_fence_create(&producer, false);
+   CHECK(ctx.pending_waits[0]);
+   ctx.num_pending_waits = 1;
+   accept_mock_batch(&ctx);
+   CHECK(!ctx.num_pending_waits);
+   wait_ret = -ETIME;
+   CHECK(!powervr_context_orphan_buffer(&ctx, &map_res));
+   CHECK(!powervr_context_sync_bo(&ctx, &map_bo, true, true,
+                                  POWERVR_WAIT_MAP_WRITE));
+   wait_ret = 0;
+   CHECK(powervr_context_sync_bo(&ctx, &map_bo, true, true,
+                                 POWERVR_WAIT_MAP_WRITE));
+   CHECK(list_is_empty(&ctx.submitted));
+
    CHECK(powervr_context_wait_idle(&ctx, POWERVR_WAIT_IDLE));
    screen->base.fence_reference(&screen->base, &ctx.last_submit, NULL);
    powervr_timeline_unref(ctx.timeline);

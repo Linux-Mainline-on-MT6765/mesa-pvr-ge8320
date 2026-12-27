@@ -330,6 +330,7 @@ powervr_context_accept(struct powervr_context *ctx, struct powervr_batch *batch)
 {
    struct pipe_screen *pscreen = ctx->base.screen;
    pscreen->fence_reference(pscreen, &ctx->last_submit, batch->fence);
+   batch->has_server_wait = ctx->num_pending_waits != 0;
    list_addtail(&batch->link, &ctx->submitted);
 
    for (unsigned i = 0; i < ctx->num_pending_waits; i++)
@@ -464,7 +465,8 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
    struct powervr_batch *last = NULL;
 
    list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link) {
-      if (powervr_batch_accesses_bo(batch, bo, cpu_write))
+      /* A server wait covers the producer's BOs, not just this batch's. */
+      if (batch->has_server_wait || powervr_batch_accesses_bo(batch, bo, cpu_write))
          last = batch;
    }
 
@@ -507,6 +509,8 @@ bool powervr_context_orphan_buffer(struct powervr_context *ctx,
    }
 
    list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link) {
+      if (batch->has_server_wait)
+         return false;
       if (powervr_batch_accesses_bo(batch, res->bo, true))
          last = batch;
    }
