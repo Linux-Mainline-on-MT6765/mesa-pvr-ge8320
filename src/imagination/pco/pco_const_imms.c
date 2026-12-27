@@ -103,11 +103,14 @@ static const struct const_reg_def const_reg_defs[] = {
    { 0x40000000, 65, false, false }, /* */
    { 0x4019999a, 159, false, false }, /* */
    { 0x402df854, 89, false, false }, /* */
+   { 0x40400000, 95, true, false }, /* 3f */
    { 0x40490fdb, 95, false, false }, /* */
    { 0x40549a78, 154, false, false }, /* */
    { 0x40800000, 66, false, false }, /* */
+   { 0x40c00000, 131, true, false }, /* 6f */
    { 0x40c90fdb, 131, false, false }, /* */
    { 0x41000000, 67, false, false }, /* */
+   { 0x41400000, 132, true, false }, /* 12f */
    { 0x41490fdb, 132, false, false }, /* */
    { 0x414eb852, 137, false, false }, /* */
    { 0x41800000, 68, false, false }, /* */
@@ -124,6 +127,66 @@ static const struct const_reg_def const_reg_defs[] = {
    { 0x7f800000, 142, false, false }, /* */
    { 0x7fff7fff, 144, false, false }, /* */
    { 0x80000000, 141, false, false }, /* */
+   { 0xb7800000, 134, false, true }, /* -1.52588e-05f */
+   { 0xb8000000, 135, false, true }, /* -3.05176e-05f */
+   { 0xb8800000, 88, false, true }, /* -6.10352e-05f */
+   { 0xb9000000, 87, false, true }, /* -0.00012207f */
+   { 0xb9800000, 86, false, true }, /* -0.000244141f */
+   { 0xba000000, 85, false, true }, /* -0.000488281f */
+   { 0xba800000, 84, false, true }, /* -0.000976562f */
+   { 0xbb000000, 83, false, true }, /* -0.00195312f */
+   { 0xbb4d2e1c, 136, false, true }, /* -0.0031308f */
+   { 0xbb800000, 82, false, true }, /* -0.00390625f */
+   { 0xbc000000, 81, false, true }, /* -0.0078125f */
+   { 0xbc800000, 80, false, true }, /* -0.015625f */
+   { 0xbd000000, 79, false, true }, /* -0.03125f */
+   { 0xbd25aee6, 156, false, true }, /* -0.04045f */
+   { 0xbd6147ae, 140, false, true }, /* -0.055f */
+   { 0xbd800000, 78, false, true }, /* -0.0625f */
+   { 0xbd9e8391, 157, false, true }, /* -0.0773994f */
+   { 0xbe000000, 77, false, true }, /* -0.125f */
+   { 0xbe2aaaab, 153, false, true }, /* -0.166667f */
+   { 0xbe800000, 76, false, true }, /* -0.25f */
+   { 0xbe9a209b, 145, false, true }, /* -0.30103f */
+   { 0xbea2f983, 128, false, true }, /* -0.31831f */
+   { 0xbeaaaaab, 152, false, true }, /* -0.333333f */
+   { 0xbebc5ab2, 90, false, true }, /* -0.367879f */
+   { 0xbed55555, 138, false, true }, /* -0.416667f */
+   { 0xbf000000, 75, false, true }, /* -0.5f */
+   { 0xbf22f983, 129, false, true }, /* -0.63662f */
+   { 0xbf317218, 146, false, true }, /* -0.693147f */
+   { 0xbf3504f3, 92, false, true }, /* -0.707107f */
+   { 0xbf490fdb, 93, false, true }, /* -0.785398f */
+   { 0xbf72a76f, 158, false, true }, /* -0.947867f */
+   { 0xbf800000, 64, false, true }, /* -1f */
+   { 0xbf860a92, 151, false, true }, /* -1.0472f */
+   { 0xbf870a3d, 139, false, true }, /* -1.055f */
+   { 0xbfa2f983, 130, false, true }, /* -1.27324f */
+   { 0xbfb504f3, 91, false, true }, /* -1.41421f */
+   { 0xbfb8aa3b, 155, false, true }, /* -1.4427f */
+   { 0xbfc90fdb, 94, false, true }, /* -1.5708f */
+   { 0xc0000000, 65, false, true }, /* -2f */
+   { 0xc019999a, 159, false, true }, /* -2.4f */
+   { 0xc02df854, 89, false, true }, /* -2.71828f */
+   { 0xc0490fdb, 95, false, true }, /* -3.14159f */
+   { 0xc0549a78, 154, false, true }, /* -3.32193f */
+   { 0xc0800000, 66, false, true }, /* -4f */
+   { 0xc0c90fdb, 131, false, true }, /* -6.28319f */
+   { 0xc1000000, 67, false, true }, /* -8f */
+   { 0xc1490fdb, 132, false, true }, /* -12.5664f */
+   { 0xc14eb852, 137, false, true }, /* -12.92f */
+   { 0xc1800000, 68, false, true }, /* -16f */
+   { 0xc1c90fdb, 133, false, true }, /* -25.1327f */
+   { 0xc2000000, 69, false, true }, /* -32f */
+   { 0xc2800000, 70, false, true }, /* -64f */
+   { 0xc3000000, 71, false, true }, /* -128f */
+   { 0xc3800000, 72, false, true }, /* -256f */
+   { 0xc4000000, 73, false, true }, /* -512f */
+   { 0xc4800000, 74, false, true }, /* -1024f */
+   { 0xcb000000, 149, false, true }, /* -8.38861e+06f */
+   { 0xcb800000, 150, false, true }, /* -1.67772e+07f */
+   { 0xff7fffff, 148, false, true }, /* -3.40282e+38f */
+   { 0xff800000, 142, false, true }, /* -inff */
    { 0xffffffff, 143, false, false }, /* */
 };
 
