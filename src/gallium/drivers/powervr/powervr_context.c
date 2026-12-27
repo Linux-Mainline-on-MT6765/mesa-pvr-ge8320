@@ -142,6 +142,7 @@ powervr_context_drain_pending_waits(struct powervr_context *ctx)
       pscreen->fence_reference(pscreen, &ctx->pending_waits[0], NULL);
       memmove(&ctx->pending_waits[0], &ctx->pending_waits[1],
               (ctx->num_pending_waits - 1) * sizeof(ctx->pending_waits[0]));
+      ctx->pending_waits[ctx->num_pending_waits - 1] = NULL;
       ctx->num_pending_waits--;
    }
 
