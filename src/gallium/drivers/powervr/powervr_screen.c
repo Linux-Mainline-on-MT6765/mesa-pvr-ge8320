@@ -364,11 +364,15 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_varyings = 16;
    caps->max_texture_cube_levels = 13;
    caps->max_texture_3d_levels = 12;
-   /* TEXSTATE can describe more layers, but the array cap also covers
-    * renderable depth/stencil. Qualify twiddled ZLS on small nonzero mips
-    * and high slices before advertising the ES 3.0 minimum of 256.
+   /* TEXSTATE can describe up to 2048 layers, but PCO's software array
+    * indexing and the ZLS stride are 32-bit byte offsets. The layout rejects
+    * arrays whose layer stride or total span does not fit, so advertise the
+    * ES 3.0 minimum of 256 layers.
     */
-   caps->max_texture_array_layers = 64;
+   caps->max_texture_array_layers = 256;
+
+   /* The sampler DADJUST field covers [-15.996, 16.0]. */
+   caps->max_texture_lod_bias = 16.0f;
 
    /* PIPE_TEXTURE_RECT is unsupported. */
    caps->npot_textures = true;

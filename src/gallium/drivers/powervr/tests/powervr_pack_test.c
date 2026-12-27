@@ -22,6 +22,7 @@
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
+#include "hwdef/rogue_hw_utils.h"
 #define __pvr_address_type pvr_dev_addr_t
 #define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
 #define __pvr_make_address(addr_u64) PVR_DEV_ADDR(addr_u64)
@@ -1315,9 +1316,92 @@ test_large_array(const struct pvr_device_info *info)
 }
 
 static void
+test_large_array_zls(const struct pvr_device_info *info)
+{
+   struct powervr_resource res = {
+      .base = {
+         .target = PIPE_TEXTURE_2D_ARRAY,
+         .format = PIPE_FORMAT_Z24_UNORM_S8_UINT,
+         .width0 = 64, .height0 = 64, .depth0 = 1,
+         .array_size = 256, .last_level = 6,
+      },
+      .dev_addr = PVR_DEV_ADDR(UINT64_C(0x100000000)),
+   };
+   CHECK(powervr_layout_init(&res.layout, res.base.format, 64, 64, 1, 256, 6,
+                             true, 4096, 1));
+   CHECK(powervr_layout_array_offsets_fit(&res.layout));
+   CHECK(res.layout.layer_stride <= UINT32_MAX);
+   CHECK(res.layout.total_size - 1 <= UINT32_MAX);
+   CHECK_EQ(res.layout.levels, 7);
+   CHECK_EQ(res.layout.level[0].width, 64);
+   CHECK_EQ(res.layout.level[2].width, 16);
+   CHECK_EQ(res.layout.level[6].width, 1);
+   CHECK_EQ(res.layout.level[6].offset,
+            res.layout.level[5].offset + (uint64_t)2 * 2 * 4);
+   CHECK_EQ(res.layout.layer_stride,
+            align64(res.layout.level[6].offset + 4, 4096));
+
+   /* Layer 255 at the smallest mip level. */
+   struct pipe_sampler_view templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY, .format = res.base.format,
+      .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      .u.tex = { .first_level = 6, .last_level = 6,
+                 .first_layer = 255, .last_layer = 255 },
+   };
+   struct powervr_sampler_view view = { 0 };
+   CHECK(powervr_pack_image_view(&view, &res.base, &templ, info));
+   struct ROGUE_TEXSTATE_IMAGE_WORD1 w;
+   uint32_t words[2];
+   memcpy(words, &view.words[1], sizeof(words));
+   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(words, &w);
+   const uint64_t view_addr = res.dev_addr.addr +
+      255 * res.layout.layer_stride;
+   const uint64_t layer_addr = view_addr + res.layout.level[6].offset;
+   CHECK_EQ(w.texaddr.addr, view_addr);
+   CHECK_EQ(w.baselevel, 6);
+   CHECK_EQ(w.depth, 0);
+   CHECK_EQ(view.meta[PCO_IMAGE_META_LAYER_SIZE], res.layout.layer_stride);
+
+   /* ZLS stride and extent for the 1x1 mip level. */
+   uint32_t zls_tiles_x, zls_tiles_y;
+   rogue_get_isp_num_tiles_xy(info, 1, align(1u, 32u), align(1u, 32u),
+                              &zls_tiles_x, &zls_tiles_y);
+   struct powervr_frag_params params = {
+      .pixel_event_data_dwords = pixel_event_data_dwords(),
+      .zls = {
+         .present = true, .has_depth = true, .has_stencil = true,
+         .x_extent = zls_tiles_x - 1, .y_extent = zls_tiles_y - 1,
+         .zload_addr = PVR_DEV_ADDR(layer_addr),
+         .sload_addr = PVR_DEV_ADDR(layer_addr),
+         .zls_stride = (uint32_t)res.layout.layer_stride,
+         .sls_stride = (uint32_t)res.layout.layer_stride,
+      },
+   };
+   powervr_zls_plan(&params.zls, true);
+   alignas(8) uint8_t stream[POWERVR_FRAG_STREAM_SIZE];
+   CHECK_EQ(powervr_vdm_pack_frag_stream(stream, &params, info), sizeof(stream));
+   struct ROGUE_CR_ISP_ZLSCTL ctl;
+   ROGUE_CR_ISP_ZLSCTL_unpack(stream + 32, &ctl);
+   CHECK_EQ(ctl.zlsextent_x_z, zls_tiles_x - 1);
+   CHECK_EQ(ctl.zlsextent_y_z, zls_tiles_y - 1);
+   uint32_t zls_stride, sls_stride;
+   memcpy(&zls_stride, stream + 368, 4);
+   memcpy(&sls_stride, stream + 372, 4);
+   CHECK_EQ(zls_stride, (uint32_t)res.layout.layer_stride);
+   CHECK_EQ(sls_stride, (uint32_t)res.layout.layer_stride);
+
+   /* A 256-layer 4096x4096 depth array exceeds the 32-bit span. */
+   CHECK(powervr_layout_init(&res.layout, res.base.format, 4096, 4096, 1,
+                             256, 0, true, 4096, 1));
+   CHECK(!powervr_layout_array_offsets_fit(&res.layout));
+}
+
+static void
 test_image_records(const struct pvr_device_info *info)
 {
    test_large_array(info);
+   test_large_array_zls(info);
    struct powervr_resource res = {
       .base = {
          .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
@@ -1548,6 +1632,17 @@ test_sampler_lod(void)
    powervr_pack_sampler(&sampler, &state);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.maxlod, 3 * 64);
+
+   /* The advertised max_texture_lod_bias is the DADJUST range. */
+   state.lod_bias = 16.0f;
+   powervr_pack_sampler(&sampler, &state);
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
+   CHECK_EQ(word.dadjust, ROGUE_TEXSTATE_DADJUST_MAX_UINT);
+
+   state.lod_bias = -16.0f;
+   powervr_pack_sampler(&sampler, &state);
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
+   CHECK_EQ(word.dadjust, ROGUE_TEXSTATE_DADJUST_MIN_UINT);
 }
 
 /* The X8 RGBX/BGRX/XRGB/XBGR scanout formats have no shared-table entry, so
