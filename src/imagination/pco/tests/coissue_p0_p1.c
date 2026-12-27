@@ -403,10 +403,11 @@ static void test_skip_next(pco_ctx *ctx)
 
 static void test_banked_bypass(pco_ctx *ctx)
 {
-   enum { PAIR, OFF, INTERNAL, RAW, UPPER_C, UPPER_COEFF };
+   enum { PAIR, OFF, INTERNAL, RAW, UPPER_C, UPPER_COEFF, NEITHER_P1 };
    static const char *const names[] = {
       "banked MBYP", "banked MBYP disabled", "internal MBYP", "MBYP RAW",
-      "upper C bank overflow", "upper C coefficient port",
+      "upper C bank overflow (swapped)", "upper C coefficient port (swapped)",
+      "neither fits P1",
    };
    for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
       test_case = names[i];
@@ -419,20 +420,27 @@ static void test_banked_bypass(pco_ctx *ctx)
       pco_instr *mad, *move;
       if (i == UPPER_C || i == UPPER_COEFF) {
          /* Both addends are legal at S2, but SH exceeds the bank bits
-          * at S5 and COEFF has no S5 port even though its bank fits. */
+          * at S5 and COEFF has no S5 port even though its bank fits.
+          * Swapping places mad in P0 and move in P1. */
          pco_ref addend = i == UPPER_C ? src : pco_ref_hwreg(0, PCO_REG_CLASS_COEFF);
          move = pco_mbyp(&b, temp(10), move_src);
          mad = pco_fmad(&b, temp(4), src, temp(1), addend);
+      } else if (i == NEITHER_P1) {
+         /* Both instructions require S2 for their addend, so neither fits P1. */
+         move = pco_fmad(&b, temp(10), temp(5), temp(6), src);
+         mad = pco_fmad(&b, temp(4), temp(7), temp(8), pco_ref_hwreg(0, PCO_REG_CLASS_COEFF));
       } else {
          mad = pco_fmad(&b, temp(4), src, temp(1), temp(2));
          move = pco_mbyp(&b, temp(10), move_src);
       }
       finish_pair(&b);
       CHECK(pco_group_instrs(shader));
-      CHECK((mad->parent_igrp == move->parent_igrp) == (i == PAIR));
-      if (i == PAIR) {
+      const bool expect_pair = (i == PAIR || i == UPPER_C || i == UPPER_COEFF);
+      CHECK((mad->parent_igrp == move->parent_igrp) == expect_pair);
+      if (expect_pair) {
          pco_igrp *group = mad->parent_igrp;
          CHECK(group->hdr.oporg == PCO_OPORG_P0_P1);
+         CHECK(mad->phase == PCO_OP_PHASE_0);
          CHECK(move->phase == PCO_OP_PHASE_1 && move->src[0].neg);
          CHECK(pco_ref_get_io(move->src[0]) == PCO_IO_S3);
          CHECK(group->srcs.s[3].reg_class == PCO_REG_CLASS_SHARED);

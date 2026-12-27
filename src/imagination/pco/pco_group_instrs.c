@@ -199,10 +199,11 @@ static bool is_coissue_reg(pco_ref ref, unsigned num_temps, unsigned slot,
    case PCO_REG_CLASS_SHARED:
    case PCO_REG_CLASS_VTXIN:
    case PCO_REG_CLASS_COEFF:
-      /* Fit the widest records of either half. B and C have at most
-       * two bank bits and eight index bits in the upper half. */
+      /* P0 supports 3-bit banks and 11-bit indices on S0 and S2; S1 (and
+       * upper-half S4/S5 checked in coissue_p1_ports()) are limited to 2-bit
+       * banks and 8-bit indices. */
       return allow_banks &&
-             (slot == 0 || (pco_map_reg_bank_bits(ref) <= 2 && ref.val < 256));
+             (slot != 1 || (pco_map_reg_bank_bits(ref) <= 2 && ref.val < 256));
    default:
       return false;
    }
@@ -250,10 +251,16 @@ static bool is_coissue_alu_candidate(const pco_instr *instr,
 static bool coissue_p1_ports(const pco_instr *instr)
 {
    /* Encodable bank/index bits are not an actual port grant. In particular
-    * COEFF can use S2 for a singleton FMAD addend, but it cannot use S5. */
-   for (unsigned j = 0; j < instr->num_srcs; ++j)
-      if (!ref_src_map_valid(instr->src[j], PCO_IO_S3 + j, NULL))
+    * COEFF can use S2 for a singleton FMAD addend, but it cannot use S5.
+    * Upper-half S4 and S5 also have at most 2 bank bits and 8 index bits. */
+   for (unsigned j = 0; j < instr->num_srcs; ++j) {
+      pco_ref src = instr->src[j];
+      if (!ref_src_map_valid(src, PCO_IO_S3 + j, NULL))
          return false;
+      if (j != 0 && src.reg_class != PCO_REG_CLASS_TEMP &&
+          (pco_map_reg_bank_bits(src) > 2 || src.val >= 256))
+         return false;
+   }
    return true;
 }
 
@@ -274,10 +281,34 @@ static bool coissue_independent(const pco_instr *a, const pco_instr *b)
           !coissue_reads_temp(a, b->dest[0].val);
 }
 
+/* Try pairing two ALU candidates in either order when only one fits P1. */
+static bool pair_coissue_order(pco_instr *a, pco_instr *b,
+                               pco_instr **p0, pco_instr **p1)
+{
+   if (!coissue_independent(a, b))
+      return false;
+
+   if (coissue_p1_ports(b)) {
+      *p0 = a;
+      *p1 = b;
+      return true;
+   }
+
+   if (coissue_p1_ports(a)) {
+      *p0 = b;
+      *p1 = a;
+      return true;
+   }
+
+   return false;
+}
+
 /* With no adjacent pair at the head, try A/C + B/D or A/D + B/C in a
  * four-instruction window. Require two pairs rather than moving an issue
  * merely to steal an adjacent pairing opportunity. Only the instruction
- * pulled into P1 moves: it must commute with every instruction it crosses.
+ * pulled into the first pair moves across intervening instructions, so it
+ * must commute with every instruction it crosses. Within each formed pair,
+ * either instruction may take P0 if the other satisfies P1 port constraints.
  * Using the pair whitelist for the whole window excludes implicit state,
  * waits and side effects, as well as unencodable sources in either phase.
  */
@@ -295,20 +326,25 @@ static bool find_coissue_window(const struct list_head *pending,
    }
 
    pco_instr *a = window[0], *b = window[1], *c = window[2], *d = window[3];
-   /* Both successful permutations place C and D in P1. */
-   if (!coissue_p1_ports(c) || !coissue_p1_ports(d) ||
-       !coissue_independent(b, c) || !coissue_independent(b, d))
-      return false;
+   pco_instr *p0, *p1, *q0, *q1;
 
-   if (coissue_independent(a, c)) {
-      SWAP(window[1], window[2]);
+   if (coissue_independent(b, c) &&
+       pair_coissue_order(a, c, &p0, &p1) &&
+       pair_coissue_order(b, d, &q0, &q1)) {
+      window[0] = p0;
+      window[1] = p1;
+      window[2] = q0;
+      window[3] = q1;
       return true;
    }
 
-   if (coissue_independent(a, d) && coissue_independent(c, d)) {
-      window[1] = d;
-      window[2] = b;
-      window[3] = c;
+   if (coissue_independent(b, d) && coissue_independent(c, d) &&
+       pair_coissue_order(a, d, &p0, &p1) &&
+       pair_coissue_order(b, c, &q0, &q1)) {
+      window[0] = p0;
+      window[1] = p1;
+      window[2] = q0;
+      window[3] = q1;
       return true;
    }
 
@@ -410,10 +446,10 @@ bool pco_group_instrs(pco_shader *shader)
             const bool pair_candidates = func_temps && !skip_next_pending &&
                is_coissue_alu_candidate(instr, func_temps) &&
                is_coissue_alu_candidate(next, func_temps);
+            pco_instr *p0, *p1;
             pco_instr *window[4] = { instr, next };
-            if (pair_candidates && coissue_p1_ports(next) &&
-                coissue_independent(instr, next)) {
-               igrp = emit_coissue_pair(&b, instr, next, &offset_bytes);
+            if (pair_candidates && pair_coissue_order(instr, next, &p0, &p1)) {
+               igrp = emit_coissue_pair(&b, p0, p1, &offset_bytes);
             } else if (pair_candidates &&
                        find_coissue_window(&pending_instrs, window, func_temps)) {
                emit_coissue_pair(&b, window[0], window[1], &offset_bytes);
