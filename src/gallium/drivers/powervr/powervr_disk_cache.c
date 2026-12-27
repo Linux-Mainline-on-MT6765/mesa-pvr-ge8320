@@ -786,7 +786,8 @@ mark_registers(bool used[128], pco_range r, unsigned limit)
 }
 
 static bool
-graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_key *key)
+graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_key *key,
+               const struct pvr_device_info *dev)
 {
    const pco_vs_data *v = &a->data[0].vs;
    const pco_fs_data *f = &a->data[1].fs;
@@ -817,6 +818,8 @@ graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_ke
       enum pipe_format format = rt < PIPE_MAX_COLOR_BUFS ? key->fs_output_format[rt] : 0;
       REQUIRE(format < PIPE_FORMAT_COUNT && f->output_formats[i] == format);
       unsigned count = rt < PVR_MAX_COLOR_ATTACHMENTS ? powervr_pbe_accum_dwords(format) : 0;
+      if (count)
+         reg = align(reg, powervr_pbe_output_align(dev, count));
       REQUIRE(span(f->outputs[i], reg, count));
       reg += count;
    }
@@ -911,7 +914,7 @@ payload(struct wire *w, struct powervr_screen *screen,
       FIELD(a->fs_rt_mask);
       for (unsigned i = 0; i < VARYING_SLOT_MAX; i++)
          FIELD(a->fs_interp[i]);
-      REQUIRE(graphics_valid(a, k));
+      REQUIRE(graphics_valid(a, k, pvr_drm_info(screen->drm)));
    }
    return true;
 }

@@ -2392,7 +2392,7 @@ test_xfb_counts(void)
  * registers. Holes, on the other hand, consume no registers.
  */
 static void
-test_fb_color_plan(void)
+test_fb_color_plan(const struct pvr_device_info *info)
 {
    struct powervr_framebuffer_state fb = { .nr_atts = 8 };
    const struct {
@@ -2401,15 +2401,15 @@ test_fb_color_plan(void)
       unsigned reg, dwords;
    } cases[] = {
       { 1, PIPE_FORMAT_R8G8B8X8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1 },
-      { 3, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 1, 2 },
-      { 4, PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM, 3, 1 },
-      { 6, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8_UNORM, 4, 1 },
-      { 7, PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_R32G32B32A32_UINT, 5, 4 },
+      { 3, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 2, 2 },
+      { 4, PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM, 4, 1 },
+      { 6, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8_UNORM, 5, 1 },
+      { 7, PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_R32G32B32A32_UINT, 6, 4 },
    };
    for (unsigned j = 0; j < ARRAY_SIZE(cases); j++) {
       const unsigned i = cases[j].slot;
       fb.att[i].format = cases[j].format;
-      powervr_fb_add_color_slot(&fb, i);
+      powervr_fb_add_color_slot(&fb, i, info);
       CHECK_EQ(fb.color[i].format, cases[j].output);
       CHECK_EQ(fb.color[i].reg, cases[j].reg);
       CHECK_EQ(fb.color[i].clear_reg, cases[j].reg);
@@ -2417,7 +2417,7 @@ test_fb_color_plan(void)
    }
    CHECK_EQ(fb.color_mask, 0xda);
    CHECK_EQ(fb.nr_present, ARRAY_SIZE(cases));
-   CHECK_EQ(fb.color_dwords, 9);
+   CHECK_EQ(fb.color_dwords, 10);
 
    /* An unsupported accumulator consumes no PBE registers, but explicit
     * clear still reserves its minimum one-dword slot.
@@ -2425,8 +2425,8 @@ test_fb_color_plan(void)
    struct powervr_framebuffer_state zero = { .nr_atts = 2 };
    zero.att[0].format = PIPE_FORMAT_NONE;
    zero.att[1].format = PIPE_FORMAT_R8G8B8A8_UNORM;
-   powervr_fb_add_color_slot(&zero, 0);
-   powervr_fb_add_color_slot(&zero, 1);
+   powervr_fb_add_color_slot(&zero, 0, info);
+   powervr_fb_add_color_slot(&zero, 1, info);
    CHECK_EQ(zero.color[0].dwords, 1);
    CHECK_EQ(zero.color[1].reg, 0);
    CHECK_EQ(zero.color[1].clear_reg, 1);
@@ -3084,7 +3084,7 @@ int main(void)
    test_blit_integer_color();
    test_transfer_sync_flags();
    test_xfb_counts();
-   test_fb_color_plan();
+   test_fb_color_plan(&info);
    test_point_sampler();
    test_sampler_lod();
    test_x8_formats();

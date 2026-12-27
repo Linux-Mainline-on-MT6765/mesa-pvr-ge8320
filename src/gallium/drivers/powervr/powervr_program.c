@@ -535,12 +535,13 @@ powervr_setup_descriptors(pco_data *data,
 }
 
 static void
-powervr_setup_fs_outputs(pco_data *data)
+powervr_setup_fs_outputs(pco_data *data,
+                         const struct pvr_device_info *dev_info)
 {
    unsigned reg = 0;
 
-   /* Dense PIXOUT allocation in Gallium slot order, matching the dense PBE
-    * emit index used for the FRAG stream and the EOT program.
+   /* PIXOUT allocation in Gallium slot order, matching the PBE emit index
+    * used for the FRAG stream and the EOT program.
     */
    for (unsigned i = 0; i < PVR_MAX_COLOR_ATTACHMENTS; i++) {
       const enum pipe_format format =
@@ -550,6 +551,7 @@ powervr_setup_fs_outputs(pco_data *data)
       if (!dwords)
          continue;
 
+      reg = align(reg, powervr_pbe_output_align(dev_info, dwords));
       data->fs.outputs[FRAG_RESULT_DATA0 + i] = (pco_range){
          .start = reg,
          .count = dwords,
@@ -579,7 +581,8 @@ static void
 powervr_setup_fs_data(pco_data *data,
                       nir_shader *nir,
                       const struct powervr_variant_key *key,
-                      const struct powervr_lower_data *lower)
+                      const struct powervr_lower_data *lower,
+                      const struct pvr_device_info *dev_info)
 {
    if (data->common.uses.preamble) {
       data->common.preamble.start = data->common.shareds;
@@ -589,7 +592,7 @@ powervr_setup_fs_data(pco_data *data,
    powervr_setup_fs_sysvals(data, nir);
    powervr_setup_fs_varyings(data, nir);
    powervr_setup_descriptors(data, nir, key, MESA_SHADER_FRAGMENT, lower);
-   powervr_setup_fs_outputs(data);
+   powervr_setup_fs_outputs(data, dev_info);
 }
 
 static void
@@ -856,7 +859,8 @@ powervr_compile_artifact(struct powervr_screen *screen,
    if (vs_nir)
       powervr_setup_vs_data(&a->data[0], vs_nir, key, &lower[0]);
    if (fs_nir) {
-      powervr_setup_fs_data(&a->data[1], fs_nir, key, &lower[1]);
+      powervr_setup_fs_data(&a->data[1], fs_nir, key, &lower[1],
+                            pvr_drm_info(screen->drm));
       a->data[1].common.uses.side_effects = fs_nir->info.writes_memory;
    }
    if (cs_nir)

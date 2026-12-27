@@ -432,10 +432,14 @@ powervr_attachment_init(struct powervr_attachment *att,
 
 /* Build the prefixes in ascending Gallium slot order, excluding holes. */
 void
-powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i)
+powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i,
+                           const struct pvr_device_info *dev_info)
 {
    const enum pipe_format format = fb->att[i].format;
    const unsigned dwords = powervr_pbe_accum_dwords(format);
+   const unsigned reg_align = powervr_pbe_output_align(dev_info, dwords);
+   fb->color_dwords = align(fb->color_dwords, reg_align);
+   fb->clear_dwords = align(fb->clear_dwords, reg_align);
    fb->color[i] = (struct powervr_color_slot){
       .format = powervr_fs_output_format(format),
       .reg = fb->color_dwords,
@@ -471,7 +475,7 @@ powervr_framebuffer_state_create(struct powervr_context *ctx,
       if (!powervr_attachment_init(&state->att[i], &fb->cbufs[i]))
          goto err_free;
 
-      powervr_fb_add_color_slot(state, i);
+      powervr_fb_add_color_slot(state, i, pvr_drm_info(ctx->screen->drm));
    }
 
    if (fb->zsbuf.texture) {

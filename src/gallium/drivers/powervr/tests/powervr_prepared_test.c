@@ -963,7 +963,7 @@ test_sparse_full_clear(struct powervr_screen *screen)
       .nr_atts = 2,
       .att[1] = { .format = PIPE_FORMAT_R32G32_FLOAT },
    };
-   powervr_fb_add_color_slot(&fb, 1);
+   powervr_fb_add_color_slot(&fb, 1, &dev);
    struct powervr_batch batch = { .fb = &fb };
    struct powervr_context ctx = { .screen = screen, .fb = &fb, .recording = &batch };
    batch.ctx = &ctx;
@@ -1021,7 +1021,7 @@ test_color_resume(struct powervr_screen *screen)
             .pitch = 256, .width = 64, .height = 64,
             .phys_width = 64, .phys_height = 64, .twiddled = true,
          };
-         powervr_fb_add_color_slot(&fb, slot);
+         powervr_fb_add_color_slot(&fb, slot, &dev);
       }
       struct powervr_batch batch = { .ctx = &ctx, .fb = &fb, .rt = &rt,
                                      .vis_slot = UINT32_MAX };

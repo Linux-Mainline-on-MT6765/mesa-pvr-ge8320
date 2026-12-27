@@ -383,7 +383,7 @@ int main(int argc, char **argv)
    fb.att[0].format = new_format ? PIPE_FORMAT_B8G8R8A8_UNORM :
                       !strcmp(mode, "alias") ? PIPE_FORMAT_R8G8B8X8_UNORM :
                                               PIPE_FORMAT_R8G8B8A8_UNORM;
-   powervr_fb_add_color_slot(&fb, 0);
+   powervr_fb_add_color_slot(&fb, 0, &dev);
    struct powervr_blend_state blend = { 0 };
    blend.base.rt[0].colormask = changed ? 3 : 7;
    if (disabled_ops) {
