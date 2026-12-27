@@ -1953,7 +1953,7 @@ powervr_batch_submit(struct powervr_batch *batch)
        */
       frag.process_empty_tiles =
          !(area_bounded &&
-           debug_get_bool_option("POWERVR_SKIP_EMPTY_TILES", false));
+           debug_get_bool_option("POWERVR_SKIP_EMPTY_TILES", true));
    }
    if (pr_restore) {
       if (!powervr_batch_setup_background(batch, batch->rt_store_mask,
