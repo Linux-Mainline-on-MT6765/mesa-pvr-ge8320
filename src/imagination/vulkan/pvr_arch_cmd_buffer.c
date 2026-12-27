@@ -283,9 +283,7 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer,
           * bo_list and was just freed above, so force a fresh 12 B upload.
           */
          cmd_buffer->spill[s].info_bo = NULL;
-         cmd_buffer->spill[s].block_size = 0;
          cmd_buffer->scratch[s].info_bo = NULL;
-         cmd_buffer->scratch[s].block_size = 0;
       }
    }
 
@@ -5897,12 +5895,13 @@ pvr_cmd_buffer_get_spill_scratch_info(struct pvr_cmd_buffer *cmd_buffer,
                                       struct pvr_suballoc_bo **info_bo_out)
 {
    struct pvr_device *device = cmd_buffer->device;
-   const size_t total_size =
-      (size_t)block_size *
-      rogue_get_total_instance_count(&device->pdevice->dev_info);
    VkResult result;
 
-   if (!slot->bo || total_size > slot->total_size) {
+   /* Overlapping shaders must agree on each instance's byte range. */
+   if (!slot->bo || block_size > slot->block_size) {
+      const size_t total_size =
+         (size_t)block_size *
+         rogue_get_total_instance_count(&device->pdevice->dev_info);
       const uint32_t cache_line_size =
          pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
       struct pvr_bo *new_bo;
@@ -5926,17 +5925,16 @@ pvr_cmd_buffer_get_spill_scratch_info(struct pvr_cmd_buffer *cmd_buffer,
          list_add(&slot->bo->link, &cmd_buffer->retired_bos);
 
       slot->bo = new_bo;
-      slot->total_size = total_size;
-      slot->block_size = 0;
+      slot->block_size = block_size;
       slot->info_bo = NULL;
    }
 
-   if (!slot->info_bo || slot->block_size != block_size) {
+   if (!slot->info_bo) {
       const uint64_t dev_addr = slot->bo->vma->dev_addr.addr;
       uint32_t info[3] = {
          [0] = dev_addr & 0xffffffff,
          [1] = dev_addr >> 32,
-         [2] = block_size,
+         [2] = slot->block_size,
       };
       struct pvr_suballoc_bo *info_bo;
 
@@ -5947,7 +5945,6 @@ pvr_cmd_buffer_get_spill_scratch_info(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return result;
 
-      slot->block_size = block_size;
       slot->info_bo = info_bo;
    }
 

@@ -661,7 +661,6 @@ struct pvr_cmd_buffer_spill_scratch {
    struct pvr_bo *bo;
    struct pvr_suballoc_bo *info_bo;
    uint32_t block_size;
-   size_t total_size;
 };
 
 struct pvr_cmd_buffer {
