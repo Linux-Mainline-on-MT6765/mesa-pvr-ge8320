@@ -1851,6 +1851,10 @@ enum pco_f16sop_blend {
    PCO_F16SOP_BLEND_ALPHA, /** src * src.a + dst * (1 - src.a) */
    PCO_F16SOP_BLEND_PREMUL, /** src + dst * (1 - src.a) */
    PCO_F16SOP_BLEND_MULINV, /** dst * (1 - src) */
+
+   /* As above, but with different alpha equations. */
+   PCO_F16SOP_BLEND_ALPHA_PREMUL_A, /** ALPHA; a = src.a + dst.a * (1 - src.a) */
+   PCO_F16SOP_BLEND_MULINV_KEEP_A, /** MULINV; a = dst.a */
 };
 
 bool pco_nir_lower_blend_f16sop(nir_shader *shader,

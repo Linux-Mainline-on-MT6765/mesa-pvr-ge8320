@@ -307,6 +307,7 @@ static void test_lower_blend(void)
    const nir_lower_blend_channel alpha = CHAN(SRC_ALPHA, INV_SRC_ALPHA);
    const nir_lower_blend_channel premul = CHAN(ONE, INV_SRC_ALPHA);
    const nir_lower_blend_channel mulinv = CHAN(ZERO, INV_SRC_COLOR);
+   const nir_lower_blend_channel keep = CHAN(ZERO, ONE);
    const nir_lower_blend_channel add = CHAN(ONE, ONE);
 
    for (unsigned i = 0; i < ARRAY_SIZE(formats); ++i) {
@@ -315,12 +316,20 @@ static void test_lower_blend(void)
       CHECK(LOWER(alpha, alpha) == PCO_F16SOP_BLEND_ALPHA);
       CHECK(LOWER(premul, premul) == PCO_F16SOP_BLEND_PREMUL);
       CHECK(LOWER(mulinv, mulinv) == PCO_F16SOP_BLEND_MULINV);
-/* SEPARATE */
+      CHECK(LOWER(alpha, premul) == PCO_F16SOP_BLEND_ALPHA_PREMUL_A);
+      CHECK(LOWER(mulinv, keep) == PCO_F16SOP_BLEND_MULINV_KEEP_A);
+      CHECK(LOWER(alpha, keep) == PCO_F16SOP_BLEND_NONE);
       CHECK(LOWER(add, add) == PCO_F16SOP_BLEND_NONE);
       CHECK(LOWER(alpha, add) == PCO_F16SOP_BLEND_NONE);
       CHECK(LOWER(premul, alpha) == PCO_F16SOP_BLEND_NONE);
 #undef LOWER
+
+      /* A constant source alpha only matters if it's a blend factor. */
       CHECK(!lower_blend(blend_options(formats[i], alpha, alpha), true));
+      CHECK(!lower_blend(blend_options(formats[i], alpha, premul), true));
+      CHECK(!lower_blend(blend_options(formats[i], mulinv, mulinv), true));
+      CHECK(lower_blend(blend_options(formats[i], mulinv, keep), true) ==
+            PCO_F16SOP_BLEND_MULINV_KEEP_A);
    }
 
    test_case = "unsupported blending";
@@ -374,7 +383,10 @@ static void test_pack_unpack(void)
    test_case = NULL;
 }
 
-/* The words of each kind of blending are the ones which ran on a GE8320. */
+/* The words of each kind of blending are the ones which ran on a GE8320, except
+ * the last one of "alpha, premul a": its first half comes from "alpha", and the
+ * other one is the second half of another word which ran too.
+ */
 static void test_blend_words(pco_ctx *ctx)
 {
    static const struct {
@@ -395,7 +407,14 @@ static void test_blend_words(pco_ctx *ctx)
         PCO_F16SOP_BLEND_MULINV,
         { "8472430f46f0a8b94000cf995900" },
         { 4, 0, 1, 3, 2, -1 } },
-/* SEPARATE_WORDS */
+      { "alpha, premul a",
+        PCO_F16SOP_BLEND_ALPHA_PREMUL_A,
+        { "84777745c0fa283940000d", "847797edc0fa4a7b400007" },
+        { 4, 0, 1, 2, 3, -1 } },
+      { "mulinv, keep a",
+        PCO_F16SOP_BLEND_MULINV_KEEP_A,
+        { "8472430f46f0a8b94000cf995900" },
+        { 4, 0, 1, -1, 2, -1 } },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {

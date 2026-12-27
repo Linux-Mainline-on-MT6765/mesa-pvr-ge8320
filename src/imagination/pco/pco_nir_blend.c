@@ -91,6 +91,22 @@ static enum pco_f16sop_blend f16sop_blend(const nir_lower_blend_rt *rt)
       return PCO_F16SOP_BLEND_MULINV;
    }
 
+   if (blend_channel_is(&rt->rgb,
+                        PIPE_BLENDFACTOR_SRC_ALPHA,
+                        PIPE_BLENDFACTOR_INV_SRC_ALPHA) &&
+       blend_channel_is(&alpha,
+                        PIPE_BLENDFACTOR_ONE,
+                        PIPE_BLENDFACTOR_INV_SRC_ALPHA)) {
+      return PCO_F16SOP_BLEND_ALPHA_PREMUL_A;
+   }
+
+   if (blend_channel_is(&rt->rgb,
+                        PIPE_BLENDFACTOR_ZERO,
+                        PIPE_BLENDFACTOR_INV_SRC_COLOR) &&
+       blend_channel_is(&alpha, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ONE)) {
+      return PCO_F16SOP_BLEND_MULINV_KEEP_A;
+   }
+
    return PCO_F16SOP_BLEND_NONE;
 }
 
@@ -110,23 +126,41 @@ static enum pco_f16sop_blend *store_blend(const nir_intrinsic_instr *store,
    return &state->blends[sem.location - FRAG_RESULT_DATA0];
 }
 
+/** Returns the source components which the destination is multiplied by. */
+static nir_component_mask_t factor_comps(enum pco_f16sop_blend blend)
+{
+   switch (blend) {
+   case PCO_F16SOP_BLEND_MULINV:
+      return BITFIELD_MASK(4);
+   case PCO_F16SOP_BLEND_MULINV_KEEP_A:
+      return BITFIELD_MASK(3);
+   default:
+      return BITFIELD_BIT(3);
+   }
+}
+
 /**
- * \brief Rejects render targets which have a constant source alpha.
+ * \brief Rejects render targets which have constant blend factors.
  *
  * The regular lowering ends up being simpler for these, and often doesn't even
  * need to read the destination (e.g. when alpha is one).
  */
-static bool reject_const_alpha(UNUSED nir_builder *b,
-                               nir_intrinsic_instr *store,
-                               void *cb_data)
+static bool reject_const_factors(UNUSED nir_builder *b,
+                                 nir_intrinsic_instr *store,
+                                 void *cb_data)
 {
    enum pco_f16sop_blend *blend = store_blend(store, cb_data);
    if (!blend || *blend == PCO_F16SOP_BLEND_NONE)
       return false;
 
-   if (nir_src_num_components(store->src[0]) < 4 ||
-       nir_scalar_is_const(nir_scalar_resolved(store->src[0].ssa, 3))) {
+   if (nir_src_num_components(store->src[0]) < 4) {
       *blend = PCO_F16SOP_BLEND_NONE;
+      return false;
+   }
+
+   u_foreach_bit (c, factor_comps(*blend)) {
+      if (nir_scalar_is_const(nir_scalar_resolved(store->src[0].ssa, c)))
+         *blend = PCO_F16SOP_BLEND_NONE;
    }
 
    return false;
@@ -151,6 +185,9 @@ lower_blend_store(nir_builder *b, nir_intrinsic_instr *store, void *cb_data)
     * and the API requires the clamp anyway.
     */
    nir_def *src = nir_fsat(b, store->src[0].ssa);
+   nir_def *src_a = *blend == PCO_F16SOP_BLEND_MULINV_KEEP_A
+                       ? nir_imm_float(b, 0.0f)
+                       : nir_channel(b, src, 3);
 
    b->shader->info.outputs_read |= BITFIELD64_BIT(sem.location);
    b->shader->info.fs.uses_fbfetch_output = true;
@@ -170,7 +207,7 @@ lower_blend_store(nir_builder *b, nir_intrinsic_instr *store, void *cb_data)
                             nir_channel(b, src, 0),
                             nir_channel(b, src, 1),
                             nir_channel(b, src, 2),
-                            nir_channel(b, src, 3),
+                            src_a,
                             nir_pack_pco(b, dst, .format = F16SOP_FORMAT)),
                    .format = F16SOP_FORMAT,
                    .flags = *blend);
@@ -204,7 +241,7 @@ bool pco_nir_lower_blend_f16sop(nir_shader *shader,
       state.blends[rt] = f16sop_blend(&opts->rt[rt]);
 
    nir_shader_intrinsics_pass(shader,
-                              reject_const_alpha,
+                              reject_const_factors,
                               nir_metadata_all,
                               &state);
 

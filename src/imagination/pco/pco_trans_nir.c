@@ -2684,8 +2684,12 @@ static pco_instr *trans_f16sop_blend(trans_ctx *tctx,
 
    const uint32_t coef_mask = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_H;
 
-   switch ((enum pco_f16sop_blend)nir_intrinsic_flags(intr)) {
-   case PCO_F16SOP_BLEND_ALPHA: {
+   const enum pco_f16sop_blend blend = nir_intrinsic_flags(intr);
+   switch (blend) {
+   case PCO_F16SOP_BLEND_ALPHA:
+   case PCO_F16SOP_BLEND_ALPHA_PREMUL_A: {
+      /* Whether to multiply src.a by itself, or by one (as 1 - 0). */
+      const bool premul_a = blend == PCO_F16SOP_BLEND_ALPHA_PREMUL_A;
       const uint32_t clamp =
          PCO_SOP_B | PCO_SOP_D | PCO_SOP_E | PCO_SOP_F | PCO_SOP_G;
 
@@ -2716,8 +2720,11 @@ static pco_instr *trans_f16sop_blend(trans_ctx *tctx,
                            a,
                            pco_zero,
                            .sop_args = PCO_SOP_SELS(S0_U8_2, S3, S0_U8_3, S4),
-                           .sop_coefs = PCO_SOP_SELS(S4, S4, S4, S4),
-                           .sop_oneminus = PCO_SOP_E | PCO_SOP_G,
+                           .sop_coefs = premul_a
+                                           ? PCO_SOP_SELS(S4, S4, S4, ZERO)
+                                           : PCO_SOP_SELS(S4, S4, S4, S4),
+                           .sop_oneminus = PCO_SOP_E | PCO_SOP_G |
+                                           (premul_a ? PCO_SOP_H : 0),
                            .sop_clamp = clamp,
                            .sop_out = PCO_SOP_OUT_U8(2, 3));
    }
@@ -2739,13 +2746,14 @@ static pco_instr *trans_f16sop_blend(trans_ctx *tctx,
          .sop_clamp = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_X);
 
    case PCO_F16SOP_BLEND_MULINV:
+   case PCO_F16SOP_BLEND_MULINV_KEEP_A:
       return pco_f16sop_u8mad(
          &tctx->b,
          dest,
          dst,
          r,
          g,
-         a,
+         blend == PCO_F16SOP_BLEND_MULINV_KEEP_A ? pco_zero : a,
          b,
          pco_zero,
          .sop_args = PCO_SOP_SELS(S0_U8_0, S0_U8_2, S0_U8_1, S0_U8_3),
