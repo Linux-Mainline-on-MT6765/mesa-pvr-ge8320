@@ -454,6 +454,58 @@ test_fragment_feedback(const struct pvr_device_info *info)
 }
 
 static void
+test_internal_discard_feedback(const struct pvr_device_info *info)
+{
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                   pco_nir_options(),
+                                                   "internal discard");
+   b.shader->info.internal = true;
+   nir_def *front = nir_load_front_face(&b, 1);
+   nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_vec4_type(), "color");
+   color->data.location = FRAG_RESULT_DATA0;
+   nir_discard_if(&b, front);
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_store_var(&b, color, nir_vec4(&b, one, one, one, one), 0xf);
+
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   const struct powervr_variant_key key = {
+      .fs_output_format = { PIPE_FORMAT_R8G8B8A8_UNORM },
+   };
+   data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
+   powervr_blend_options(&data.fs, &key);
+   const struct pco_lower_nir_opts opts = {
+      .is_vulkan = false,
+      .fs_1x_no_a2c = true,
+      .lower_resources = use_gallium_abi,
+   };
+   pco_preprocess_nir(pco, b.shader, &data);
+   CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
+   CHECK(pco_postprocess_nir(pco, b.shader, &data));
+
+   unsigned feedback = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_isp_feedback_pco) {
+            CHECK(!nir_src_is_undef(intr->src[0]));
+            feedback++;
+         }
+      }
+   }
+   CHECK_EQ(feedback, 1);
+   CHECK(data.fs.uses.discard);
+   CHECK_EQ(powervr_ppp_fs_passtype(&data.fs), ROGUE_TA_PASSTYPE_PUNCH_THROUGH);
+   ralloc_free(b.shader);
+   ralloc_free(pco);
+}
+
+static void
 test_pixel_merge(void)
 {
    const struct powervr_framebuffer_state fb = {
@@ -3061,6 +3113,7 @@ int main(void)
    test_clear_color();
    test_integer_clear_shader(&info);
    test_fragment_feedback(&info);
+   test_internal_discard_feedback(&info);
    test_pixel_merge();
    test_ppp_depth_feedback();
    test_ppp_depth_bias();

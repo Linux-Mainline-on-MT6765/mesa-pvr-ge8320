@@ -1261,8 +1261,10 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       /* Without a coverage change, the ISP tag already carries the
        * raster coverage. Keep the shader's own helper/derivative handling;
        * only the synthetic sample check and ISP feedback are unnecessary.
+       * Internal shaders still need ISP feedback when they discard, e.g. a
+       * fixed-function fragment shader with alpha test lowered into it.
        */
-      const bool isp_feedback = !internal &&
+      const bool isp_feedback = (!internal || data->fs.uses.demote) &&
          !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs, opts->is_vulkan));
       if (isp_feedback)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, static_1x);
