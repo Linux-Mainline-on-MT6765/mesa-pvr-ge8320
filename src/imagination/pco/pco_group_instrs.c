@@ -692,7 +692,7 @@ bool pco_group_instrs(pco_shader *shader)
 
             const bool alu_head = func_temps && !skip_next_pending &&
                is_coissue_alu_candidate(instr, func_temps);
-            const bool pair_candidates = alu_head &&
+            const bool pair_candidates = alu_head && next &&
                is_coissue_alu_candidate(next, func_temps);
             pco_instr *third =
                next && next->link.next != &pending_instrs
