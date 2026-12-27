@@ -384,6 +384,16 @@ powervr_init_caps(struct powervr_screen *screen)
     */
    caps->max_texture_gather_components = 4;
 
+   /* The TPU border palette has 58 custom entries besides the six built-ins.
+    * Ask the state tracker to pass the sampled format with the border colour
+    * so the shared packer can swizzle and sRGB-encode each entry, and drop
+    * cached custom-border samplers when they are replaced so entries return
+    * to the palette.
+    */
+   caps->texture_border_color_quirk =
+      PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_FREEDRENO;
+   caps->disable_custom_border_color_caching = true;
+
    /* The PPP delivers fragment coordinates with an upper-left origin and
     * half-integer pixel centers.
     */

@@ -924,7 +924,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       uint32_t *constants;
       void *map;
 
-      powervr_pack_sampler(&sampler, &templ);
+      powervr_pack_sampler(&sampler, &templ, dev_info);
 
       load_mask &= fb->color_mask;
       const unsigned count = util_bitcount(load_mask);

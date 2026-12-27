@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/macros.h"
@@ -20,6 +21,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "frontend/winsys_handle.h"
 
+#include "common/pvr_border.h"
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
 #include "hwdef/rogue_hw_utils.h"
@@ -1603,7 +1605,7 @@ test_point_sampler(void)
 }
 
 static void
-test_sampler_lod(void)
+test_sampler_lod(const struct pvr_device_info *info)
 {
    struct powervr_sampler_state sampler = { 0 };
    struct ROGUE_TEXSTATE_SAMPLER_WORD0 word;
@@ -1614,7 +1616,7 @@ test_sampler_lod(void)
       .max_lod = 3.0f,
    };
 
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.minfilter, ROGUE_TEXSTATE_FILTER_LINEAR);
    CHECK_EQ(word.magfilter, ROGUE_TEXSTATE_FILTER_POINT);
@@ -1623,26 +1625,104 @@ test_sampler_lod(void)
    CHECK_EQ(word.maxlod, 16); /* 0.25 in 4.6 fixed point. */
 
    state.max_lod = 0.0f;
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.maxlod, 0);
 
    state.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
    state.max_lod = 3.0f;
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.maxlod, 3 * 64);
 
    /* The advertised max_texture_lod_bias is the DADJUST range. */
    state.lod_bias = 16.0f;
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.dadjust, ROGUE_TEXSTATE_DADJUST_MAX_UINT);
 
    state.lod_bias = -16.0f;
-   powervr_pack_sampler(&sampler, &state);
+   powervr_pack_sampler(&sampler, &state, info);
    ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
    CHECK_EQ(word.dadjust, ROGUE_TEXSTATE_DADJUST_MIN_UINT);
+}
+
+static void
+test_border_table(const struct pvr_device_info *info)
+{
+   struct powervr_job_ctx job = { 0 };
+   uint8_t *map = calloc(1, POWERVR_BORDER_TABLE_SIZE);
+   CHECK(map != NULL);
+   if (!map)
+      return;
+   job.border.map = map;
+
+   powervr_border_table_init(&job, info);
+
+   union pipe_color_union builtin = { .f = { 0.0f, 0.0f, 0.0f, 0.0f } };
+   CHECK_EQ(powervr_border_table_get(&job, &builtin, false,
+                                     PIPE_FORMAT_R8G8B8A8_UNORM, info), 0);
+   CHECK_EQ(job.border_used, 0);
+
+   union pipe_color_union custom = { .f = { 0.3f, 0.7f, 0.2f, 0.5f } };
+   uint32_t first = powervr_border_table_get(&job, &custom, false,
+                                             PIPE_FORMAT_R8G8B8A8_UNORM, info);
+   CHECK(first >= PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES);
+   CHECK(job.border_used & (UINT64_C(1) << first));
+   CHECK_EQ(job.border_entries[first].refcount, 1);
+
+   uint32_t second = powervr_border_table_get(&job, &custom, false,
+                                              PIPE_FORMAT_R8G8B8A8_UNORM, info);
+   CHECK_EQ(second, first);
+   CHECK_EQ(job.border_entries[first].refcount, 2);
+
+   uint32_t other_format = powervr_border_table_get(&job, &custom, false,
+                                                    PIPE_FORMAT_R8G8B8A8_SRGB, info);
+   CHECK(other_format != first);
+   CHECK(other_format >= PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES);
+
+   powervr_border_table_release(&job, first);
+   CHECK_EQ(job.border_entries[first].refcount, 1);
+   powervr_border_table_release(&job, first);
+   CHECK(!(job.border_used & (UINT64_C(1) << first)));
+   powervr_border_table_release(&job, other_format);
+   CHECK_EQ(job.border_used, 0);
+
+   /* ETC2 gather with a custom border colour enables the shader fixup and
+    * carries the quantized alpha in the sampler metadata.
+    */
+   struct powervr_sampler_state sampler = { 0 };
+   struct pipe_sampler_state state = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+      .border_color = custom,
+      .border_color_format = PIPE_FORMAT_ETC2_RGB8,
+   };
+   sampler.border_index = powervr_border_table_get(&job, &custom, false,
+                                                   state.border_color_format,
+                                                   info);
+   powervr_pack_sampler(&sampler, &state, info);
+   uint32_t meta = sampler.meta[PCO_SAMPLER_META_COMPARE_OP];
+   CHECK(meta & PCO_SAMPLER_BORDER_GATHER);
+   CHECK_EQ((meta >> PCO_SAMPLER_BORDER_ALPHA_SHIFT) & 0xff, 128);
+   CHECK_EQ(sampler.meta[PCO_SAMPLER_META_BORDER_R], fui(0.3f));
+   CHECK_EQ(sampler.meta[PCO_SAMPLER_META_BORDER_G], fui(0.7f));
+   CHECK_EQ(sampler.meta[PCO_SAMPLER_META_BORDER_B], fui(0.2f));
+
+   /* Non-ETC2 formats rely on the custom palette entry instead. */
+   state.border_color_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   sampler.border_index = powervr_border_table_get(&job, &custom, false,
+                                                   state.border_color_format,
+                                                   info);
+   powervr_pack_sampler(&sampler, &state, info);
+   CHECK(!(sampler.meta[PCO_SAMPLER_META_COMPARE_OP] &
+           PCO_SAMPLER_BORDER_GATHER));
+
+   powervr_border_table_release(&job, sampler.border_index);
+   free(map);
 }
 
 /* The X8 RGBX/BGRX/XRGB/XBGR scanout formats have no shared-table entry, so
@@ -3345,7 +3425,8 @@ int main(void)
    test_xfb_counts();
    test_fb_color_plan(&info);
    test_point_sampler();
-   test_sampler_lod();
+   test_sampler_lod(&info);
+   test_border_table(&info);
    test_x8_formats();
    test_pds_size_units();
    test_a8r8g8b8_format();

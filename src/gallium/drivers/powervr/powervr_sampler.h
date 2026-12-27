@@ -67,7 +67,8 @@ bool powervr_pack_image_record(uint32_t *dst,
 
 /* Pack the fixed-function sampler words for a sampler state. */
 void powervr_pack_sampler(struct powervr_sampler_state *sampler,
-                          const struct pipe_sampler_state *state);
+                          const struct pipe_sampler_state *state,
+                          const struct pvr_device_info *dev_info);
 
 /* Pack the internal point sampler used for texelFetch and image load/store
  * into four dwords (SAMPLER_WORD0 followed by SAMPLER_WORD1).
@@ -82,8 +83,12 @@ void powervr_border_table_init(struct powervr_job_ctx *job,
 uint32_t powervr_border_table_get(struct powervr_job_ctx *job,
                                  const union pipe_color_union *color,
                                  bool is_int,
-                                 bool srgb,
-                                 enum pipe_format color_format);
+                                 enum pipe_format color_format,
+                                 const struct pvr_device_info *dev_info);
+
+/* Release a palette entry returned by powervr_border_table_get(). */
+void powervr_border_table_release(struct powervr_job_ctx *job,
+                                  uint32_t index);
 
 void powervr_sampler_init(struct pipe_context *pctx);
 
