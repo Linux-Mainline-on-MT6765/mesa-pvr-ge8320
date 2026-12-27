@@ -1150,8 +1150,21 @@ powervr_emit_fs_static_pds(struct powervr_batch *batch,
          enum glsl_interp_mode interp = variant->fs_interp[varying];
          unsigned count, vtxout;
 
-         if (varying == VARYING_SLOT_POS || varying == VARYING_SLOT_PNTC ||
-             !fs_range.count || !vs_range.count)
+         if (varying == VARYING_SLOT_POS || !fs_range.count)
+            continue;
+
+         if (varying == VARYING_SLOT_PNTC) {
+            doutis[num_iterations++] = (struct pdsc_douti_src0){
+               .shademodel = PDSC_DOUTI_SHADEMODEL_GOURAUD,
+               .size = PDSC_DOUTI_SIZE_2D,
+               .dest = fs_range.start / ROGUE_USC_COEFFICIENT_SET_SIZE,
+               .point_sprite = true,
+               .last_issue = false,
+            };
+            continue;
+         }
+
+         if (!vs_range.count)
             continue;
 
          count = fs_range.count / ROGUE_USC_COEFFICIENT_SET_SIZE;
