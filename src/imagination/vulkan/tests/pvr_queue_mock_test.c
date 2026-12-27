@@ -12,11 +12,18 @@ struct mock_sync {
 };
 
 static unsigned live, jobs, drains, last_wait_count;
+static unsigned sync_inits, sync_finishes;
 static bool fail_render, fail_drain;
 static unsigned null_jobs, fail_null_job, last_null_wait_count;
 static uint64_t seen[PVR_JOB_TYPE_MAX], fifo[PVR_JOB_TYPE_MAX], completed;
 static const struct pvr_render_job *recorded;
 static struct pvr_compute_ctx compute, query;
+
+static unsigned active_syncs(const struct pvr_queue *q)
+{
+   CHECK(live >= q->sync_pool_count);
+   return live - q->sync_pool_count;
+}
 
 static uint64_t deps(struct vk_sync *sync, uint64_t value)
 {
@@ -41,6 +48,7 @@ static VkResult syncobj_init(UNUSED struct vk_device *device,
                              UNUSED uint64_t initial_value)
 {
    live++;
+   sync_inits++;
    return VK_SUCCESS;
 }
 
@@ -49,6 +57,7 @@ static void syncobj_finish(UNUSED struct vk_device *device,
 {
    CHECK(live > 0);
    live--;
+   sync_finishes++;
 }
 
 static VkResult syncobj_wait_many(struct vk_device *device,
@@ -238,18 +247,20 @@ static void test_binary_multi_wait(void)
    list_addtail(&qry.link, &cb.sub_cmds);
    publish(&sem_in.vk, binary_dep, 0);
    CHECK(submit(&q, cbs, 1, &wait, &signal) == VK_SUCCESS && (sem_out.deps & binary_dep));
-   CHECK(live == 2 && drains == drains_before);
+   CHECK(active_syncs(&q) == 2 && drains == drains_before);
 
    /* The next submit drains both private job tails. */
    sem_in.available = false;
    CHECK(submit(&q, NULL, 0, &none_wait, NULL) == VK_SUCCESS);
    CHECK(drains == drains_before + 1 && last_wait_count == 2);
    CHECK(completed & binary_dep);
-   CHECK(live == 1 && q.completion_wait_sync);
+   CHECK(active_syncs(&q) == 1 && q.completion_wait_sync);
 
    CHECK(idle_queue(&q) == VK_SUCCESS);
    CHECK(drains == drains_before + 2 && last_wait_count == 1);
-   CHECK(live == 0 && !q.completion_wait_sync);
+   CHECK(active_syncs(&q) == 0 && !q.completion_wait_sync);
+   pvr_queue_finish(&q);
+   CHECK(live == 0 && q.sync_pool_count == 0);
 }
 
 /* Folding a clear into a render can leave a transfer sub-command empty. The
@@ -307,7 +318,7 @@ static void test_folded_clear(void)
    CHECK(seen[PVR_JOB_TYPE_FRAG] & EXTERNAL);
    CHECK(!(seen[PVR_JOB_TYPE_GEOM] & EXTERNAL));
    CHECK(fence.deps & EXTERNAL);
-   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
 
    /* Nothing can order the copy after the wait except the wait itself. */
    CASE("transfer after a folded clear still waits");
@@ -315,7 +326,7 @@ static void test_folded_clear(void)
    CHECK(submit(&q, cbs, 1, &wait, NULL) == VK_SUCCESS);
    CHECK(seen[PVR_JOB_TYPE_FRAG] & EXTERNAL);
    CHECK(seen[PVR_JOB_TYPE_TRANSFER] == EXTERNAL);
-   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
 
    /* copy, compute, barrier, folded clear, barrier, render: the clear came after
     * both of the jobs, so the render has to as well.
@@ -330,21 +341,147 @@ static void test_folded_clear(void)
          fifo[PVR_JOB_TYPE_TRANSFER]);
    CHECK((seen[PVR_JOB_TYPE_FRAG] & fifo[PVR_JOB_TYPE_COMPUTE]) ==
          fifo[PVR_JOB_TYPE_COMPUTE]);
-   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
 
    CASE("folded clear without waits submits nothing");
    list_inithead(&cb.sub_cmds);
    list_addtail(&folded.link, &cb.sub_cmds);
    const unsigned null_jobs_before = null_jobs;
    CHECK(submit(&q, cbs, 1, NULL, NULL) == VK_SUCCESS);
-   CHECK(null_jobs == null_jobs_before && live == 0);
+   CHECK(null_jobs == null_jobs_before && active_syncs(&q) == 0);
 
    CASE("folded clear with a failing join");
    fail_null_job = null_jobs + 2; /* The first one joins the submit waits. */
    CHECK(submit(&q, cbs, 1, &wait, NULL) == VK_ERROR_DEVICE_LOST);
    fail_null_job = 0;
    pvr_queue_finish(&q);
-   CHECK(live == 0);
+   CHECK(live == 0 && q.sync_pool_count == 0);
+}
+
+static void test_sync_pool_and_join_reuse(void)
+{
+   struct queue_fixture f;
+   struct pvr_queue q = make_queue(&f, false);
+   struct pvr_cmd_buffer cb = { 0 };
+   struct pvr_rt_dataset *rt = NULL;
+   struct pvr_render_state render_state = { .layers = 1 };
+   struct list_head xfer_cmds, entry;
+   struct pvr_sub_cmd xfer = { .type = PVR_SUB_CMD_TYPE_TRANSFER,
+                               .transfer.transfer_cmds = &xfer_cmds };
+   struct pvr_sub_cmd gfx = { .type = PVR_SUB_CMD_TYPE_GRAPHICS,
+                              .gfx = { .rstate = &render_state, .view_mask = 1,
+                                 .job = { .run_frag = true, .geometry_terminate = true,
+                                    .view_state = { .rt_datasets = &rt, .view_index = 7 },
+                                    .ds = { .addr.addr = 0x1000, .layer_size = 0x2000,
+                                            .base_array_layer = 1 } } } };
+   struct pvr_sub_cmd cdm = { .type = PVR_SUB_CMD_TYPE_COMPUTE };
+   struct pvr_sub_cmd b_xfer_all = { .type = PVR_SUB_CMD_TYPE_EVENT,
+      .event = { .type = PVR_EVENT_TYPE_BARRIER,
+                 .barrier = { .wait_for_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+                              .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_BITS } } };
+   struct pvr_sub_cmd b_gfx_all = { .type = PVR_SUB_CMD_TYPE_EVENT,
+      .event = { .type = PVR_EVENT_TYPE_BARRIER,
+                 .barrier = { .wait_for_stage_mask = PVR_PIPELINE_STAGE_GEOM_BIT |
+                                                     PVR_PIPELINE_STAGE_FRAG_BIT,
+                              .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_BITS } } };
+   struct vk_command_buffer *cbs[] = { &cb.vk };
+   struct mock_sync ext1 = { .vk.type = &f.physical_ws.syncobj_type };
+   struct mock_sync ext2 = { .vk.type = &f.physical_ws.syncobj_type };
+   struct mock_sync fence = { .vk.type = &f.physical_ws.syncobj_type };
+   struct vk_sync_wait waits_mixed[2] = {
+      { &ext1.vk, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0 },
+      { &ext2.vk, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0 },
+   };
+   struct vk_sync_signal sig = { &fence.vk, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0 };
+   const uint64_t dep1 = BITFIELD64_BIT(62);
+   const uint64_t dep2 = BITFIELD64_BIT(61);
+
+   jobs = 0;
+   memset(seen, 0, sizeof(seen));
+   memset(fifo, 0, sizeof(fifo));
+   recorded = &gfx.gfx.job;
+   list_inithead(&xfer_cmds);
+   list_addtail(&entry, &xfer_cmds);
+
+   CASE("queue wait mutualization and zero premature reuse");
+   publish(&ext1.vk, dep1, 0);
+   publish(&ext2.vk, dep2, 0);
+   list_inithead(&cb.sub_cmds);
+   list_addtail(&gfx.link, &cb.sub_cmds);
+   list_addtail(&cdm.link, &cb.sub_cmds);
+   unsigned nj0 = null_jobs;
+   CHECK(pvr_driver_queue_submit(&q.vk, &(struct vk_queue_submit){
+      .command_buffers = cbs, .command_buffer_count = 1,
+      .waits = waits_mixed, .wait_count = 2,
+      .signals = &sig, .signal_count = 1,
+   }) == VK_SUCCESS);
+   /* 2 joins for waits_mixed ({GEOM,COMPUTE,TRANSFER,QUERY} + {FRAG}) + 1 signal = 3 */
+   CHECK(null_jobs - nj0 == 3);
+   /* GEOM and COMPUTE saw dep1 (not dep2), FRAG saw dep1 | dep2. */
+   CHECK((seen[PVR_JOB_TYPE_GEOM] & (dep1 | dep2)) == dep1);
+   CHECK((seen[PVR_JOB_TYPE_COMPUTE] & (dep1 | dep2)) == dep1);
+   CHECK((seen[PVR_JOB_TYPE_FRAG] & (dep1 | dep2)) == (dep1 | dep2));
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
+
+   CASE("barrier mutualization and single-source zero-ioctl alias");
+   list_inithead(&cb.sub_cmds);
+   list_addtail(&xfer.link, &cb.sub_cmds);
+   list_addtail(&b_xfer_all.link, &cb.sub_cmds);
+   list_addtail(&gfx.link, &cb.sub_cmds);
+   list_addtail(&b_gfx_all.link, &cb.sub_cmds);
+   list_addtail(&cdm.link, &cb.sub_cmds);
+   nj0 = null_jobs;
+   CHECK(submit(&q, cbs, 1, NULL, &sig) == VK_SUCCESS);
+   /* b_xfer_all: 0 joins (single-source alias); b_gfx_all: 2 joins ({GEOM,FRAG}
+    * have NULL pending, {COMPUTE,TRANSFER} still share xfer tail); signal: 1.
+    */
+   CHECK(null_jobs - nj0 == 3);
+   CHECK((seen[PVR_JOB_TYPE_GEOM] & fifo[PVR_JOB_TYPE_TRANSFER]) ==
+         fifo[PVR_JOB_TYPE_TRANSFER]);
+   CHECK((seen[PVR_JOB_TYPE_COMPUTE] & fifo[PVR_JOB_TYPE_FRAG]) ==
+         fifo[PVR_JOB_TYPE_FRAG]);
+   CHECK((seen[PVR_JOB_TYPE_COMPUTE] & fifo[PVR_JOB_TYPE_TRANSFER]) ==
+         fifo[PVR_JOB_TYPE_TRANSFER]);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
+
+   CASE("steady-state sync pool eliminates SYNCOBJ_CREATE/DESTROY");
+   /* Warm up the pool for this submit shape (includes external wait). */
+   jobs = 0;
+   memset(fifo, 0, sizeof(fifo));
+   publish(&ext1.vk, dep1, 0);
+   CHECK(submit(&q, cbs, 1, &waits_mixed[0], &sig) == VK_SUCCESS);
+   CHECK(fence.deps & dep1);
+   unsigned inits_before = sync_inits;
+   unsigned finishes_before = sync_finishes;
+   for (unsigned iter = 0; iter < 10; iter++) {
+      jobs = 0;
+      memset(fifo, 0, sizeof(fifo));
+      publish(&ext1.vk, dep1, 0);
+      CHECK(submit(&q, cbs, 1, &waits_mixed[0], &sig) == VK_SUCCESS);
+      CHECK(fence.deps & dep1);
+   }
+   CHECK(sync_inits == inits_before && sync_finishes == finishes_before);
+
+   CASE("partial failure in mutualized queue wait does not double-free");
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
+   fail_null_job = null_jobs + 2; /* 1st group succeeds, 2nd group fails */
+   CHECK(pvr_driver_queue_submit(&q.vk, &(struct vk_queue_submit){
+      .waits = waits_mixed, .wait_count = 2,
+   }) == VK_ERROR_OUT_OF_HOST_MEMORY);
+   fail_null_job = 0;
+   CHECK(active_syncs(&q) == 0);
+
+   CASE("partial failure in mutualized barrier preserves referenced syncs");
+   /* b_xfer_all aliases xfer tail; b_gfx_all creates 1st group join then fails
+    * on 2nd group join (null_jobs + 2). Must not double-free or drop xfer tail.
+    */
+   jobs = 0;
+   memset(fifo, 0, sizeof(fifo));
+   fail_null_job = null_jobs + 2;
+   CHECK(submit(&q, cbs, 1, NULL, &sig) == VK_ERROR_DEVICE_LOST);
+   fail_null_job = 0;
+   pvr_queue_finish(&q);
+   CHECK(live == 0 && q.sync_pool_count == 0);
 }
 
 int main(void)
@@ -432,7 +569,7 @@ int main(void)
    CHECK(seen[PVR_JOB_TYPE_TRANSFER] == 0);
 
    CHECK(idle_queue(&q) == VK_SUCCESS);
-   CHECK(live == 0);
+   CHECK(active_syncs(&q) == 0);
 
    CASE("signal-only wait and timeline reuse");
    uint64_t old_completed = completed;
@@ -455,18 +592,18 @@ int main(void)
    fail_drain = true;
    CHECK(idle_queue(&q) == VK_ERROR_DEVICE_LOST);
    fail_drain = false;
-   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
 
    CASE("failed wait join");
    fail_null_job = null_jobs + 1;
    CHECK(submit(&q, NULL, 0, &external_wait, &signal) == VK_ERROR_OUT_OF_HOST_MEMORY);
-   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
 
    CASE("PR-only render and idle");
    gfx.gfx.job.run_frag = false;
    CHECK(submit(&q, cbs + 1, 1, NULL, NULL) == VK_SUCCESS);
    CHECK(q.last_job_signal_sync[PVR_JOB_TYPE_FRAG]);
-   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
 
    CASE("event wait");
    gfx.gfx.job.run_frag = true;
@@ -474,20 +611,21 @@ int main(void)
    list_addtail(&event_wait.link, &gcb.sub_cmds);
    CHECK(submit(&q, cbs + 1, 1, NULL, NULL) == VK_SUCCESS);
    list_del(&event_wait.link);
-   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+   CHECK(idle_queue(&q) == VK_SUCCESS && active_syncs(&q) == 0);
 
    CASE("partial job failure");
    fail_render = true;
    CHECK(submit(&q, cbs, 2, NULL, NULL) == VK_ERROR_DEVICE_LOST);
    CHECK(vk_queue_is_lost(&q.vk));
-   CHECK(live == 1 && q.last_job_signal_sync[PVR_JOB_TYPE_TRANSFER]);
+   CHECK(active_syncs(&q) == 1 && q.last_job_signal_sync[PVR_JOB_TYPE_TRANSFER]);
    pvr_queue_finish(&q);
-   CHECK(live == 0);
+   CHECK(live == 0 && q.sync_pool_count == 0);
 
    fail_render = false;
    fail_null_job = 0;
    test_binary_multi_wait();
    test_folded_clear();
+   test_sync_pool_and_join_reuse();
    puts("PVR queue mock: PASS");
    return 0;
 }
