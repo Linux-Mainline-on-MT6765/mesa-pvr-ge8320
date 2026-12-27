@@ -378,6 +378,36 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    if (!can_back_prop_instr(instr, use->instr))
       return false;
 
+   /* Back-propagation moves the consumer's destination into the producer, so
+    * the producer must execute under the same condition as the consumer.
+    * Otherwise a predicated instruction in an if body would copy its exec_cnd
+    * onto a producer in an earlier block, where the predicate is not set yet.
+    * Equal predicate codes are not enough: the predicate must be the same
+    * reaching definition, so only fuse within one block with no P0 write in
+    * between.
+    */
+   const bool to_has_exec = pco_instr_has_exec_cnd(instr);
+   const bool from_has_exec = pco_instr_has_exec_cnd(use->instr);
+   if (to_has_exec != from_has_exec ||
+       (to_has_exec &&
+        pco_instr_get_exec_cnd(instr) != pco_instr_get_exec_cnd(use->instr)))
+      return false;
+
+   if (to_has_exec) {
+      if (instr->parent_block != use->instr->parent_block)
+         return false;
+
+      for (pco_instr *between = pco_next_instr(instr);
+           between && between != use->instr;
+           between = pco_next_instr(between)) {
+         pco_foreach_instr_dest (pdest, between) {
+            if (pco_ref_is_pred(*pdest) &&
+                pco_ref_get_pred(*pdest) == PCO_PRED_P0)
+               return false;
+         }
+      }
+   }
+
    pco_ref *pdest_from = &use->instr->dest[0];
 
    if (pco_ref_is_idx_reg(*pdest_from))

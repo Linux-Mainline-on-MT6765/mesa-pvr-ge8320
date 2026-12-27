@@ -136,6 +136,57 @@ check_sat_fusion_cross_block(void)
    ralloc_free(func->parent_shader);
 }
 
+/* A predicated saturate in another block must not move its exec_cnd onto the
+ * producer, which runs before the if prologue sets the predicate.
+ */
+static void
+check_sat_fusion_predicated_cross_block(void)
+{
+   nir_shader nir = { .info.stage = MESA_SHADER_FRAGMENT };
+   pco_builder b = test_builder(NULL, &nir);
+   pco_func *func = b.func;
+   pco_ref x = pco_ref_new_vreg(func), mul = pco_ref_new_ssa32(func);
+
+   pco_instr *instr = pco_fmul(&b, mul, x, x);
+   pco_builder b2 = add_block(func);
+   pco_ref sat_dst = pco_ref_new_ssa32(func);
+   pco_instr *sat = pco_fadd(&b2, sat_dst, mul, pco_zero, .sat = true,
+                             .exec_cnd = PCO_EXEC_CND_E1_Z1);
+   pco_mbyp(&b2, x, sat_dst);
+
+   pco_opt(func->parent_shader);
+   CHECK(pco_ref_is_ssa(instr->dest[0]) && !pco_instr_get_sat(instr));
+   CHECK(pco_instr_has_default_exec(instr));
+   CHECK(sat->op == PCO_OP_FADD && pco_instr_get_sat(sat));
+   ralloc_free(func->parent_shader);
+}
+
+/* A P0 write between producer and consumer changes the predicate even when
+ * both use the same exec_cnd code.
+ */
+static void
+check_sat_fusion_predicated_p0_write(void)
+{
+   nir_shader nir = { .info.stage = MESA_SHADER_FRAGMENT };
+   pco_builder b = test_builder(NULL, &nir);
+   pco_func *func = b.func;
+   pco_ref x = pco_ref_new_vreg(func), mul = pco_ref_new_ssa32(func);
+   pco_ref sat_dst = pco_ref_new_ssa32(func);
+
+   pco_instr *instr = pco_fmul(&b, mul, x, x,
+                               .exec_cnd = PCO_EXEC_CND_E1_Z1);
+   pco_tstz(&b, pco_ref_null(), pco_ref_pred(PCO_PRED_P0), x,
+            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   pco_instr *sat = pco_fadd(&b, sat_dst, mul, pco_zero, .sat = true,
+                             .exec_cnd = PCO_EXEC_CND_E1_Z1);
+   pco_mbyp(&b, x, sat_dst);
+
+   pco_opt(func->parent_shader);
+   CHECK(pco_ref_is_ssa(instr->dest[0]) && !pco_instr_get_sat(instr));
+   CHECK(sat->op == PCO_OP_FADD && pco_instr_get_sat(sat));
+   ralloc_free(func->parent_shader);
+}
+
 /* P3: Same SSA referenced twice in one instruction counts as multi-use. */
 static void
 check_multi_use_same_instr(void)
@@ -242,6 +293,8 @@ main(void)
    check_sat_fusion_order();
    check_drc_shared_back_prop();
    check_sat_fusion_cross_block();
+   check_sat_fusion_predicated_cross_block();
+   check_sat_fusion_predicated_p0_write();
    check_multi_use_same_instr();
    check_vreg_fwd_prop_limits();
    check_flr_multi_use_lowering();
