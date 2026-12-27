@@ -379,7 +379,10 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
 
    if (pco_ref_is_reg(*pdest_from) &&
        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
-      return false;
+      if (instr->op != PCO_OP_PCK || !pco_ref_is_scalar(*pdest_from) ||
+          !pco_ref_is_scalar(*pdest_to) ||
+          instr->parent_block != use->instr->parent_block)
+         return false;
 
       bool has_isp_fb = false;
 
@@ -391,6 +394,23 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
             has_isp_fb = true;
             break;
          }
+
+         pco_foreach_instr_dest (pdest, rev_instr) {
+            if (pco_ref_is_reg(*pdest) &&
+                pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_PIXOUT) {
+               has_isp_fb = true;
+               break;
+            }
+         }
+         pco_foreach_instr_src (psrc, rev_instr) {
+            if (pco_ref_is_reg(*psrc) &&
+                pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_PIXOUT) {
+               has_isp_fb = true;
+               break;
+            }
+         }
+         if (has_isp_fb)
+            break;
       }
 
       if (has_isp_fb)
