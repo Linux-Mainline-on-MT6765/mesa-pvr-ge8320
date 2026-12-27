@@ -3396,7 +3396,9 @@ intrinsic("dummy_load_store_pco", indices=[BASE])
 
 index("bool", "scale")
 index("bool", "roundzero")
-intrinsic("pack_pco", src_comp=[0], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], indices=[FORMAT], bit_sizes=[32])
+# If FLAGS (enum pco_f16sop_blend) is set, the source is a vec5: the color, then
+# the packed color to blend it with.
+intrinsic("pack_pco", src_comp=[0], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], indices=[FORMAT, FLAGS], bit_sizes=[32])
 intrinsic("unpack_pco", src_comp=[1], dest_comp=0, flags=[CAN_ELIMINATE, CAN_REORDER], indices=[FORMAT], bit_sizes=[32])
 intrinsic("pck_prog_pco", src_comp=[0, 1], dest_comp=0, flags=[CAN_ELIMINATE, CAN_REORDER], indices=[SCALE, ROUNDZERO], bit_sizes=[32])
 

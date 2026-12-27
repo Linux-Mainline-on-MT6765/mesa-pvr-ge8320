@@ -1020,6 +1020,14 @@ static bool is_demote(UNUSED nir_builder *b,
           intr->intrinsic == nir_intrinsic_demote_if;
 }
 
+/* The encodings and their precision are only known for this GPU. */
+static bool use_f16sop(const pco_ctx *ctx)
+{
+   return (pco_ctx_perf_options(ctx) & PCO_PERF_F16SOP) &&
+          PVR_HAS_FEATURE(ctx->dev_info, usc_f16sop_u8) &&
+          pvr_get_packed_bvnc(ctx->dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
+}
+
 /* Run after blend lowering (which can introduce destination reads), but
  * before synthetic sample-mask discards obscure real coverage changes.
  */
@@ -1226,7 +1234,11 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       if (!internal)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, fs_1x_no_a2c);
 
-      NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+      nir_lower_blend_options blend_opts = data->fs.blend_opts;
+      const bool f16sop = !internal && use_f16sop(ctx);
+      if (f16sop)
+         NIR_PASS(_, nir, pco_nir_lower_blend_f16sop, &blend_opts);
+      NIR_PASS(_, nir, nir_lower_blend, &blend_opts);
       /* The ZERO factor is built as 1.0 - 1.0. Fold it before the preamble pass
        * hoists it, otherwise the multiplications by zero can't be removed.
        */
@@ -1255,6 +1267,8 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
                   nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs, isp_feedback,
                !opts->fs_no_alpha_to_one);
+      if (f16sop)
+         NIR_PASS(_, nir, pco_nir_opt_pack_unpack);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, static_1x);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {

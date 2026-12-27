@@ -111,11 +111,17 @@ enum pco_perf_option {
    PCO_PERF_COISSUE = BITFIELD_BIT(0),
    PCO_PERF_DELAY_WDF = BITFIELD_BIT(1),
    PCO_PERF_FUSE_DITRP = BITFIELD_BIT(2),
+   PCO_PERF_F16SOP = BITFIELD_BIT(3),
 };
 
 static inline bool pco_coissue_enabled(void)
 {
    return debug_get_bool_option("PCO_COISSUE", false);
+}
+
+static inline bool pco_f16sop_enabled(void)
+{
+   return debug_get_bool_option("PCO_F16SOP", false);
 }
 
 typedef struct _pco_cf_node pco_cf_node;
@@ -1839,6 +1845,17 @@ bool pco_nir_link_multiview(nir_shader *producer,
                             pco_data *consumer_data);
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
+/** Kinds of blending supported by the pack_pco intrinsic. */
+enum pco_f16sop_blend {
+   PCO_F16SOP_BLEND_NONE = 0,
+   PCO_F16SOP_BLEND_ALPHA, /** src * src.a + dst * (1 - src.a) */
+   PCO_F16SOP_BLEND_PREMUL, /** src + dst * (1 - src.a) */
+   PCO_F16SOP_BLEND_MULINV, /** dst * (1 - src) */
+};
+
+bool pco_nir_lower_blend_f16sop(nir_shader *shader,
+                                nir_lower_blend_options *opts);
+bool pco_nir_opt_pack_unpack(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
