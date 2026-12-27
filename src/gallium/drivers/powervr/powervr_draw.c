@@ -49,6 +49,7 @@
 #include "winsys/pvr_drm.h"
 
 #include "powervr_batch.h"
+#include "powervr_clear.h"
 #include "powervr_context.h"
 #include "powervr_fb.h"
 #include "powervr_format.h"
@@ -2496,7 +2497,7 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    struct powervr_screen *screen = ctx->screen;
    struct powervr_framebuffer_state *fb = batch->fb;
    struct pvr_clear_rt rts[PVR_MAX_COLOR_ATTACHMENTS];
-   struct pvr_rogue_usc_binary clear_usc;
+   const struct powervr_clear_shader *shader;
    struct powervr_pool_alloc code_alloc;
    struct powervr_variant clear_variant = { 0 };
    struct powervr_fs_pds fs = { 0 };
@@ -2517,24 +2518,21 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    if (!rt_count)
       return true;
 
-   if (!pvr_rogue_uscgen_color_clear(screen->pco, color, rts, rt_count,
-                                    &clear_usc))
+   shader = powervr_clear_cache_get(&ctx->clear_cache, screen->pco, color, rts,
+                                    rt_count);
+   if (!shader ||
+       !powervr_batch_upload_usc(batch, shader->code, shader->code_size,
+                                 &code_alloc))
       return false;
 
-   if (!powervr_batch_upload_usc(batch, clear_usc.code, clear_usc.code_size_B,
-                                 &code_alloc)) {
-      ralloc_free(clear_usc.shader);
-      return false;
-   }
-
-   clear_variant.fs_data = *pco_shader_data(clear_usc.shader);
+   clear_variant.fs_data = shader->data;
    /* Ordinary variants reserve the FS meta register in setup_fs_data. */
    clear_variant.fs_data.fs.meta = (pco_range){
       .start = clear_variant.fs_data.common.shareds++,
       .count = 1,
    };
    clear_variant.fs_usc = code_alloc;
-   clear_variant.fs_entry = clear_usc.entry_offset;
+   clear_variant.fs_entry = shader->entry_offset;
 
    fs_meta = powervr_fs_meta(ctx, &clear_variant.fs_data,
                              MAX2(fb->base.samples, 1));
@@ -2543,12 +2541,8 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
                                    PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2, false,
                                    &fs) ||
        !powervr_emit_fs_descriptors(batch, &clear_variant, fs_meta,
-                                     PCO_FRONT_FACE_OP_TRUE, &fs)) {
-      ralloc_free(clear_usc.shader);
+                                     PCO_FRONT_FACE_OP_TRUE, &fs))
       return false;
-   }
-
-   ralloc_free(clear_usc.shader);
 
    params->has_fs = true;
    powervr_ppp_set_fs_pds(params, &fs);

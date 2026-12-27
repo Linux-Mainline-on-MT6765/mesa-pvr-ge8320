@@ -16,6 +16,7 @@
 #include "util/list.h"
 #include "util/macros.h"
 
+#include "powervr_clear.h"
 #include "powervr_compute.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
@@ -163,6 +164,11 @@ struct powervr_context {
 
    /* Generated vertex-primary PDS recipes reused across draws. */
    struct powervr_vs_pds_cache vs_pds_cache;
+
+   /* Programs of the clears that are drawn instead of using the background
+    * object: partial, masked or multi-target ones.
+    */
+   struct powervr_clear_cache clear_cache;
 };
 
 static inline struct powervr_context *

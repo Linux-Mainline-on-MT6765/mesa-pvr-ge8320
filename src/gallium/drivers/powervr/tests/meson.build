@@ -22,6 +22,16 @@ test('powervr_pack',
      powervr_pack_test,
      suite : ['powervr'])
 
+powervr_clear_test = executable(
+  'powervr_clear_test', 'powervr_clear_test.c',
+  include_directories : powervr_test_inc,
+  link_with : powervr_test_libs,
+  dependencies : powervr_test_deps,
+  c_args : [no_override_init_args],
+  link_args : ['-Wl,--wrap=pvr_rogue_uscgen_color_clear'],
+)
+test('powervr_clear', powervr_clear_test, suite : ['powervr'])
+
 powervr_prepared_test = executable(
   'powervr_prepared_test', 'powervr_prepared_test.c',
   include_directories : powervr_test_inc,
