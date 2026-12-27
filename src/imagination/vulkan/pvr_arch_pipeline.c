@@ -848,13 +848,15 @@ static VkResult pvr_compute_pipeline_compile(
    pco_postprocess_nir(pco_ctx, nir, &shader_data);
    pvr_postprocess_shader_data(&shader_data, nir, pCreateInfo, layout, NULL);
 
+   const unsigned local = device->pdevice->dev_runtime_info.cdm_max_local_mem_size_regs;
+   const unsigned limit = MIN2(local - MIN2(local, shader_data.common.coeffs),
+                               rogue_max_compute_shared_registers(&device->pdevice->dev_info));
    cs = pco_trans_nir(pco_ctx, nir, &shader_data, shader_mem_ctx);
-   if (!cs) {
+   if (!cs || !pco_process_ir_checked(pco_ctx, cs, limit)) {
       result = VK_ERROR_INITIALIZATION_FAILED;
       goto cleanup;
    }
 
-   pco_process_ir(pco_ctx, cs);
    pco_encode_ir(pco_ctx, cs);
 
    const bool capture_stats = pvr_pipeline_create_captures_stats(pipeline_flags);
@@ -2438,15 +2440,7 @@ static void pvr_setup_descriptors(pco_data *data,
       data->common.shareds += ROGUE_NUM_TEXSTATE_DWORDS;
    }
 
-   if (data->common.spilled_temps) {
-      data->common.spill_info = (pco_range){
-         .start = data->common.shareds,
-         .count = 3,
-      };
-
-      data->common.shareds += 3;
-   }
-
+   /* Register allocation appends spill_info only if it needs to spill. */
    if (data->common.scratch) {
       data->common.scratch_info = (pco_range){
          .start = data->common.shareds,
@@ -3110,10 +3104,9 @@ pvr_compile_native_fs(struct pvr_device *device,
    pco_postprocess_nir(ctx, nir, data);
    pvr_postprocess_shader_data(data, nir, info, pipeline->base.layout, mrt_setup);
    pco_shader *native = pco_trans_nir(ctx, nir, data, nir);
-   if (!native)
+   if (!native || !pco_process_ir_checked(ctx, native, ROGUE_MAX_PIXEL_SHARED_REGISTERS))
       return VK_SUCCESS;
 
-   pco_process_ir(ctx, native);
    pco_encode_ir(ctx, native);
    if (pco_shader_binary_size(native) >= generic.binary_size ||
        pco_shader_data(native)->common.temps > generic.data->common.temps)
@@ -3642,12 +3635,14 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                            nir_shaders[stage],
                            &shader_data[stage],
                            shader_mem_ctx);
-      if (!*pco) {
+      const unsigned limit = stage == MESA_SHADER_FRAGMENT
+                                ? ROGUE_MAX_PIXEL_SHARED_REGISTERS
+                                : ROGUE_MAX_VERTEX_SHARED_REGISTERS;
+      if (!*pco || !pco_process_ir_checked(pco_ctx, *pco, limit)) {
          result = VK_ERROR_INITIALIZATION_FAILED;
          goto cleanup;
       }
 
-      pco_process_ir(pco_ctx, *pco);
       pco_encode_ir(pco_ctx, *pco);
    }
 
