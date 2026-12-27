@@ -366,6 +366,9 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    if (pco_ref_is_idx_reg(*pdest_from))
       return false;
 
+   if (pco_ref_get_bits(*pdest_from) != pco_ref_get_bits(*pdest_to))
+      return false;
+
    /* Backend writes straight into shared registers corrupt preamble values on
     * GE8320, so keep the result in a temp and let the mov write the shared.
     */

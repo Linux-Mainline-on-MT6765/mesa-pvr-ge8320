@@ -137,6 +137,117 @@ check_trans_conv_f2f16(pco_ctx *ctx, nir_op op, bool expect_rtz)
    ralloc_free(b.shader);
 }
 
+static void
+check_lower_vec_load_preamble(unsigned bit_size)
+{
+   test_case = bit_size == 1 ? "lower_vec_load_preamble_1b"
+                             : "lower_vec_load_preamble_16b";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "vec_load_preamble");
+   nir_def *v = nir_load_preamble(&b, 2, bit_size, .base = 0);
+   nir_def *c0 = nir_channel(&b, v, 0);
+   nir_def *c1 = nir_channel(&b, v, 1);
+   nir_def *out = bit_size == 1
+      ? nir_bcsel(&b, nir_ior(&b, c0, c1), nir_imm_int(&b, 1), nir_imm_int(&b, 0))
+      : nir_u2u32(&b, nir_iadd(&b, c0, c1));
+   nir_frag_store_pco(&b, out, .base = 0);
+
+   CHECK(pco_nir_lower_preamble_to_scalar(b.shader));
+   nir_validate_shader(b.shader, "after lower_vec_load_preamble");
+
+   unsigned loads = 0;
+   nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_preamble)
+            continue;
+         CHECK(intr->def.num_components == 1);
+         CHECK(intr->def.bit_size == bit_size);
+         CHECK(nir_intrinsic_base(intr) == loads);
+         ++loads;
+      }
+   }
+   CHECK(loads == 2);
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
+static void
+check_back_prop_bool_preamble(pco_ctx *ctx)
+{
+   test_case = "back_prop_bool_preamble";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "bool_preamble");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_feq_imm(&b, x, 0.0f);
+   nir_store_preamble(&b, cond, .base = 1);
+
+   nir_index_ssa_defs(nir_shader_get_entrypoint(b.shader));
+   pco_data data = { 0 };
+   data.common.preamble.count = 2;
+
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   CHECK(shader);
+
+   /* First pco_opt runs before pco_bool: must not assert on 32b sh1 <- 1b ssa. */
+   pco_opt(shader);
+   pco_bool(shader);
+   pco_opt(shader);
+   pco_validate_shader(shader, "after back_prop_bool_preamble");
+
+   unsigned mov_to_sh1 = 0, write_sh1 = 0;
+   pco_foreach_instr_in_func (instr, pco_entrypoint(shader)) {
+      if (instr->num_dests == 1 &&
+          pco_ref_is_reg(instr->dest[0]) &&
+          pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_SHARED &&
+          pco_ref_get_reg_index(instr->dest[0]) == 1) {
+         ++write_sh1;
+         mov_to_sh1 += instr->op == PCO_OP_MOV;
+      }
+   }
+   CHECK(write_sh1 == 1);
+   CHECK(mov_to_sh1 == 0);
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
+static void
+check_pco_divergence(void)
+{
+   test_case = "pco_divergence";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "pco_divergence");
+   nir_def *ff_op = nir_load_front_face_op_pco(&b);
+   nir_def *clamp = nir_load_depth_clamp_range_pco(&b);
+   nir_def *face_ccw = nir_load_face_ccw_pco(&b);
+   nir_def *tile = nir_load_tile_coord_pco(&b, 2);
+   nir_def *samp_u = nir_load_packed_sample_location_pco(&b, nir_imm_int(&b, 0));
+   nir_def *samp_d =
+      nir_load_packed_sample_location_pco(&b, nir_channel(&b, tile, 0));
+
+   nir_def *acc = nir_iadd(&b, ff_op, nir_channel(&b, clamp, 0));
+   acc = nir_iadd(&b, acc, face_ccw);
+   acc = nir_iadd(&b, acc, samp_u);
+   acc = nir_iadd(&b, acc, samp_d);
+   nir_frag_store_pco(&b, acc, .base = 0);
+
+   nir_divergence_analysis(b.shader);
+   CHECK(!ff_op->divergent);
+   CHECK(!clamp->divergent);
+   CHECK(face_ccw->divergent);
+   CHECK(tile->divergent);
+   CHECK(!samp_u->divergent);
+   CHECK(samp_d->divergent);
+
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
 int
 main(void)
 {
@@ -148,6 +259,10 @@ main(void)
    check_trans_conv_f2f16(ctx, nir_op_f2f16_rtne, false);
    check_trans_conv_f2f16(ctx, nir_op_f2f16_rtz, true);
    check_trans_conv_f2f16(ctx, nir_op_f2f16, true);
+   check_lower_vec_load_preamble(1);
+   check_lower_vec_load_preamble(16);
+   check_back_prop_bool_preamble(ctx);
+   check_pco_divergence();
 
    ralloc_free(ctx);
    glsl_type_singleton_decref();
