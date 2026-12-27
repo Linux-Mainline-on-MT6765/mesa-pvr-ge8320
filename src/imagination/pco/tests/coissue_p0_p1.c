@@ -239,9 +239,9 @@ static void test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       for (unsigned kind = 0; kind < ARRAY_SIZE(operands); ++kind) {
          struct test_binary baseline;
-         const char *const modes[] = { NULL, "0", "1" };
+         const char *const modes[] = { "0", NULL, "1" };
          for (unsigned mode = 0; mode < ARRAY_SIZE(modes); ++mode) {
-            const bool enabled = mode == 2;
+            const bool enabled = mode != 0;
             set_test_option("PCO_COISSUE", modes[mode]);
             pco_ctx *case_ctx = cases[i].other ? other_gpu : cases[i].no_ctx ? NULL : ctx;
             pco_builder b = make_builder(case_ctx);

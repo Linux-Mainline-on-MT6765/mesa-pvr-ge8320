@@ -112,11 +112,17 @@ enum pco_perf_option {
    PCO_PERF_DELAY_WDF = BITFIELD_BIT(1),
    PCO_PERF_FUSE_DITRP = BITFIELD_BIT(2),
    PCO_PERF_F16SOP = BITFIELD_BIT(3),
+   PCO_PERF_PREAMBLE = BITFIELD_BIT(4),
 };
 
 static inline bool pco_coissue_enabled(void)
 {
-   return debug_get_bool_option("PCO_COISSUE", false);
+   return debug_get_bool_option("PCO_COISSUE", true);
+}
+
+static inline bool pco_preamble_enabled(void)
+{
+   return debug_get_bool_option("PCO_PREAMBLE", true);
 }
 
 static inline bool pco_f16sop_enabled(void)
