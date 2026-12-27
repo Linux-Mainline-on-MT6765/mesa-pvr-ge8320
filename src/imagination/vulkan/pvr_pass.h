@@ -48,6 +48,11 @@ struct pvr_render_pass_attachment {
    bool is_stencil;
    bool need_eot;
 
+   /* Whether a full image clear before the render pass may be replaced by a
+    * clear of this attachment, as far as aliasing and layouts are concerned.
+    */
+   bool can_fold_clear;
+
    uint32_t resolve_target;
    uint32_t index;
 };
@@ -101,6 +106,26 @@ struct pvr_render_subpass {
 };
 
 #define PVR_RENDER_PASS_MAX_CLEAR_VARIANTS 4
+
+/* Layouts an image can have between a clear and the render pass it is folded
+ * into. This leaves out the layouts which allow something else to read the
+ * image in the meantime, e.g. a presentation engine or a read-only attachment
+ * which is also sampled.
+ */
+static inline bool pvr_layout_allows_clear_folding(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_GENERAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}
 
 struct pvr_render_pass {
    struct vk_object_base base;

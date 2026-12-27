@@ -510,6 +510,40 @@ static VkResult pvr_process_graphics_cmd(struct pvr_queue *queue,
    return VK_SUCCESS;
 }
 
+/* The clears of an empty transfer list were folded into a later render. Give
+ * the transfer stage the signal it would have had with them, or a barrier from
+ * it would miss the waits which the clears were meant to consume.
+ */
+static VkResult
+pvr_submit_empty_transfer(struct pvr_queue *queue,
+                          struct pvr_submit_boundary *boundary)
+{
+   const enum pvr_job_type stage = PVR_JOB_TYPE_TRANSFER;
+   struct vk_sync_wait waits[2];
+   struct vk_sync *wait, *signal;
+   uint32_t count = 0;
+
+   /* Without a new wait, the signal of the previous transfer job will do. */
+   if (!queue->next_job_wait_sync[stage])
+      return VK_SUCCESS;
+
+   VkResult result = pvr_prepare_job_wait(queue, boundary, stage, &wait);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pvr_append_binary_wait(waits, &count, wait);
+   pvr_append_binary_wait(waits, &count, queue->last_job_signal_sync[stage]);
+   result = pvr_join_waits(queue, waits, count, &signal);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* No job entered the transfer context, so the next one can't rely on its
+    * ordering and has to wait itself.
+    */
+   pvr_update_job_syncs(queue, boundary, stage, signal, false);
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_submit_simple_job(struct pvr_queue *queue,
                                      struct pvr_submit_boundary *boundary,
                                      struct pvr_sub_cmd *sub,
@@ -518,9 +552,8 @@ static VkResult pvr_submit_simple_job(struct pvr_queue *queue,
    const bool transfer = stage == PVR_JOB_TYPE_TRANSFER;
    struct vk_sync *wait, *signal;
 
-   /* An empty transfer list produces no ioctl or completion fence. */
    if (transfer && list_is_empty(sub->transfer.transfer_cmds))
-      return VK_SUCCESS;
+      return pvr_submit_empty_transfer(queue, boundary);
 
    VkResult result = pvr_prepare_job_wait(queue, boundary, stage, &wait);
    if (result != VK_SUCCESS)

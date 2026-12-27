@@ -252,6 +252,101 @@ static void test_binary_multi_wait(void)
    CHECK(live == 0 && !q.completion_wait_sync);
 }
 
+/* Folding a clear into a render can leave a transfer sub-command empty. The
+ * waits of the clear still have to reach the render through the barriers.
+ */
+static void test_folded_clear(void)
+{
+   struct queue_fixture f;
+   struct pvr_queue q = make_queue(&f, false);
+   struct pvr_cmd_buffer cb = { 0 };
+   struct pvr_rt_dataset *rt = NULL;
+   struct pvr_render_state render_state = { .layers = 1 };
+   struct list_head no_cmds, copy_cmds, entry;
+   struct pvr_sub_cmd folded = { .type = PVR_SUB_CMD_TYPE_TRANSFER,
+                                 .transfer.transfer_cmds = &no_cmds };
+   struct pvr_sub_cmd copy = { .type = PVR_SUB_CMD_TYPE_TRANSFER,
+                               .transfer.transfer_cmds = &copy_cmds };
+   struct pvr_sub_cmd cdm = { .type = PVR_SUB_CMD_TYPE_COMPUTE };
+   struct pvr_sub_cmd to_transfer = { .type = PVR_SUB_CMD_TYPE_EVENT,
+      .event = { .type = PVR_EVENT_TYPE_BARRIER,
+                 .barrier = { .wait_for_stage_mask = PVR_PIPELINE_STAGE_COMPUTE_BIT,
+                              .wait_at_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT } } };
+   struct pvr_sub_cmd to_frag = { .type = PVR_SUB_CMD_TYPE_EVENT,
+      .event = { .type = PVR_EVENT_TYPE_BARRIER,
+                 .barrier = { .wait_for_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+                              .wait_at_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT } } };
+   struct pvr_sub_cmd gfx = { .type = PVR_SUB_CMD_TYPE_GRAPHICS,
+                              .gfx = { .rstate = &render_state, .view_mask = 1,
+                                 .job = { .run_frag = true, .geometry_terminate = true,
+                                    .view_state = { .rt_datasets = &rt, .view_index = 7 },
+                                    .ds = { .addr.addr = 0x1000, .layer_size = 0x2000,
+                                            .base_array_layer = 1 } } } };
+   struct vk_command_buffer *cbs[] = { &cb.vk };
+   struct mock_sync external = { .vk.type = &f.physical_ws.syncobj_type };
+   struct mock_sync fence = { .vk.type = &f.physical_ws.syncobj_type };
+   struct vk_sync_wait wait = { &external.vk, VK_PIPELINE_STAGE_2_CLEAR_BIT, 0 };
+   struct vk_sync_signal signal = { &fence.vk, VK_PIPELINE_STAGE_2_CLEAR_BIT, 0 };
+
+   jobs = 0;
+   memset(seen, 0, sizeof(seen));
+   memset(fifo, 0, sizeof(fifo));
+   recorded = &gfx.gfx.job;
+   list_inithead(&no_cmds);
+   list_inithead(&copy_cmds);
+   list_addtail(&entry, &copy_cmds);
+   publish(&external.vk, EXTERNAL, 0);
+
+   CASE("folded clear forwards its semaphore wait");
+   list_inithead(&cb.sub_cmds);
+   list_addtail(&folded.link, &cb.sub_cmds);
+   list_addtail(&to_frag.link, &cb.sub_cmds);
+   list_addtail(&gfx.link, &cb.sub_cmds);
+   CHECK(submit(&q, cbs, 1, &wait, &signal) == VK_SUCCESS);
+   CHECK(!fifo[PVR_JOB_TYPE_TRANSFER]);
+   CHECK(seen[PVR_JOB_TYPE_FRAG] & EXTERNAL);
+   CHECK(!(seen[PVR_JOB_TYPE_GEOM] & EXTERNAL));
+   CHECK(fence.deps & EXTERNAL);
+   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+
+   /* Nothing can order the copy after the wait except the wait itself. */
+   CASE("transfer after a folded clear still waits");
+   list_addtail(&copy.link, &cb.sub_cmds);
+   CHECK(submit(&q, cbs, 1, &wait, NULL) == VK_SUCCESS);
+   CHECK(seen[PVR_JOB_TYPE_FRAG] & EXTERNAL);
+   CHECK(seen[PVR_JOB_TYPE_TRANSFER] == EXTERNAL);
+   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+
+   /* copy, compute, barrier, folded clear, barrier, render: the clear came after
+    * both of the jobs, so the render has to as well.
+    */
+   CASE("folded clear keeps the previous transfer");
+   list_del(&copy.link);
+   list_add(&to_transfer.link, &cb.sub_cmds);
+   list_add(&cdm.link, &cb.sub_cmds);
+   list_add(&copy.link, &cb.sub_cmds);
+   CHECK(submit(&q, cbs, 1, NULL, NULL) == VK_SUCCESS);
+   CHECK((seen[PVR_JOB_TYPE_FRAG] & fifo[PVR_JOB_TYPE_TRANSFER]) ==
+         fifo[PVR_JOB_TYPE_TRANSFER]);
+   CHECK((seen[PVR_JOB_TYPE_FRAG] & fifo[PVR_JOB_TYPE_COMPUTE]) ==
+         fifo[PVR_JOB_TYPE_COMPUTE]);
+   CHECK(idle_queue(&q) == VK_SUCCESS && live == 0);
+
+   CASE("folded clear without waits submits nothing");
+   list_inithead(&cb.sub_cmds);
+   list_addtail(&folded.link, &cb.sub_cmds);
+   const unsigned null_jobs_before = null_jobs;
+   CHECK(submit(&q, cbs, 1, NULL, NULL) == VK_SUCCESS);
+   CHECK(null_jobs == null_jobs_before && live == 0);
+
+   CASE("folded clear with a failing join");
+   fail_null_job = null_jobs + 2; /* The first one joins the submit waits. */
+   CHECK(submit(&q, cbs, 1, &wait, NULL) == VK_ERROR_DEVICE_LOST);
+   fail_null_job = 0;
+   pvr_queue_finish(&q);
+   CHECK(live == 0);
+}
+
 int main(void)
 {
    CASE("mixed submit chain");
@@ -392,6 +487,7 @@ int main(void)
    fail_render = false;
    fail_null_job = 0;
    test_binary_multi_wait();
+   test_folded_clear();
    puts("PVR queue mock: PASS");
    return 0;
 }

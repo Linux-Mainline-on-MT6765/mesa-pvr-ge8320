@@ -1494,9 +1494,11 @@ static VkResult pvr_clear_image(struct pvr_cmd_buffer *cmd_buffer,
    if (rect || flags || image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT || image->plane_count != 1 ||
+       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
        (image->vk.aspects != VK_IMAGE_ASPECT_COLOR_BIT &&
         image->vk.aspects != VK_IMAGE_ASPECT_DEPTH_BIT) ||
        range->aspectMask != image->vk.aspects ||
+       !pvr_clear_value_matches_transfer(image->vk.format, value) ||
        cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        state->pending_clear_count == ARRAY_SIZE(state->pending_clears)) {
       return VK_SUCCESS;

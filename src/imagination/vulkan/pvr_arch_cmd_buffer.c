@@ -4306,6 +4306,28 @@ pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
                                     uint32_t src_stage_mask,
                                     uint32_t dst_stage_mask);
 
+/* Whether the image of an attachment shares memory with another attachment. */
+static bool
+pvr_attachment_is_aliased(struct pvr_image_view *const *attachments,
+                          uint32_t attachment_count,
+                          uint32_t index)
+{
+   const struct pvr_image *image =
+      pvr_image_view_get_image(attachments[index]);
+
+   for (uint32_t i = 0; i < attachment_count; i++) {
+      const struct pvr_image *other = pvr_image_view_get_image(attachments[i]);
+
+      if (i != index &&
+          image->dev_addr.addr < other->dev_addr.addr + other->total_size &&
+          other->dev_addr.addr < image->dev_addr.addr + image->total_size) {
+         return true;
+      }
+   }
+
+   return false;
+}
+
 /**
  * \brief Replaces preceding full image clears by clears of the render pass.
  *
@@ -4328,6 +4350,7 @@ pvr_fold_pending_clears(struct pvr_cmd_buffer *cmd_buffer,
                         VkClearValue clear_values[static PVR_MAX_PENDING_CLEARS],
                         uint32_t *mask_out)
 {
+   const struct pvr_render_subpass *subpass = &pass->subpasses[0];
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_transfer_cmd *folded[PVR_MAX_PENDING_CLEARS];
    const struct pvr_render_pass *variant;
@@ -4341,7 +4364,21 @@ pvr_fold_pending_clears(struct pvr_cmd_buffer *cmd_buffer,
       return pass;
    }
 
-   for (uint32_t i = 0; i < pass->attachment_count; i++) {
+   /* Attachments which the subpass doesn't use are neither loaded nor stored.
+    * There are no variants for passes with more subpasses or colors.
+    */
+   const uint32_t used_attachments[] = {
+      subpass->color_count == 1 ? subpass->color_attachments[0]
+                                : VK_ATTACHMENT_UNUSED,
+      subpass->depth_stencil_attachment,
+   };
+
+   for (uint32_t u = 0; u < ARRAY_SIZE(used_attachments); u++) {
+      const uint32_t i = used_attachments[u];
+
+      if (i == VK_ATTACHMENT_UNUSED)
+         continue;
+
       const struct pvr_render_pass_attachment *attachment =
          &pass->attachments[i];
       const struct pvr_image_view *iview = attachments[i];
@@ -4349,11 +4386,13 @@ pvr_fold_pending_clears(struct pvr_cmd_buffer *cmd_buffer,
 
       if (attachment->load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
           attachment->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+          !attachment->can_fold_clear ||
           iview->vk.format != image->format ||
           attachment->vk_format != image->format || render_area->offset.x ||
           render_area->offset.y ||
           render_area->extent.width != image->extent.width ||
-          render_area->extent.height != image->extent.height) {
+          render_area->extent.height != image->extent.height ||
+          pvr_attachment_is_aliased(attachments, pass->attachment_count, i)) {
          continue;
       }
 
@@ -4370,16 +4409,8 @@ pvr_fold_pending_clears(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
 
-   /* An image can't be used by more than one attachment. */
-   if (!mask || util_bitcount(mask) != folded_count)
+   if (!mask)
       return pass;
-
-   for (uint32_t i = 1; i < folded_count; i++) {
-      for (uint32_t j = 0; j < i; j++) {
-         if (folded[i] == folded[j])
-            return pass;
-      }
-   }
 
    variant =
       pvr_arch_render_pass_get_clear_variant(cmd_buffer->device, pass, mask);
@@ -10605,6 +10636,19 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    return VK_SUCCESS;
 }
 
+/* A clear may only move past a barrier for its image if nothing outside of the
+ * command buffer can get to see the image because of it.
+ */
+static bool
+pvr_barrier_allows_clear_folding(const VkImageMemoryBarrier2 *barrier)
+{
+   return barrier->srcQueueFamilyIndex == barrier->dstQueueFamilyIndex &&
+          (barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+           pvr_layout_allows_clear_folding(barrier->oldLayout)) &&
+          (barrier->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+           pvr_layout_allows_clear_folding(barrier->newLayout));
+}
+
 /* This is just enough to handle vkCmdPipelineBarrier().
  * TODO: Complete?
  */
@@ -10639,10 +10683,19 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
 
    for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
-      vk_src_stage_mask |=
-         pDependencyInfo->pImageMemoryBarriers[i].srcStageMask;
-      vk_dst_stage_mask |=
-         pDependencyInfo->pImageMemoryBarriers[i].dstStageMask;
+      const VkImageMemoryBarrier2 *barrier =
+         &pDependencyInfo->pImageMemoryBarriers[i];
+
+      vk_src_stage_mask |= barrier->srcStageMask;
+      vk_dst_stage_mask |= barrier->dstStageMask;
+
+      if (!pvr_barrier_allows_clear_folding(barrier)) {
+         VK_FROM_HANDLE(pvr_image, image, barrier->image);
+
+         pvr_arch_cmd_buffer_drop_pending_clears(cmd_buffer,
+                                                 image->dev_addr,
+                                                 image->total_size);
+      }
    }
 
    src_stage_mask = pvr_stage_mask_src(vk_src_stage_mask);

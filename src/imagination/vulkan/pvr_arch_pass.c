@@ -857,6 +857,13 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       attachment->sample_count = desc->samples;
       attachment->index = i;
 
+      /* The final layout doesn't matter, as that transition happens after the
+       * attachment has been stored.
+       */
+      attachment->can_fold_clear =
+         !(desc->flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) &&
+         pvr_layout_allows_clear_folding(desc->initialLayout);
+
       /* On cores without gs_rta_support, PBE resolves might depend on writes
        * that occur within the deferred RTA clears that happen after the PBE has
        * written. Since the driver doesn't know at renderpass creation whether
@@ -923,8 +930,12 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       if (desc->pDepthStencilAttachment) {
          uint32_t index = desc->pDepthStencilAttachment->attachment;
 
-         if (index != VK_ATTACHMENT_UNUSED)
+         if (index != VK_ATTACHMENT_UNUSED) {
             subpass->sample_count = pass->attachments[index].sample_count;
+            pass->attachments[index].can_fold_clear &=
+               pvr_layout_allows_clear_folding(
+                  desc->pDepthStencilAttachment->layout);
+         }
 
          subpass->depth_stencil_attachment = index;
       } else {
@@ -970,6 +981,10 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
             if (subpass->color_attachments[j] == VK_ATTACHMENT_UNUSED)
                continue;
+
+            pass->attachments[subpass->color_attachments[j]].can_fold_clear &=
+               pvr_layout_allows_clear_folding(
+                  desc->pColorAttachments[j].layout);
 
             if (subpass->sample_count == VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM) {
                uint32_t index;
@@ -1146,6 +1161,43 @@ pvr_clear_variant_is_compatible(const struct pvr_renderpass_hwsetup *setup,
    return true;
 }
 
+/* The variant replaces clears of the attachments, so it has to clear and store
+ * each of them.
+ */
+static bool
+pvr_clear_variant_covers_mask(const struct pvr_render_pass *variant,
+                              uint32_t attachment_mask)
+{
+   const struct pvr_renderpass_hwsetup_render *render =
+      &variant->hw_setup->renders[0];
+
+   u_foreach_bit (i, attachment_mask) {
+      bool clear = false;
+      bool store = false;
+
+      if (variant->attachments[i].aspects == VK_IMAGE_ASPECT_DEPTH_BIT) {
+         clear = render->ds_attach_idx == i &&
+                 render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         store = render->ds_attach_idx == i && render->depth_store;
+      } else if (variant->attachments[i].aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+         for (uint32_t j = 0; j < render->color_init_count; j++) {
+            clear |= render->color_init[j].index == i &&
+                     render->color_init[j].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         }
+
+         for (uint32_t j = 0; j < render->eot_surface_count; j++) {
+            store |= render->eot_surfaces[j].attachment_idx == i &&
+                     !render->eot_surfaces[j].need_resolve;
+         }
+      }
+
+      if (!clear || !store)
+         return false;
+   }
+
+   return true;
+}
+
 static struct pvr_render_pass *
 pvr_clear_variant_create(struct pvr_device *device,
                          const struct pvr_render_pass *pass,
@@ -1192,7 +1244,8 @@ pvr_clear_variant_create(struct pvr_device *device,
       return NULL;
    }
 
-   if (!pvr_clear_variant_is_compatible(pass->hw_setup, variant->hw_setup)) {
+   if (!pvr_clear_variant_is_compatible(pass->hw_setup, variant->hw_setup) ||
+       !pvr_clear_variant_covers_mask(variant, attachment_mask)) {
       pvr_clear_variant_destroy(device, variant);
       return NULL;
    }

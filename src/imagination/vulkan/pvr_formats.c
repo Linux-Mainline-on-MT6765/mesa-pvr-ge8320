@@ -222,6 +222,52 @@ void pvr_get_hw_clear_color(
    COPY_4V(packed_out, packed_val.u32);
 }
 
+/**
+ * \brief Checks that a render clears to the same bits as a transfer clear.
+ *
+ * Transfers round UNORM values half up, see pvr_float_to_ufixed(), but
+ * pvr_get_hw_clear_color() rounds them half to even. Other color formats may
+ * also be packed differently, so only the ones known to match are accepted.
+ *
+ * The conversion of the depth is up to the hardware in renders. Only trust it
+ * for the ends of the range, which are exact in every format.
+ *
+ * \param[in] vk_format Format of the image, with a single aspect.
+ * \param[in] value     Clear value.
+ */
+bool pvr_clear_value_matches_transfer(VkFormat vk_format,
+                                      const VkClearValue *value)
+{
+   switch (vk_format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+      for (uint32_t i = 0; i < ARRAY_SIZE(value->color.float32); i++) {
+         const float channel = value->color.float32[i];
+
+         if (!isfinite(channel))
+            return false;
+
+         if (channel > 0.0f && channel < 1.0f &&
+             (uint32_t)floor((double)(channel * 255.0f) + 0.5) !=
+                f32_to_unorm8(channel)) {
+            return false;
+         }
+      }
+      return true;
+
+   case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   case VK_FORMAT_D32_SFLOAT:
+      /* Compare the bits to refuse -0.0. */
+      return fui(value->depthStencil.depth) == fui(0.0f) ||
+             fui(value->depthStencil.depth) == fui(1.0f);
+
+   default:
+      return false;
+   }
+}
+
 #undef APPLY_FUNC_4V
 #undef f32_to_unorm8
 #undef f32_to_unorm16
