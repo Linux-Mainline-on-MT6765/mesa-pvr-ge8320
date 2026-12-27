@@ -1947,14 +1947,17 @@ bool pco_nir_opt_discard_exit(nir_shader *shader, const pco_fs_data *fs)
    nir_pop_if(&b, nif);
    nir_cf_reinsert(&skipped, nir_before_cf_list(&nif->else_list));
 
-   /* Discarded pixels never use the skipped results, zero is good enough. */
+   /* Discarded pixels never use the skipped results; leaving the then-branch
+    * empty with an undef phi source avoids emitting a dummy else block and
+    * zero-init copy after from-SSA lowering.
+    */
    util_dynarray_foreach (&outside, nir_def *, _def) {
       nir_def *def = *_def;
 
-      b.cursor = nir_after_block(nir_if_last_then_block(nif));
-      nir_def *zero = nir_imm_zero(&b, def->num_components, def->bit_size);
+      b.cursor = nir_before_cf_node(&nif->cf_node);
+      nir_def *undef = nir_undef(&b, def->num_components, def->bit_size);
       b.cursor = nir_before_instr(end);
-      nir_def *phi = nir_if_phi(&b, zero, def);
+      nir_def *phi = nir_if_phi(&b, undef, def);
 
       nir_foreach_use_safe (src, def) {
          nir_instr *use = nir_src_use_instr(src);

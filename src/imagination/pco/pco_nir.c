@@ -1360,6 +1360,24 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
 static bool
 lower_phi_with_undefs(nir_builder *b, nir_phi_instr *phi, UNUSED void *cb_data)
 {
+   /* An if-merge phi with at least one defined source has every definition
+    * strictly before the merge block in linear order, so nir_convert_from_ssa
+    * can omit the undef predecessor copy without breaking PCO's linear live
+    * ranges (unlike loop-header or all-undef phis).
+    */
+   nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
+   if (prev && prev->type == nir_cf_node_if) {
+      bool has_def = false;
+      nir_foreach_phi_src (phi_src, phi) {
+         if (!nir_src_is_undef(phi_src->src)) {
+            has_def = true;
+            break;
+         }
+      }
+      if (has_def)
+         return false;
+   }
+
    bool progress = false;
    nir_foreach_phi_src (phi_src, phi) {
       if (nir_src_is_undef(phi_src->src)) {

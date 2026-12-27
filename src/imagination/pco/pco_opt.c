@@ -267,6 +267,21 @@ static bool is_plain_vreg_alu(pco_instr *instr)
    }
 }
 
+static bool is_plain_vreg_pck(pco_instr *instr)
+{
+   if (instr->parent_func->parent_shader->stage != MESA_SHADER_FRAGMENT ||
+       instr->parent_func->parent_shader->is_internal || is_skip_target(instr) ||
+       instr->op != PCO_OP_PCK)
+      return false;
+
+   return pco_ref_is_scalar(instr->dest[0]) &&
+          pco_ref_get_bits(instr->dest[0]) == 32 &&
+          pco_instr_has_default_exec(instr) &&
+          (!pco_instr_has_end(instr) || !pco_instr_get_end(instr)) &&
+          (!pco_instr_has_atom(instr) || !pco_instr_get_atom(instr)) &&
+          (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr));
+}
+
 static bool is_plain_vreg_copy(pco_instr *instr)
 {
    return instr->op == PCO_OP_MBYP &&
@@ -351,7 +366,8 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
       return false;
 
    if (use->instr->op != PCO_OP_MOV && !can_fuse_sat(instr, use) &&
-       !(is_plain_vreg_alu(instr) && is_plain_vreg_copy(use->instr) &&
+       !((is_plain_vreg_alu(instr) || is_plain_vreg_pck(instr)) &&
+         is_plain_vreg_copy(use->instr) &&
          pco_ref_is_vreg(use->instr->dest[0]) &&
          !pco_ref_has_mods_set(*pdest_to) &&
          instr->parent_block == use->instr->parent_block &&
@@ -379,7 +395,12 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
 
    if (pco_ref_is_reg(*pdest_from) &&
        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
-      if (instr->op != PCO_OP_PCK || !pco_ref_is_scalar(*pdest_from) ||
+      bool allow_pixout =
+         instr->op == PCO_OP_PCK ||
+         (instr->op == PCO_OP_MBYP && !is_skip_target(instr) &&
+          pco_instr_has_plain_scalar_alu_shape(instr) &&
+          pco_instr_get_exec_cnd(instr) == pco_instr_get_exec_cnd(use->instr));
+      if (!allow_pixout || !pco_ref_is_scalar(*pdest_from) ||
           !pco_ref_is_scalar(*pdest_to) ||
           instr->parent_block != use->instr->parent_block)
          return false;
