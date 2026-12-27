@@ -489,7 +489,7 @@ bool powervr_context_orphan_buffer(struct powervr_context *ctx,
    pvr_dev_addr_t new_addr;
    uint32_t page_size;
 
-   if (!ctx->timeline || ctx->num_pending_waits || screen->num_unpublished ||
+   if (!ctx->timeline || ctx->num_pending_waits ||
        !res->bo || !res->vma || res->cpu_offset || res->scanout ||
        pvr_drm_bo_is_shared(res->bo) ||
        powervr_context_reset_status(ctx) != PIPE_NO_RESET)
