@@ -122,6 +122,7 @@ typedef struct _pco_fs_data {
       bool depth_feedback;
       bool depth_clamp;
       bool discard;
+      bool demote; /* The app discards, not just synthetic checks. */
       bool sample_shading;
       bool sample_locations;
       bool alpha_to_coverage;

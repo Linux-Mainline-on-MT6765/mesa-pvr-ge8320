@@ -20,6 +20,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stdlib.h>
 
 /** Source use. */
 struct pco_use {
@@ -267,6 +268,21 @@ static bool is_plain_vreg_alu(pco_instr *instr)
    }
 }
 
+static bool is_plain_vreg_pck(pco_instr *instr)
+{
+   if (instr->parent_func->parent_shader->stage != MESA_SHADER_FRAGMENT ||
+       instr->parent_func->parent_shader->is_internal || is_skip_target(instr) ||
+       instr->op != PCO_OP_PCK)
+      return false;
+
+   return pco_ref_is_scalar(instr->dest[0]) &&
+          pco_ref_get_bits(instr->dest[0]) == 32 &&
+          pco_instr_has_default_exec(instr) &&
+          (!pco_instr_has_end(instr) || !pco_instr_get_end(instr)) &&
+          (!pco_instr_has_atom(instr) || !pco_instr_get_atom(instr)) &&
+          (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr));
+}
+
 static bool is_plain_vreg_copy(pco_instr *instr)
 {
    return instr->op == PCO_OP_MBYP &&
@@ -276,6 +292,52 @@ static bool is_plain_vreg_copy(pco_instr *instr)
           pco_ref_get_bits(instr->dest[0]) == 32 &&
           !pco_ref_has_mods_set(instr->dest[0]) &&
           !pco_ref_has_mods_set(instr->src[0]);
+}
+
+/* Results tracked by a dependent read counter are written asynchronously by
+ * the backend. */
+static bool is_drc_write(pco_instr *instr)
+{
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_drc(*psrc))
+         return true;
+   }
+
+   return false;
+}
+
+/**
+ * \brief Checks if a saturate can become a modifier of its only source.
+ *
+ * nir_op_fsat is translated to fadd.sat x, 0. All of the float main ops go
+ * through the same output saturation, so set it on the instruction writing x.
+ *
+ * The saturate may already write a mutable register, whose write can't be moved
+ * over other instructions.
+ *
+ * \param[in] instr Instruction writing x.
+ * \param[in] use The only use of x.
+ * \return True if the saturate can be back-propagated.
+ */
+static bool can_fuse_sat(pco_instr *instr, const struct pco_use *use)
+{
+   pco_instr *sat = use->instr;
+
+   if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
+       instr->op != PCO_OP_FMAD)
+      return false;
+
+   if (sat->op != PCO_OP_FADD || !pco_instr_get_sat(sat) ||
+       use->psrc != &sat->src[0] ||
+       !pco_refs_are_equal(sat->src[1], pco_zero, true))
+      return false;
+
+   if (is_skip_target(instr) || is_skip_target(sat))
+      return false;
+
+   return pco_ref_is_ssa(sat->dest[0]) ||
+          (instr->parent_block == sat->parent_block &&
+           pco_next_instr(instr) == sat);
 }
 
 /**
@@ -304,8 +366,9 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    if (pco_ref_has_mods_set(*use->psrc))
       return false;
 
-   if (use->instr->op != PCO_OP_MOV &&
-       !(is_plain_vreg_alu(instr) && is_plain_vreg_copy(use->instr) &&
+   if (use->instr->op != PCO_OP_MOV && !can_fuse_sat(instr, use) &&
+       !((is_plain_vreg_alu(instr) || is_plain_vreg_pck(instr)) &&
+         is_plain_vreg_copy(use->instr) &&
          pco_ref_is_vreg(use->instr->dest[0]) &&
          !pco_ref_has_mods_set(*pdest_to) &&
          instr->parent_block == use->instr->parent_block &&
@@ -315,14 +378,63 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    if (!can_back_prop_instr(instr, use->instr))
       return false;
 
+   /* Back-propagation moves the consumer's destination into the producer, so
+    * the producer must execute under the same condition as the consumer.
+    * Otherwise a predicated instruction in an if body would copy its exec_cnd
+    * onto a producer in an earlier block, where the predicate is not set yet.
+    * Equal predicate codes are not enough: the predicate must be the same
+    * reaching definition, so only fuse within one block with no P0 write in
+    * between.
+    */
+   const bool to_has_exec = pco_instr_has_exec_cnd(instr);
+   const bool from_has_exec = pco_instr_has_exec_cnd(use->instr);
+   if (to_has_exec != from_has_exec ||
+       (to_has_exec &&
+        pco_instr_get_exec_cnd(instr) != pco_instr_get_exec_cnd(use->instr)))
+      return false;
+
+   if (to_has_exec) {
+      if (instr->parent_block != use->instr->parent_block)
+         return false;
+
+      for (pco_instr *between = pco_next_instr(instr);
+           between && between != use->instr;
+           between = pco_next_instr(between)) {
+         pco_foreach_instr_dest (pdest, between) {
+            if (pco_ref_is_pred(*pdest) &&
+                pco_ref_get_pred(*pdest) == PCO_PRED_P0)
+               return false;
+         }
+      }
+   }
+
    pco_ref *pdest_from = &use->instr->dest[0];
 
    if (pco_ref_is_idx_reg(*pdest_from))
       return false;
 
+   if (pco_ref_get_bits(*pdest_from) != pco_ref_get_bits(*pdest_to))
+      return false;
+
+   /* Backend writes straight into shared registers corrupt preamble values on
+    * GE8320, so keep the result in a temp and let the mov write the shared.
+    */
+   if (pco_ref_is_reg(*pdest_from) &&
+       pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_SHARED &&
+       is_drc_write(instr))
+      return false;
+
    if (pco_ref_is_reg(*pdest_from) &&
        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
-      return false;
+      bool allow_pixout =
+         instr->op == PCO_OP_PCK ||
+         (instr->op == PCO_OP_MBYP && !is_skip_target(instr) &&
+          pco_instr_has_plain_scalar_alu_shape(instr) &&
+          pco_instr_get_exec_cnd(instr) == pco_instr_get_exec_cnd(use->instr));
+      if (!allow_pixout || !pco_ref_is_scalar(*pdest_from) ||
+          !pco_ref_is_scalar(*pdest_to) ||
+          instr->parent_block != use->instr->parent_block)
+         return false;
 
       bool has_isp_fb = false;
 
@@ -334,6 +446,23 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
             has_isp_fb = true;
             break;
          }
+
+         pco_foreach_instr_dest (pdest, rev_instr) {
+            if (pco_ref_is_reg(*pdest) &&
+                pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_PIXOUT) {
+               has_isp_fb = true;
+               break;
+            }
+         }
+         pco_foreach_instr_src (psrc, rev_instr) {
+            if (pco_ref_is_reg(*psrc) &&
+                pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_PIXOUT) {
+               has_isp_fb = true;
+               break;
+            }
+         }
+         if (has_isp_fb)
+            break;
       }
 
       if (has_isp_fb)
@@ -895,6 +1024,505 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
       }
 
       ralloc_free(uses);
+   }
+
+   return progress;
+}
+
+/**
+ * \brief Removes redundant post-RA self-copies (mbyp rX, rX).
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_dce_self_copies(pco_shader *shader)
+{
+   assert(!shader->is_grouped);
+
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (instr->op != PCO_OP_MBYP ||
+             !pco_instr_has_plain_scalar_alu_shape(instr))
+            continue;
+
+         if (instr->link.prev != &instr->parent_block->instrs &&
+             list_entry(instr->link.prev, pco_instr, link)->op ==
+                PCO_OP_BR_SKIP_NEXT)
+            continue;
+
+         pco_ref dest = instr->dest[0];
+         pco_ref src = instr->src[0];
+         if (!pco_ref_is_hwreg(dest) || !pco_ref_is_hwreg(src) ||
+             (dest.reg_class != PCO_REG_CLASS_TEMP &&
+              dest.reg_class != PCO_REG_CLASS_VTXIN) ||
+             pco_ref_has_mods_set(dest) || pco_ref_has_mods_set(src) ||
+             !pco_refs_are_equal(dest, src, true))
+            continue;
+
+         pco_instr_delete(instr);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
+/* Maximum hardware-encodable DITR/DITRP float count (F_UINT4_POS_WRAP: 1..16). */
+#define PCO_DITR_MAX_FUSE_COUNT 16U
+
+struct ditr_cand {
+   pco_instr *instr;
+   unsigned order;
+   unsigned coeff_start;
+   unsigned count;
+};
+
+static bool
+ditr_is_fusible(const pco_instr *instr,
+                unsigned num_ssas,
+                unsigned max_count,
+                unsigned *out_coeff_start,
+                unsigned *out_count)
+{
+   if (instr->op != PCO_OP_DITR && instr->op != PCO_OP_DITRP)
+      return false;
+
+   const bool is_persp = instr->op == PCO_OP_DITRP;
+   if (instr->num_dests != 1 || instr->num_srcs != (is_persp ? 4U : 3U))
+      return false;
+
+   if (pco_instr_get_f16(instr))
+      return false;
+
+   if (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr))
+      return false;
+
+   enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
+   if (exec_cnd != PCO_EXEC_CND_E1_ZX && exec_cnd != PCO_EXEC_CND_EX_ZX)
+      return false;
+
+   pco_ref dest = instr->dest[0];
+   if (!pco_ref_is_ssa(dest) || dest.val >= num_ssas ||
+       pco_ref_has_mods_set(dest) || pco_ref_get_bits(dest) != 32)
+      return false;
+
+   pco_ref drc = instr->src[0];
+   if (!pco_ref_is_drc(drc) || pco_ref_has_mods_set(drc))
+      return false;
+
+   pco_ref coeffs = instr->src[1];
+   if (!pco_ref_is_hwreg(coeffs) ||
+       pco_ref_get_reg_class(coeffs) != PCO_REG_CLASS_COEFF ||
+       pco_ref_has_mods_set(coeffs))
+      return false;
+
+   if (is_persp) {
+      pco_ref wcoeffs = instr->src[2];
+      if (!pco_ref_is_hwreg(wcoeffs) ||
+          pco_ref_get_reg_class(wcoeffs) != PCO_REG_CLASS_COEFF ||
+          pco_ref_has_mods_set(wcoeffs))
+         return false;
+   }
+
+   pco_ref count_ref = instr->src[is_persp ? 3 : 2];
+   if (!pco_ref_is_imm(count_ref) || pco_ref_has_mods_set(count_ref))
+      return false;
+
+   unsigned count = pco_ref_get_imm(count_ref);
+   if (count == 0 || count > max_count || pco_ref_get_chans(dest) != count)
+      return false;
+
+   unsigned coeff_start = pco_ref_get_reg_index(coeffs);
+   unsigned coeff_chans = count * ROGUE_USC_COEFFICIENT_SET_SIZE;
+   if ((coeff_start % ROGUE_USC_COEFFICIENT_SET_SIZE) != 0 ||
+       pco_ref_get_chans(coeffs) != coeff_chans ||
+       coeff_start > ROGUE_MAX_REG_OFFSET ||
+       coeff_start + coeff_chans > ROGUE_MAX_REG_OFFSET + 1)
+      return false;
+
+   *out_coeff_start = coeff_start;
+   *out_count = count;
+   return true;
+}
+
+static bool
+ditr_attrs_match(const pco_instr *a, const pco_instr *b)
+{
+   if (a->op != b->op ||
+       pco_ref_get_drc(a->src[0]) != pco_ref_get_drc(b->src[0]) ||
+       pco_instr_get_itr_mode(a) != pco_instr_get_itr_mode(b) ||
+       pco_instr_get_sat(a) != pco_instr_get_sat(b) ||
+       pco_instr_get_sched(a) != pco_instr_get_sched(b) ||
+       pco_instr_get_exec_cnd(a) != pco_instr_get_exec_cnd(b) ||
+       pco_instr_get_f16(a) != pco_instr_get_f16(b))
+      return false;
+
+   if (a->op == PCO_OP_DITRP && !pco_refs_are_equal(a->src[2], b->src[2], true))
+      return false;
+
+   return true;
+}
+
+static bool
+instr_allows_ditr_window(const pco_instr *instr)
+{
+   if ((pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)))
+      return false;
+
+   if (pco_instr_has_exec_cnd(instr)) {
+      enum pco_exec_cnd cnd = pco_instr_get_exec_cnd(instr);
+      if (cnd != PCO_EXEC_CND_E1_ZX && cnd != PCO_EXEC_CND_EX_ZX)
+         return false;
+   }
+
+   switch (instr->op) {
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+   case PCO_OP_MOV:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOVS1:
+   case PCO_OP_MOVI32:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_FFLR:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FLOG:
+   case PCO_OP_FLOGCN:
+   case PCO_OP_FEXP:
+   case PCO_OP_IMADD32:
+   case PCO_OP_ADD64_32:
+   case PCO_OP_IMADD64:
+   case PCO_OP_SHIFT:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_IBFE:
+   case PCO_OP_UBFE:
+   case PCO_OP_BFI:
+   case PCO_OP_CBS:
+   case PCO_OP_FTB:
+   case PCO_OP_REV:
+   case PCO_OP_SHUFFLE:
+   case PCO_OP_COPYSIGN:
+   case PCO_OP_MSK_BBYP0S1:
+   case PCO_OP_BBYP0BM:
+   case PCO_OP_BBYP0BM_IMM32:
+   case PCO_OP_BBYP0S1:
+   case PCO_OP_MSK_LSL:
+   case PCO_OP_PCK:
+   case PCO_OP_PCK_PROG:
+   case PCO_OP_UNPCK:
+   case PCO_OP_BCSEL:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
+   case PCO_OP_TSTZ:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+      break;
+
+   default:
+      return false;
+   }
+
+   pco_foreach_instr_dest (pdest, instr) {
+      if (!pco_ref_is_ssa(*pdest) && !pco_ref_is_vreg(*pdest) &&
+          !pco_ref_is_null(*pdest))
+         return false;
+   }
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_drc(*psrc) || pco_ref_is_pred(*psrc))
+         return false;
+   }
+
+   return true;
+}
+
+static int
+cmp_ditr_cand_coeff(const void *pa, const void *pb)
+{
+   const struct ditr_cand *a = pa;
+   const struct ditr_cand *b = pb;
+   if (a->coeff_start != b->coeff_start)
+      return a->coeff_start < b->coeff_start ? -1 : 1;
+   return a->order < b->order ? -1 : (a->order > b->order ? 1 : 0);
+}
+
+static bool
+fuse_ditr_chunk(pco_func *func,
+                struct ditr_cand *chunk,
+                unsigned chunk_len)
+{
+   assert(chunk_len >= 2);
+
+   pco_instr *anchor = chunk[0].instr;
+   unsigned min_order = chunk[0].order;
+   unsigned total_count = 0;
+   for (unsigned i = 0; i < chunk_len; ++i) {
+      total_count += chunk[i].count;
+      if (chunk[i].order < min_order) {
+         min_order = chunk[i].order;
+         anchor = chunk[i].instr;
+      }
+   }
+
+   const bool is_persp = anchor->op == PCO_OP_DITRP;
+   unsigned base_coeff = chunk[0].coeff_start;
+   pco_ref merged_dest = pco_ref_new_ssa(func, 32, total_count);
+   pco_ref merged_coeffs =
+      pco_ref_hwreg_vec(base_coeff,
+                        PCO_REG_CLASS_COEFF,
+                        total_count * ROGUE_USC_COEFFICIENT_SET_SIZE);
+
+   pco_builder b = pco_builder_create(func, pco_cursor_before_instr(anchor));
+   pco_instr *fused = pco_instr_create(func, 1, is_persp ? 4 : 3);
+   fused->op = anchor->op;
+   fused->dest[0] = merged_dest;
+   fused->src[0] = anchor->src[0];
+   fused->src[1] = merged_coeffs;
+   if (is_persp) {
+      fused->src[2] = anchor->src[2];
+      fused->src[3] = pco_ref_val16(total_count);
+   } else {
+      fused->src[2] = pco_ref_val16(total_count);
+   }
+   pco_instr_set_exec_cnd(fused, pco_instr_get_exec_cnd(anchor));
+   pco_instr_set_itr_mode(fused, pco_instr_get_itr_mode(anchor));
+   pco_instr_set_sat(fused, pco_instr_get_sat(anchor));
+   pco_instr_set_sched(fused, pco_instr_get_sched(anchor));
+   pco_instr_set_f16(fused, pco_instr_get_f16(anchor));
+   pco_builder_insert_instr(&b, fused);
+
+   /* Map each original SSA dest to its lane offset in merged_dest. */
+   pco_builder after_b = pco_builder_create(func, pco_cursor_after_instr(fused));
+   enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(fused);
+
+   for (unsigned i = 0; i < chunk_len; ++i) {
+      pco_ref old_dest = chunk[i].instr->dest[0];
+      unsigned old_count = chunk[i].count;
+      unsigned lane_off =
+         (chunk[i].coeff_start - base_coeff) / ROGUE_USC_COEFFICIENT_SET_SIZE;
+
+      if (old_count == 1) {
+         pco_comp(&after_b, old_dest, merged_dest, pco_ref_val16(lane_off));
+         continue;
+      }
+
+      bool has_direct_use = false;
+      pco_foreach_instr_in_func (use, func) {
+         if (use == chunk[i].instr)
+            continue;
+
+         if (use->op == PCO_OP_COMP &&
+             pco_ref_is_ssa(use->src[0]) &&
+             use->src[0].val == old_dest.val &&
+             !pco_ref_has_mods_set(use->src[0])) {
+            unsigned chan = pco_ref_get_imm(use->src[1]);
+            assert(chan < old_count);
+            use->src[0] = merged_dest;
+            use->src[1] = pco_ref_val16(lane_off + chan);
+            continue;
+         }
+
+         pco_foreach_instr_src_ssa (psrc, use) {
+            if (psrc->val == old_dest.val) {
+               has_direct_use = true;
+               break;
+            }
+         }
+      }
+
+      if (has_direct_use) {
+         pco_ref lanes[PCO_DITR_MAX_FUSE_COUNT];
+         assert(old_count <= ARRAY_SIZE(lanes));
+         for (unsigned k = 0; k < old_count; ++k) {
+            lanes[k] = pco_ref_new_ssa32(func);
+            pco_comp(&after_b,
+                     lanes[k],
+                     merged_dest,
+                     pco_ref_val16(lane_off + k));
+         }
+         pco_vec(&after_b, old_dest, old_count, lanes, .exec_cnd = exec_cnd);
+      }
+   }
+
+   for (unsigned i = 0; i < chunk_len; ++i)
+      pco_instr_delete(chunk[i].instr);
+
+   return true;
+}
+
+static bool
+flush_ditr_window(pco_func *func,
+                  struct util_dynarray *win,
+                  BITSET_WORD *win_ssas,
+                  unsigned num_ssas,
+                  unsigned max_count)
+{
+   unsigned n = util_dynarray_num_elements(win, struct ditr_cand);
+   if (n < 2) {
+      util_dynarray_clear(win);
+      memset(win_ssas, 0, BITSET_WORDS(num_ssas) * sizeof(*win_ssas));
+      return false;
+   }
+
+   bool progress = false;
+   struct ditr_cand *cands = win->data;
+   bool *visited = rzalloc_array(NULL, bool, n);
+   struct ditr_cand *bucket = ralloc_array(visited, struct ditr_cand, n);
+
+   for (unsigned i = 0; i < n; ++i) {
+      if (visited[i])
+         continue;
+
+      unsigned b_len = 0;
+      for (unsigned j = i; j < n; ++j) {
+         if (visited[j])
+            continue;
+         if (j == i || ditr_attrs_match(cands[i].instr, cands[j].instr)) {
+            visited[j] = true;
+            bucket[b_len++] = cands[j];
+         }
+      }
+
+      if (b_len < 2)
+         continue;
+
+      qsort(bucket, b_len, sizeof(*bucket), cmp_ditr_cand_coeff);
+
+      unsigned start = 0;
+      while (start < b_len) {
+         unsigned cur_end =
+            bucket[start].coeff_start +
+            bucket[start].count * ROGUE_USC_COEFFICIENT_SET_SIZE;
+         unsigned cur_count = bucket[start].count;
+         unsigned end = start + 1;
+
+         while (end < b_len) {
+            unsigned next_start = bucket[end].coeff_start;
+            unsigned next_count = bucket[end].count;
+            unsigned next_chans = next_count * ROGUE_USC_COEFFICIENT_SET_SIZE;
+            if (next_start != cur_end ||
+                cur_count + next_count > max_count ||
+                cur_end + next_chans > ROGUE_MAX_REG_OFFSET + 1)
+               break;
+
+            cur_end += next_chans;
+            cur_count += next_count;
+            ++end;
+         }
+
+         if (end - start >= 2)
+            progress |= fuse_ditr_chunk(func, &bucket[start], end - start);
+
+         start = end;
+      }
+   }
+
+   ralloc_free(visited);
+   util_dynarray_clear(win);
+   memset(win_ssas, 0, BITSET_WORDS(num_ssas) * sizeof(*win_ssas));
+   return progress;
+}
+
+/**
+ * \brief Fuses compatible DITR/DITRP instructions with contiguous coefficient
+ *        ranges within the same basic block.
+ *
+ * Merging contiguous DITR/DITRP spans reduces both iterator instructions and
+ * the per-instruction post-fence + WDF overhead (5 groups per merged op).
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_fuse_ditr(pco_shader *shader)
+{
+   if (shader->is_grouped || shader->is_legalized)
+      return false;
+
+   if (!(pco_ctx_perf_options(shader->ctx) & PCO_PERF_FUSE_DITRP))
+      return false;
+
+   unsigned max_count = PCO_DITR_MAX_FUSE_COUNT;
+   if (shader->ctx && shader->ctx->dev_info)
+      max_count = MIN2(max_count, rogue_get_temps(shader->ctx->dev_info));
+
+   if (max_count < 2)
+      return false;
+
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned num_ssas = func->next_ssa;
+      if (!num_ssas)
+         continue;
+
+      BITSET_WORD *win_ssas =
+         rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(num_ssas));
+      struct util_dynarray win = UTIL_DYNARRAY_INIT;
+
+      pco_foreach_block_in_func (block, func) {
+         unsigned order = 0;
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            unsigned coeff_start, count;
+            if (ditr_is_fusible(instr, num_ssas, max_count, &coeff_start,
+                                &count)) {
+               struct ditr_cand cand = {
+                  .instr = instr,
+                  .order = order++,
+                  .coeff_start = coeff_start,
+                  .count = count,
+               };
+               util_dynarray_append(&win, cand);
+               BITSET_SET(win_ssas, instr->dest[0].val);
+               continue;
+            }
+
+            if (util_dynarray_num_elements(&win, struct ditr_cand) == 0)
+               continue;
+
+            /* Standard COMP extractions from window DITR results stay inside
+             * the window, while tracking their outputs so any real consumer
+             * closes the window.
+             */
+            if (instr->op == PCO_OP_COMP &&
+                pco_ref_is_ssa(instr->src[0]) &&
+                instr->src[0].val < num_ssas &&
+                BITSET_TEST(win_ssas, instr->src[0].val) &&
+                !pco_ref_has_mods_set(instr->src[0]) &&
+                pco_ref_is_ssa(instr->dest[0]) &&
+                instr->dest[0].val < num_ssas) {
+               BITSET_SET(win_ssas, instr->dest[0].val);
+               continue;
+            }
+
+            bool uses_win_ssa = false;
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (psrc->val < num_ssas && BITSET_TEST(win_ssas, psrc->val)) {
+                  uses_win_ssa = true;
+                  break;
+               }
+            }
+
+            if (uses_win_ssa || !instr_allows_ditr_window(instr)) {
+               progress |=
+                  flush_ditr_window(func, &win, win_ssas, num_ssas, max_count);
+            }
+         }
+
+         progress |=
+            flush_ditr_window(func, &win, win_ssas, num_ssas, max_count);
+      }
+
+      util_dynarray_fini(&win);
+      ralloc_free(win_ssas);
    }
 
    return progress;

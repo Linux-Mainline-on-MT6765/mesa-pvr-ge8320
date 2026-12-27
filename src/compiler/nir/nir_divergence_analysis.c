@@ -426,6 +426,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_rt_conversion_pan:
    case nir_intrinsic_subgroup_barrier_index_intel:
    case nir_intrinsic_load_fs_meta_pco:
+   case nir_intrinsic_load_front_face_op_pco:
+   case nir_intrinsic_load_depth_clamp_range_pco:
    case nir_intrinsic_load_sysval_etna:
       is_divergent = false;
       break;
@@ -569,6 +571,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_front_face:
    case nir_intrinsic_load_front_face_fsign:
    case nir_intrinsic_load_back_face_agx:
+   case nir_intrinsic_load_face_ccw_pco:
+   case nir_intrinsic_load_fs_coeffs_pco:
       assert(stage == MESA_SHADER_FRAGMENT || state->shader->info.internal);
       is_divergent = !(options & nir_divergence_single_prim_per_fs_subgroup);
       break;
@@ -953,6 +957,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_pack_pco:
    case nir_intrinsic_pck_prog_pco:
    case nir_intrinsic_unpack_pco:
+   case nir_intrinsic_load_packed_sample_location_pco:
+   case nir_intrinsic_alphatst_pco:
    case nir_intrinsic_is_null_descriptor: {
       unsigned num_srcs = nir_intrinsic_infos[instr->intrinsic].num_srcs;
       for (unsigned i = 0; i < num_srcs; i++) {
@@ -1098,6 +1104,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_global_atomic_nv:
    case nir_intrinsic_global_atomic_swap_nv:
    case nir_intrinsic_global_atomic_pco:
+   case nir_intrinsic_global_atomic_swap_pco:
    case nir_intrinsic_atomic_counter_add:
    case nir_intrinsic_atomic_counter_min:
    case nir_intrinsic_atomic_counter_max:
@@ -1235,7 +1242,16 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_trace_ray_intel:
    case nir_intrinsic_smp_write_pco:
    case nir_intrinsic_load_instance_num_pco:
+   case nir_intrinsic_load_slot_num_pco:
+   case nir_intrinsic_load_cluster_num_pco:
    case nir_intrinsic_load_savmsk_vm_pco:
+   case nir_intrinsic_load_vtxin_pco:
+   case nir_intrinsic_load_coeff_pco:
+   case nir_intrinsic_dma_ld_pco:
+   case nir_intrinsic_dma_flush_pco:
+   case nir_intrinsic_load_tiled_offset_pco:
+   case nir_intrinsic_load_shared_reg_alloc_size_pco:
+   case nir_intrinsic_load_tile_coord_pco:
       is_divergent = true;
       break;
 

@@ -138,6 +138,22 @@ F_OFFSET31 = field_type('offset31', BaseType.uint, 31, dec_bits=32, check='!({} 
 ## 8-bit value; lowest 2 bits == 0b00.
 F_UINT6MUL4 = field_type('uint6mul4', BaseType.uint, 6, dec_bits=8, check='!({} & 0b11)', encode='{} >> 2')
 
+## F16SOP operand selectors; four 5-bit values: { table, code[3:0] }.
+F_SOP_SEL4 = field_type('sop_sel4', BaseType.uint, 20)
+## Same, but only the first table is available.
+F_SOP_SEL4_SHORT = field_type('sop_sel4_short', BaseType.uint, 16, dec_bits=20,
+   check='!({} & 0x84210)',
+   encode='({0} & 0xf) | (({0} >> 1) & 0xf0) | (({0} >> 2) & 0xf00) | (({0} >> 3) & 0xf000)')
+
+## F16SOP operand masks; bits [0..11] -> a..h, v..y (see enum pco_sop_opnd).
+F_SOP_MASK_AD = field_type('sop_mask_ad', BaseType.uint, 4, dec_bits=12, check='!({} & ~0x00f)')
+F_SOP_MASK_AH = field_type('sop_mask_ah', BaseType.uint, 8, dec_bits=12, check='!({} & ~0x0ff)')
+F_SOP_MASK_EH = field_type('sop_mask_eh', BaseType.uint, 4, dec_bits=12, check='!({} & ~0x0f0)', encode='{} >> 4')
+F_SOP_MASK_VY = field_type('sop_mask_vy', BaseType.uint, 4, dec_bits=12, check='!({} & ~0xf00)', encode='{} >> 8')
+F_SOP_MASK_AY = field_type('sop_mask_ay', BaseType.uint, 12)
+F_SOP_MASK_AD_VY = field_type('sop_mask_ad_vy', BaseType.uint, 8, dec_bits=12, check='!({} & ~0xf0f)', encode='({0} & 0xf) | ({0} >> 4)')
+F_SOP_MASK_EH_WY = field_type('sop_mask_eh_wy', BaseType.uint, 7, dec_bits=12, check='!({} & ~0xef0)', encode='(({0} >> 4) & 0xf) | ({0} >> 9 << 4)')
+
 # Instruction group header definitions.
 F_OPORG = field_enum_type(
 name='oporg', num_bits=3,
@@ -968,6 +984,16 @@ elems=[
    ('exp', 0b1),
 ])
 
+F_SOP_OP = field_enum_type(
+name='sop_op', num_bits=3,
+elems=[
+   ('add', 0b000),
+   ('sub', 0b001),
+   ('min', 0b010),
+   ('max', 0b011),
+   ('u8mad', 0b110),
+])
+
 F_UPCK_ELEM = field_enum_type(
 name='upck_elem', num_bits=2,
 elems=[
@@ -1135,6 +1161,61 @@ pieces=[
 
    ('pck_format', (1, '4:0')),
 
+   ## F16SOP
+   ('sop_e', (1, '3:0')),
+   ('sop_f', (1, '7:4')),
+   ('sop_g', (2, '3:0')),
+   ('sop_h', (2, '7:4')),
+
+   ('sop_oneminus_eh', (3, '3:0')),
+   ('sop_out', (3, '7:4')),
+   ('sop_flr_vy', (3, '7:4')),
+
+   ('sop_jop', (4, '2:0')),
+   ('sop_kop', (4, '5:3')),
+   ('sop_swap', (4, '6')),
+   ('sop_u8', (4, '7')),
+   ('sop_xt', (4, '3')),
+   ('sop_rsvd4', (4, '4')),
+   ('sop_clamp_wy', (4, '7:5')),
+
+   ('sop_clamp_af', (5, '5:0')),
+   ('sop_rsvd5', (5, '3:0')),
+   ('sop_clamp_ef', (5, '5:4')),
+   ('sop_ext_table', (5, '6')),
+   ('sop_ext_args', (5, '7')),
+   ('sop_yt', (5, '7')),
+
+   ('sop_a', (6, '3:0')),
+   ('sop_b', (6, '7:4')),
+   ('sop_c', (7, '3:0')),
+   ('sop_d', (7, '7:4')),
+
+   ('sop_neg_ad', (8, '3:0')),
+   ('sop_rsvd8', (8, '5:4')),
+   ('sop_vt', (8, '4')),
+   ('sop_wt', (8, '5')),
+   ('sop_clamp_gh', (8, '7:6')),
+
+   ('sop_abs_ah', (9, '7:0')),
+
+   ('sop_at', (10, '0')),
+   ('sop_bt', (10, '1')),
+   ('sop_ct', (10, '2')),
+   ('sop_dt', (10, '3')),
+   ('sop_et', (10, '4')),
+   ('sop_ft', (10, '5')),
+   ('sop_gt', (10, '6')),
+   ('sop_ht', (10, '7')),
+
+   ('sop_v', (11, '3:0')),
+   ('sop_w', (11, '7:4')),
+   ('sop_x', (12, '3:0')),
+   ('sop_y', (12, '7:4')),
+
+   ('sop_abs_vy', (13, '3:0')),
+   ('sop_neg_vy', (13, '7:4')),
+
    # int8_16
    ('int8_16_op', (0, '3:2')),
    ('s_i816', (0, '1')),
@@ -1238,6 +1319,35 @@ fields=[
    ('scale', (F_BOOL, ['scale'])),
 
    ('pck_format', (F_PCK_FORMAT, ['pck_format'])),
+
+   ## F16SOP
+   ('sop_jop', (F_SOP_OP, ['sop_jop'])),
+   ('sop_kop', (F_SOP_OP, ['sop_kop'])),
+   ('sop_out', (F_UINT4, ['sop_out'])),
+   ('sop_out_swap', (F_UINT5, ['sop_swap', 'sop_out'])),
+   ('sop_swap', (F_BOOL, ['sop_swap'])),
+   ('sop_u8', (F_BOOL, ['sop_u8'])),
+   ('sop_ext_table', (F_BOOL, ['sop_ext_table'])),
+   ('sop_ext_args', (F_BOOL, ['sop_ext_args'])),
+
+   ('sop_args', (F_SOP_SEL4, ['sop_dt', 'sop_d', 'sop_ct', 'sop_c', 'sop_bt', 'sop_b', 'sop_at', 'sop_a'])),
+   ('sop_coefs', (F_SOP_SEL4, ['sop_ht', 'sop_h', 'sop_gt', 'sop_g', 'sop_ft', 'sop_f', 'sop_et', 'sop_e'])),
+   ('sop_coefs_short', (F_SOP_SEL4_SHORT, ['sop_h', 'sop_g', 'sop_f', 'sop_e'])),
+   ('sop_addends', (F_SOP_SEL4, ['sop_yt', 'sop_y', 'sop_xt', 'sop_x', 'sop_wt', 'sop_w', 'sop_vt', 'sop_v'])),
+
+   ('sop_oneminus', (F_SOP_MASK_EH, ['sop_oneminus_eh'])),
+   ('sop_flr', (F_SOP_MASK_VY, ['sop_flr_vy'])),
+   ('sop_neg', (F_SOP_MASK_AD, ['sop_neg_ad'])),
+   ('sop_neg_mad', (F_SOP_MASK_AD_VY, ['sop_neg_vy', 'sop_neg_ad'])),
+   ('sop_abs', (F_SOP_MASK_AH, ['sop_abs_ah'])),
+   ('sop_abs_mad', (F_SOP_MASK_AY, ['sop_abs_vy', 'sop_abs_ah'])),
+   ('sop_clamp', (F_SOP_MASK_AH, ['sop_clamp_gh', 'sop_clamp_af'])),
+   ('sop_clamp_mad', (F_SOP_MASK_EH_WY, ['sop_clamp_wy', 'sop_clamp_gh', 'sop_clamp_ef'])),
+
+   ('rsvd4_sop', (F_UINT1, ['sop_rsvd4'], 0)),
+   ('rsvd5_sop', (F_UINT4, ['sop_rsvd5'], 0)),
+   ('rsvd5_sop_short', (F_UINT6, ['sop_clamp_af'], 0)),
+   ('rsvd8_sop', (F_UINT2, ['sop_rsvd8'], 0)),
 
    # int8_16
    ('int8_16_op', (F_INT8_16_OP, ['int8_16_op'])),
@@ -1381,7 +1491,79 @@ field_mappings=[
 ])
 
 # F16SOP
-# TODO
+#
+# Two sums of products in F16, with sources converted from F32 or U8 (S0 only):
+#   j = a * e <jop> b * f;  k = c * g <kop> d * h
+#
+# Without the extra argument bytes, a..d are fixed to S2.e0, S3, S2.e1 and S4.
+I_F16SOP = bit_struct(
+name='f16sop',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 0),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+
+   ('coefs', 'sop_coefs_short'),
+   ('oneminus', 'sop_oneminus'),
+   ('out', 'sop_out_swap'),
+   ('jop', 'sop_jop'),
+   ('kop', 'sop_kop'),
+   ('u8', 'sop_u8', 0),
+   ('rsvd5', 'rsvd5_sop_short'),
+   ('ext_table', 'sop_ext_table', 0),
+   ('ext_args', 'sop_ext_args', 0),
+])
+
+# As above with full source selection. The results are converted to U8 and
+# inserted into S0.
+I_F16SOP_U8 = bit_struct(
+name='f16sop_u8',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 0),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+
+   ('args', 'sop_args'),
+   ('coefs', 'sop_coefs'),
+   ('oneminus', 'sop_oneminus'),
+   ('out', 'sop_out'),
+   ('jop', 'sop_jop'),
+   ('kop', 'sop_kop'),
+   ('swap', 'sop_swap', 1),
+   ('u8', 'sop_u8', 1),
+   ('clamp', 'sop_clamp'),
+   ('ext_table', 'sop_ext_table', 1),
+   ('ext_args', 'sop_ext_args', 1),
+   ('neg', 'sop_neg'),
+   ('rsvd8', 'rsvd8_sop'),
+   ('abs', 'sop_abs'),
+])
+
+# Four multiply-adds converted to U8:
+#   e0 = a * e + v;  e1 = c * g + x;  e2 = b * f + w;  e3 = d * h + y
+I_F16SOP_U8MAD = bit_struct(
+name='f16sop_u8mad',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 0),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+
+   ('args', 'sop_args'),
+   ('coefs', 'sop_coefs'),
+   ('addends', 'sop_addends'),
+   ('oneminus', 'sop_oneminus'),
+   ('flr', 'sop_flr'),
+   ('jop', 'sop_jop', 'u8mad'),
+   ('rsvd4', 'rsvd4_sop'),
+   ('clamp', 'sop_clamp_mad'),
+   ('rsvd5', 'rsvd5_sop'),
+   ('ext_table', 'sop_ext_table', 1),
+   ('neg', 'sop_neg_mad'),
+   ('abs', 'sop_abs_mad'),
+])
 
 # GCMP
 I_GCMP = bit_struct(

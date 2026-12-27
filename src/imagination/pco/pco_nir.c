@@ -1044,10 +1044,28 @@ clamp_gallium_frag_depth(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static bool is_demote(UNUSED nir_builder *b,
+                      nir_intrinsic_instr *intr,
+                      UNUSED void *cb_data)
+{
+   return intr->intrinsic == nir_intrinsic_demote ||
+          intr->intrinsic == nir_intrinsic_demote_if;
+}
+
+/* The encodings and their precision are only known for this GPU. */
+static bool use_f16sop(const pco_ctx *ctx)
+{
+   return (pco_ctx_perf_options(ctx) & PCO_PERF_F16SOP) &&
+          PVR_HAS_FEATURE(ctx->dev_info, usc_f16sop_u8) &&
+          pvr_get_packed_bvnc(ctx->dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
+}
+
 /* Run after blend lowering (which can introduce destination reads), but
  * before synthetic sample-mask discards obscure real coverage changes.
  */
-static bool can_skip_isp_feedback(nir_shader *nir, const pco_fs_data *fs)
+static bool can_skip_isp_feedback(nir_shader *nir,
+                                  const pco_fs_data *fs,
+                                  bool allow_blend)
 {
    if (nir->info.writes_memory || nir->info.fs.early_fragment_tests ||
        fs->z_replicate != ~0u || fs->uses.depth_clamp ||
@@ -1067,8 +1085,16 @@ static bool can_skip_isp_feedback(nir_shader *nir, const pco_fs_data *fs)
             case nir_intrinsic_demote_samples:
             case nir_intrinsic_terminate:
             case nir_intrinsic_terminate_if:
-            case nir_intrinsic_load_output:
                return false;
+            case nir_intrinsic_load_output:
+               /* Blending gets the translucent pass type through
+                * uses.fbfetch. On-chip input attachment reads aren't flagged
+                * as fb fetch, so they would wrongly become opaque.
+                */
+               if (!allow_blend ||
+                   !nir_intrinsic_io_semantics(intr).fb_fetch_output)
+                  return false;
+               break;
             case nir_intrinsic_store_output: {
                unsigned loc = nir_intrinsic_io_semantics(intr).location;
                if (loc == FRAG_RESULT_DEPTH || loc == FRAG_RESULT_SAMPLE_MASK)
@@ -1236,11 +1262,21 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
             opts->fixup_data);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      const bool fs_1x_no_a2c = gallium && opts->fs_1x_no_a2c;
+      const bool fs_1x_no_a2c = opts->fs_1x_no_a2c;
+      /* Only Vulkan checks the sample mask before setting fs_1x_no_a2c. */
+      const bool static_1x = fs_1x_no_a2c && opts->is_vulkan && !internal;
       if (!internal)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, fs_1x_no_a2c);
 
-      NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+      nir_lower_blend_options blend_opts = data->fs.blend_opts;
+      const bool f16sop = !internal && use_f16sop(ctx);
+      if (f16sop)
+         NIR_PASS(_, nir, pco_nir_lower_blend_f16sop, &blend_opts, false);
+      NIR_PASS(_, nir, nir_lower_blend, &blend_opts);
+      /* The ZERO factor is built as 1.0 - 1.0. Fold it before the preamble pass
+       * hoists it, otherwise the multiplications by zero can't be removed.
+       */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
 
       nir_opt_peephole_select_options peep_opts = {
          .limit = 0,
@@ -1249,20 +1285,28 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
 
-      /* Without a coverage change, the opaque ISP tag already carries the
+      data->fs.uses.demote =
+         nir_shader_intrinsics_pass(nir, is_demote, nir_metadata_all, NULL);
+
+      /* Without a coverage change, the ISP tag already carries the
        * raster coverage. Keep the shader's own helper/derivative handling;
        * only the synthetic sample check and ISP feedback are unnecessary.
+       * Internal shaders still need ISP feedback when they discard, e.g. a
+       * fixed-function fragment shader with alpha test lowered into it.
        */
-      const bool isp_feedback = !internal &&
-         !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs));
+      const bool isp_feedback = (!internal || data->fs.uses.demote) &&
+         !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs, opts->is_vulkan));
       if (isp_feedback)
-         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
+         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, static_1x);
       if (gallium)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, clamp_gallium_frag_depth,
                   nir_metadata_control_flow, NULL);
-      NIR_PASS(_, nir, pco_nir_pfo, &data->fs, isp_feedback);
+      NIR_PASS(_, nir, pco_nir_pfo, &data->fs, isp_feedback,
+               !opts->fs_no_alpha_to_one);
+      if (f16sop)
+         NIR_PASS(_, nir, pco_nir_opt_pack_unpack);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
-      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
+      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, static_1x);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
       /* If needed, duplicate the point size for xfb prior to it being clamped.
        */
@@ -1286,7 +1330,13 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
    }
 
-   if (!nir->info.internal && PCO_DEBUG(PREAMBLE)) {
+   /* Only Vulkan kicks the preamble shader (Gallium keeps sec_shader_addr = 0
+    * and rejects preamble artifacts in its linked disk cache).
+    */
+   const bool preamble_on =
+      PCO_DEBUG(PREAMBLE) ||
+      (opts->is_vulkan && (pco_ctx_perf_options(ctx) & PCO_PERF_PREAMBLE));
+   if (!nir->info.internal && preamble_on) {
       NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_scalar_math |
                                             nir_reassociate_cse_heuristic);
 
@@ -1337,7 +1387,12 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
 
    pco_nir_opt(ctx, nir, data, true, resources_ok);
 
-   NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
+   /* Allow holes for FS inputs so a dropped middle component (e.g. after
+    * folding a ZERO blend factor) does not split one DITRP span into two
+    * fenced iterations. POS and flat inputs are re-scalarized immediately below.
+    */
+   NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in,
+            nir->info.stage == MESA_SHADER_FRAGMENT);
 
    /* Special case for frag coords:
     * - x,y come from (non-consecutive) special regs - always scalar.
@@ -1369,6 +1424,24 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
 static bool
 lower_phi_with_undefs(nir_builder *b, nir_phi_instr *phi, UNUSED void *cb_data)
 {
+   /* An if-merge phi with at least one defined source has every definition
+    * strictly before the merge block in linear order, so nir_convert_from_ssa
+    * can omit the undef predecessor copy without breaking PCO's linear live
+    * ranges (unlike loop-header or all-undef phis).
+    */
+   nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
+   if (prev && prev->type == nir_cf_node_if) {
+      bool has_def = false;
+      nir_foreach_phi_src (phi_src, phi) {
+         if (!nir_src_is_undef(phi_src->src)) {
+            has_def = true;
+            break;
+         }
+      }
+      if (has_def)
+         return false;
+   }
+
    bool progress = false;
    nir_foreach_phi_src (phi_src, phi) {
       if (nir_src_is_undef(phi_src->src)) {
@@ -1421,6 +1494,12 @@ bool pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    const int64_t start_time = os_time_get();
 
    bool internal = nir->info.internal;
+
+   /* Before sinking, which would move the discard condition down. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !internal &&
+       data->fs.uses.demote) {
+      NIR_PASS(_, nir, pco_nir_opt_discard_exit, &data->fs);
+   }
 
    nir_move_options move_options = nir_move_const_undef | nir_move_copies |
                                    nir_move_comparisons | nir_move_alu;

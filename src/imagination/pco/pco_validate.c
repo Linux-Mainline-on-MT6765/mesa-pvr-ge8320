@@ -497,6 +497,50 @@ static void pco_validate_ref_maps(struct val_state *state)
 }
 
 /**
+ * \brief Validates that only explicit DMA loads write shared registers
+ * asynchronously.
+ *
+ * Results tracked by a DRC that land straight in shared registers corrupt
+ * preamble values. The block load emitted for dma_ld_shregs is the exception.
+ *
+ * \param[in,out] state Validation state.
+ */
+static void pco_validate_drc_shared_writes(struct val_state *state)
+{
+   pco_foreach_func_in_shader (func, state->shader) {
+      state->func = func;
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_LD_REGBL)
+            continue;
+
+         bool has_drc = false;
+         pco_foreach_instr_src (psrc, instr)
+            has_drc |= pco_ref_is_drc(*psrc);
+
+         if (!has_drc)
+            continue;
+
+         state->instr = instr;
+         state->ref_cursor = REF_CURSOR_INSTR_DEST;
+         pco_foreach_instr_dest (pdest, instr) {
+            state->ref = pdest;
+            PCO_ASSERT(state,
+                       !(pco_ref_is_reg(*pdest) || pco_ref_is_idx_reg(*pdest)) ||
+                          pco_ref_get_reg_class(*pdest) != PCO_REG_CLASS_SHARED,
+                       "DRC write to a shared register");
+         }
+
+         state->instr = NULL;
+         state->ref = NULL;
+         state->ref_cursor = REF_CURSOR_NONE;
+      }
+
+      state->func = NULL;
+   }
+}
+
+/**
  * \brief Validates a PCO shader.
  *
  * \param[in] shader PCO shader.
@@ -514,6 +558,7 @@ void pco_validate_shader(pco_shader *shader, const char *when)
    };
 
    if (!shader->is_grouped) {
+      pco_validate_drc_shared_writes(&state);
       pco_validate_ssa(&state);
       pco_validate_src_maps(&state);
    } else {

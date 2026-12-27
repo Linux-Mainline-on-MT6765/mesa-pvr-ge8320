@@ -62,9 +62,13 @@ static float rewrite_cost(UNUSED nir_def *def, UNUSED const void *data)
 static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
 {
    switch (intr->intrinsic) {
-   /* These just copy from coeff regs anyway, no point copying to shareds. */
+   /* These just copy from coeff/shared regs anyway, no point copying to shareds. */
    case nir_intrinsic_load_num_workgroups:
    case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_fs_meta_pco:
+   case nir_intrinsic_load_front_face_op_pco:
+   case nir_intrinsic_load_depth_clamp_range_pco:
+   case nir_intrinsic_alphatst_pco:
       return true;
 
    default:
@@ -137,7 +141,7 @@ static bool lower_vec_load_preamble(nir_builder *b, nir_intrinsic_instr *intr)
    for (unsigned c = 0u; c < num_components; ++c) {
       loads[c] = nir_load_preamble(b,
                                    1u,
-                                   32u,
+                                   intr->def.bit_size,
                                    .base = base + c,
                                    .preamble_class = preamble_class);
    }

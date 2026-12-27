@@ -1,0 +1,452 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "nir_builder.h"
+#include "pco_test_helpers.h"
+
+static unsigned
+count_nir_ifs(nir_function_impl *impl)
+{
+   unsigned count = 0;
+   foreach_list_typed (nir_cf_node, node, node, &impl->body)
+      count += node->type == nir_cf_node_if;
+   return count;
+}
+
+static nir_shader *
+build_discard_exit_shader(unsigned alu_count, bool has_depth, bool feedback_in_if)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "discard_exit");
+   nir_def *in = nir_load_preamble(&b, 2, 32, .base = 0);
+   nir_def *x = nir_channel(&b, in, 0);
+   nir_def *cond = nir_feq_imm(&b, nir_channel(&b, in, 1), 0.0f);
+
+   nir_def *acc = x;
+   for (unsigned i = 0; i < alu_count; ++i)
+      acc = nir_fadd(&b, acc, x);
+
+   nir_def *depth = has_depth ? x : nir_undef(&b, 1, 32);
+   if (feedback_in_if) {
+      nir_push_if(&b, cond);
+      nir_isp_feedback_pco(&b, cond, depth);
+      nir_pop_if(&b, NULL);
+   } else {
+      nir_isp_feedback_pco(&b, cond, depth);
+   }
+   nir_frag_store_pco(&b, acc, .base = 0);
+   return b.shader;
+}
+
+static nir_shader *
+build_discard_exit_deriv_shader(bool deriv_in_region,
+                                bool deriv_after_feedback,
+                                bool deriv_uses_region,
+                                bool deriv_transitive)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "discard_exit_deriv");
+   nir_def *in = nir_load_preamble(&b, 2, 32, .base = 0);
+   nir_def *x = nir_channel(&b, in, 0);
+   nir_def *cond = nir_feq_imm(&b, nir_channel(&b, in, 1), 0.0f);
+
+   nir_def *acc = x;
+   for (unsigned i = 0; i < 16; ++i)
+      acc = nir_fadd(&b, acc, x);
+
+   nir_def *deriv = NULL;
+   if (deriv_in_region)
+      deriv = nir_ddx(&b, acc);
+
+   nir_isp_feedback_pco(&b, cond, nir_undef(&b, 1, 32));
+
+   if (deriv_after_feedback) {
+      nir_def *src = deriv_uses_region ? acc : x;
+      if (deriv_transitive)
+         src = nir_fmul(&b, src, nir_imm_float(&b, 2.0f));
+      deriv = nir_ddx(&b, src);
+   }
+
+   nir_frag_store_pco(&b, deriv ? nir_fadd(&b, acc, deriv) : acc, .base = 0);
+   return b.shader;
+}
+
+static void
+check_discard_exit_deriv(void)
+{
+   pco_fs_data fs = { 0 };
+
+   {
+      test_case = "discard_exit_deriv_in_region";
+      nir_shader *nir = build_discard_exit_deriv_shader(true, false, true, false);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      ralloc_free(nir);
+   }
+
+   {
+      test_case = "discard_exit_deriv_after_feedback_region";
+      nir_shader *nir = build_discard_exit_deriv_shader(false, true, true, false);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      ralloc_free(nir);
+   }
+
+   {
+      test_case = "discard_exit_deriv_after_feedback_outside";
+      nir_shader *nir = build_discard_exit_deriv_shader(false, true, false, false);
+      CHECK(pco_nir_opt_discard_exit(nir, &fs));
+      nir_validate_shader(nir, "after deriv_after_feedback_outside");
+      ralloc_free(nir);
+   }
+
+   {
+      test_case = "discard_exit_deriv_after_feedback_transitive";
+      nir_shader *nir = build_discard_exit_deriv_shader(false, true, true, true);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      ralloc_free(nir);
+   }
+   test_case = NULL;
+}
+
+/* P6: pco_nir_opt_discard_exit positive (>=16 ALU) and negative guards. */
+static void
+check_discard_exit(void)
+{
+   pco_fs_data fs = { 0 };
+
+   /* Positive: 16 ALU, undef depth, feedback in last block. */
+   {
+      test_case = "discard_exit_16_alu";
+      nir_shader *nir = build_discard_exit_shader(16, false, false);
+      CHECK(pco_nir_opt_discard_exit(nir, &fs));
+      nir_validate_shader(nir, "after discard_exit_16_alu");
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      CHECK(count_nir_ifs(impl) == 1);
+
+      nir_if *nif = NULL;
+      foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if)
+            nif = nir_cf_node_as_if(node);
+      }
+      CHECK(nif && nif->control == nir_selection_control_dont_flatten);
+
+      unsigned then_instrs = 0, else_alus = 0;
+      nir_foreach_block_in_cf_node (blk, &nif->cf_node) {
+         if (blk == nir_if_first_then_block(nif)) {
+            nir_foreach_instr (instr, blk)
+               ++then_instrs;
+            continue;
+         }
+         nir_foreach_instr (instr, blk)
+            else_alus += instr->type == nir_instr_type_alu;
+      }
+      CHECK(then_instrs == 0);
+      CHECK(else_alus == 16);
+
+      unsigned undef_phi_srcs = 0;
+      nir_foreach_phi (phi, nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node))) {
+         nir_foreach_phi_src (psrc, phi) {
+            if (psrc->pred == nir_if_last_then_block(nif)) {
+               CHECK(nir_src_is_undef(psrc->src));
+               ++undef_phi_srcs;
+            }
+         }
+      }
+      CHECK(undef_phi_srcs == 1);
+      ralloc_free(nir);
+   }
+
+   /* Negative 1: 15 ALU (< DISCARD_EXIT_MIN_ALU). */
+   {
+      test_case = "discard_exit_15_alu";
+      nir_shader *nir = build_discard_exit_shader(15, false, false);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      CHECK(count_nir_ifs(nir_shader_get_entrypoint(nir)) == 0);
+      ralloc_free(nir);
+   }
+
+   /* Negative 2: src[1] (depth feedback) is defined. */
+   {
+      test_case = "discard_exit_depth_defined";
+      nir_shader *nir = build_discard_exit_shader(16, true, false);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      CHECK(count_nir_ifs(nir_shader_get_entrypoint(nir)) == 0);
+      ralloc_free(nir);
+   }
+
+   /* Negative 3: isp_feedback_pco is not in the last block. */
+   {
+      test_case = "discard_exit_feedback_not_last_block";
+      nir_shader *nir = build_discard_exit_shader(16, false, true);
+      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+      CHECK(count_nir_ifs(nir_shader_get_entrypoint(nir)) == 1);
+      ralloc_free(nir);
+   }
+
+   /* End-to-end: discard_exit undef phi compiles with no else (cndef) and
+    * no redundant pixout copy after alphaf.
+    */
+   {
+      test_case = "discard_exit_e2e_no_else";
+      struct pvr_device_info dev;
+      pco_ctx *ctx = test_context("ge8320", &dev);
+      nir_shader *nir = build_discard_exit_shader(16, false, false);
+      pco_data data = { 0 };
+      data.fs.uses.demote = true;
+      data.fs.uses.discard = true;
+      data.common.preamble.count = 2;
+
+      CHECK(pco_postprocess_nir(ctx, nir, &data));
+      nir_validate_shader(nir, "after discard_exit_e2e postprocess");
+
+      pco_shader *shader = pco_trans_nir(ctx, nir, &data, nir);
+      CHECK(shader);
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+
+      unsigned cndefs = 0, alphafs = 0, pixout_writes = 0;
+      pco_foreach_igrp_in_func (igrp, pco_entrypoint(shader)) {
+         pco_foreach_instr_in_igrp (instr, igrp) {
+            cndefs += instr->op == PCO_OP_CNDEF;
+            alphafs += instr->op == PCO_OP_ALPHAF;
+         }
+         for (unsigned w = 0; w < ARRAY_SIZE(igrp->dests.w); ++w) {
+            if (pco_ref_is_reg(igrp->dests.w[w]) &&
+                pco_ref_get_reg_class(igrp->dests.w[w]) == PCO_REG_CLASS_PIXOUT)
+               ++pixout_writes;
+         }
+      }
+      CHECK(cndefs == 0);
+      CHECK(alphafs == 1);
+      CHECK(pixout_writes == 1);
+      ralloc_free(nir);
+      ralloc_free(ctx);
+   }
+
+   /* Guard: loop-header undef phi must still lower its preheader undef to 0
+    * so PCO's linear live ranges remain valid.
+    */
+   {
+      test_case = "loop_header_undef_phi_lowered";
+      struct pvr_device_info dev;
+      pco_ctx *ctx = test_context("ge8320", &dev);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_nir_options(),
+                                                     "loop_undef_phi");
+      nir_def *lim = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *zero_i = nir_imm_int(&b, 0);
+      nir_def *undef = nir_undef(&b, 1, 32);
+      nir_block *preheader = nir_cursor_current_block(b.cursor);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr *v_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&v_phi->instr, &v_phi->def, 1, 32);
+
+      nir_def *done = nir_ige(&b, &i_phi->def, lim);
+      nir_push_if(&b, done);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next_i = nir_iadd_imm(&b, &i_phi->def, 1);
+      nir_def *next_v = nir_fadd_imm(&b, &v_phi->def, 1.0f);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_pop_loop(&b, loop);
+
+      nir_phi_instr_add_src(i_phi, preheader, zero_i);
+      nir_phi_instr_add_src(i_phi, latch, next_i);
+      nir_phi_instr_add_src(v_phi, preheader, undef);
+      nir_phi_instr_add_src(v_phi, latch, next_v);
+      b.cursor = nir_before_block(header);
+      nir_builder_instr_insert(&b, &i_phi->instr);
+      nir_builder_instr_insert(&b, &v_phi->instr);
+
+      b.cursor = nir_after_cf_node(&loop->cf_node);
+      nir_frag_store_pco(&b, &v_phi->def, .base = 0);
+      nir_validate_shader(b.shader, "before loop_header_undef_phi");
+
+      pco_data data = { 0 };
+      data.common.preamble.count = 1;
+      CHECK(pco_postprocess_nir(ctx, b.shader, &data));
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+      CHECK(shader);
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      ralloc_free(b.shader);
+      ralloc_free(ctx);
+   }
+   test_case = NULL;
+}
+
+/* P7: trans_conv f2f16_rtne vs f2f16_rtz -> PCO_OP_PCK .roundzero false/true. */
+static void
+check_trans_conv_f2f16(pco_ctx *ctx, nir_op op, bool expect_rtz)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "conv_f2f16");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *h;
+   switch (op) {
+   case nir_op_f2f16_rtne: h = nir_f2f16_rtne(&b, x); break;
+   case nir_op_f2f16_rtz:  h = nir_f2f16_rtz(&b, x);  break;
+   case nir_op_f2f16:      h = nir_f2f16(&b, x);      break;
+   default: UNREACHABLE("unexpected op");
+   }
+   nir_frag_store_pco(&b, nir_u2u32(&b, h), .base = 0);
+
+   nir_index_ssa_defs(nir_shader_get_entrypoint(b.shader));
+   pco_data data = { 0 };
+   data.common.preamble.count = 1;
+
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   CHECK(shader);
+
+   unsigned pcks = 0;
+   pco_foreach_instr_in_func (instr, pco_entrypoint(shader)) {
+      if (instr->op != PCO_OP_PCK)
+         continue;
+      CHECK(pco_instr_get_pck_fmt(instr) == PCO_PCK_FMT_F16F16);
+      CHECK(pco_instr_get_roundzero(instr) == expect_rtz);
+      ++pcks;
+   }
+   CHECK(pcks == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+check_lower_vec_load_preamble(unsigned bit_size)
+{
+   test_case = bit_size == 1 ? "lower_vec_load_preamble_1b"
+                             : "lower_vec_load_preamble_16b";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "vec_load_preamble");
+   b.shader->info.internal = false;
+   nir_def *v = nir_load_preamble(&b, 2, bit_size, .base = 0);
+   nir_def *c0 = nir_channel(&b, v, 0);
+   nir_def *c1 = nir_channel(&b, v, 1);
+   nir_def *out = bit_size == 1
+      ? nir_bcsel(&b, nir_ior(&b, c0, c1), nir_imm_int(&b, 1), nir_imm_int(&b, 0))
+      : nir_u2u32(&b, nir_iadd(&b, c0, c1));
+   nir_frag_store_pco(&b, out, .base = 0);
+
+   CHECK(pco_nir_lower_preamble_to_scalar(b.shader));
+   nir_validate_shader(b.shader, "after lower_vec_load_preamble");
+
+   unsigned loads = 0;
+   nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_preamble)
+            continue;
+         CHECK(intr->def.num_components == 1);
+         CHECK(intr->def.bit_size == bit_size);
+         CHECK(nir_intrinsic_base(intr) == loads);
+         ++loads;
+      }
+   }
+   CHECK(loads == 2);
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
+static void
+check_back_prop_bool_preamble(pco_ctx *ctx)
+{
+   test_case = "back_prop_bool_preamble";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "bool_preamble");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_feq_imm(&b, x, 0.0f);
+   nir_store_preamble(&b, cond, .base = 1);
+
+   nir_index_ssa_defs(nir_shader_get_entrypoint(b.shader));
+   pco_data data = { 0 };
+   data.common.preamble.count = 2;
+
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   CHECK(shader);
+
+   /* First pco_opt runs before pco_bool: must not assert on 32b sh1 <- 1b ssa. */
+   pco_opt(shader);
+   pco_bool(shader);
+   pco_opt(shader);
+   pco_validate_shader(shader, "after back_prop_bool_preamble");
+
+   unsigned mov_to_sh1 = 0, write_sh1 = 0;
+   pco_foreach_instr_in_func (instr, pco_entrypoint(shader)) {
+      if (instr->num_dests == 1 &&
+          pco_ref_is_reg(instr->dest[0]) &&
+          pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_SHARED &&
+          pco_ref_get_reg_index(instr->dest[0]) == 1) {
+         ++write_sh1;
+         mov_to_sh1 += instr->op == PCO_OP_MOV;
+      }
+   }
+   CHECK(write_sh1 == 1);
+   CHECK(mov_to_sh1 == 0);
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
+static void
+check_pco_divergence(void)
+{
+   test_case = "pco_divergence";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "pco_divergence");
+   nir_def *ff_op = nir_load_front_face_op_pco(&b);
+   nir_def *clamp = nir_load_depth_clamp_range_pco(&b);
+   nir_def *face_ccw = nir_load_face_ccw_pco(&b);
+   nir_def *tile = nir_load_tile_coord_pco(&b, 2);
+   nir_def *samp_u = nir_load_packed_sample_location_pco(&b, nir_imm_int(&b, 0));
+   nir_def *samp_d =
+      nir_load_packed_sample_location_pco(&b, nir_channel(&b, tile, 0));
+
+   nir_def *acc = nir_iadd(&b, ff_op, nir_channel(&b, clamp, 0));
+   acc = nir_iadd(&b, acc, face_ccw);
+   acc = nir_iadd(&b, acc, samp_u);
+   acc = nir_iadd(&b, acc, samp_d);
+   nir_frag_store_pco(&b, acc, .base = 0);
+
+   nir_divergence_analysis(b.shader);
+   CHECK(!ff_op->divergent);
+   CHECK(!clamp->divergent);
+   CHECK(face_ccw->divergent);
+   CHECK(tile->divergent);
+   CHECK(!samp_u->divergent);
+   CHECK(samp_d->divergent);
+
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
+int
+main(void)
+{
+   struct pvr_device_info dev;
+   glsl_type_singleton_init_or_ref();
+   pco_ctx *ctx = test_context("ge8320", &dev);
+
+   check_discard_exit();
+   check_discard_exit_deriv();
+   check_trans_conv_f2f16(ctx, nir_op_f2f16_rtne, false);
+   check_trans_conv_f2f16(ctx, nir_op_f2f16_rtz, true);
+   check_trans_conv_f2f16(ctx, nir_op_f2f16, true);
+   check_lower_vec_load_preamble(1);
+   check_lower_vec_load_preamble(16);
+   check_back_prop_bool_preamble(ctx);
+   check_pco_divergence();
+
+   ralloc_free(ctx);
+   glsl_type_singleton_decref();
+   return EXIT_SUCCESS;
+}

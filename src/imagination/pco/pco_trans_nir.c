@@ -2640,11 +2640,12 @@ trans_preamble(trans_ctx *tctx,
                bool is_load)
 {
    const pco_common_data *common = &tctx->shader->data.common;
-   unsigned base = common->preamble.start + nir_intrinsic_base(intr);
+   unsigned offset = nir_intrinsic_base(intr);
+   unsigned base = common->preamble.start + offset;
    unsigned chans = is_load ? pco_ref_get_chans(dest) : pco_ref_get_chans(src);
 
    /* Internal/pre-compiled shaders use preamble in a different manner. */
-   assert(((base + chans) <= common->preamble.count) ||
+   assert(((offset + chans) <= common->preamble.count) ||
           (!common->preamble.count && tctx->shader->is_internal));
 
    pco_ref reg = pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, chans);
@@ -2653,6 +2654,179 @@ trans_preamble(trans_ctx *tctx,
       return pco_mov(&tctx->b, dest, reg, .rpt = chans);
 
    return pco_mov(&tctx->b, reg, src, .rpt = chans);
+}
+
+/**
+ * \brief Translates an RGBA8 blend into PCO.
+ *
+ * The order of the sources and all of the operand clamps are the ones that were
+ * run on a GE8320 and compared with the exact results, except for DST_IN,
+ * SRC_OUT, SRC_IN and DST_OVER. These have only been checked with a model of the
+ * instructions. As far as possible, they use operands that were run separately:
+ * this is why the sources aren't in the same order, and why DST_OVER doesn't use
+ * a single u8mad (its addends have never been run with U8 components).
+ *
+ * \param[in,out] tctx Translation context.
+ * \param[in] intr The nir intrinsic instruction.
+ * \param[in] dest Packed blended color.
+ * \param[in] src Source r, g, b and a, then the packed destination color.
+ * \return The PCO instruction.
+ */
+static pco_instr *trans_f16sop_blend(trans_ctx *tctx,
+                                     nir_intrinsic_instr *intr,
+                                     pco_ref dest,
+                                     pco_ref src)
+{
+   const pco_vec_info *vec_info =
+      _mesa_hash_table_u64_search(tctx->func->vec_infos, src.val);
+   assert(pco_ref_get_chans(src) == 5 && vec_info);
+
+   const pco_ref r = vec_info->comps[0]->dest[0];
+   const pco_ref g = vec_info->comps[1]->dest[0];
+   const pco_ref b = vec_info->comps[2]->dest[0];
+   const pco_ref a = vec_info->comps[3]->dest[0];
+   const pco_ref dst = vec_info->comps[4]->dest[0];
+
+   const uint32_t coef_mask = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_H;
+
+   const enum pco_f16sop_blend blend = nir_intrinsic_flags(intr);
+   switch (blend) {
+   case PCO_F16SOP_BLEND_ALPHA:
+   case PCO_F16SOP_BLEND_ALPHA_PREMUL_A: {
+      /* Whether to multiply src.a by itself, or by one (as 1 - 0). */
+      const bool premul_a = blend == PCO_F16SOP_BLEND_ALPHA_PREMUL_A;
+      const uint32_t clamp =
+         PCO_SOP_B | PCO_SOP_D | PCO_SOP_E | PCO_SOP_F | PCO_SOP_G;
+
+      /* The first instruction only replaces red and green in dst, the second
+       * one still needs its blue and alpha.
+       */
+      pco_ref rg = pco_ref_new_ssa32(tctx->func);
+      pco_f16sop_u8(&tctx->b,
+                    rg,
+                    dst,
+                    r,
+                    g,
+                    b,
+                    a,
+                    pco_zero,
+                    .sop_args = PCO_SOP_SELS(S0_U8_0, S1, S0_U8_1, S2),
+                    .sop_coefs = PCO_SOP_SELS(S4, S4, S4, S4),
+                    .sop_oneminus = PCO_SOP_E | PCO_SOP_G,
+                    .sop_clamp = clamp,
+                    .sop_out = PCO_SOP_OUT_U8(0, 1));
+
+      return pco_f16sop_u8(&tctx->b,
+                           dest,
+                           rg,
+                           r,
+                           g,
+                           b,
+                           a,
+                           pco_zero,
+                           .sop_args = PCO_SOP_SELS(S0_U8_2, S3, S0_U8_3, S4),
+                           .sop_coefs = premul_a
+                                           ? PCO_SOP_SELS(S4, S4, S4, ZERO)
+                                           : PCO_SOP_SELS(S4, S4, S4, S4),
+                           .sop_oneminus = PCO_SOP_E | PCO_SOP_G |
+                                           (premul_a ? PCO_SOP_H : 0),
+                           .sop_clamp = clamp,
+                           .sop_out = PCO_SOP_OUT_U8(2, 3));
+   }
+
+   case PCO_F16SOP_BLEND_PREMUL:
+      return pco_f16sop_u8mad(
+         &tctx->b,
+         dest,
+         dst,
+         g,
+         r,
+         a,
+         b,
+         a,
+         .sop_args = PCO_SOP_SELS(S0_U8_0, S0_U8_2, S0_U8_1, S0_U8_3),
+         .sop_coefs = PCO_SOP_SELS(S5, S5, S5, S5),
+         .sop_addends = PCO_SOP_SELS(S2, S4, S1, S3),
+         .sop_oneminus = coef_mask,
+         .sop_clamp = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_X);
+
+   case PCO_F16SOP_BLEND_MULINV:
+   case PCO_F16SOP_BLEND_MULINV_KEEP_A:
+   case PCO_F16SOP_BLEND_DST_OUT:
+   case PCO_F16SOP_BLEND_DST_IN:
+      return pco_f16sop_u8mad(
+         &tctx->b,
+         dest,
+         dst,
+         r,
+         g,
+         blend == PCO_F16SOP_BLEND_MULINV_KEEP_A ? pco_zero : a,
+         b,
+         pco_zero,
+         .sop_args = PCO_SOP_SELS(S0_U8_0, S0_U8_2, S0_U8_1, S0_U8_3),
+         .sop_coefs = PCO_SOP_SELS(S1, S4, S2, S3),
+         .sop_addends = PCO_SOP_SELS(ZERO, ZERO, ZERO, ZERO1),
+         .sop_oneminus = blend == PCO_F16SOP_BLEND_DST_IN ? 0 : coef_mask,
+         .sop_clamp = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_X);
+
+   case PCO_F16SOP_BLEND_SRC_OUT:
+   case PCO_F16SOP_BLEND_SRC_IN:
+      return pco_f16sop_u8mad(
+         &tctx->b,
+         dest,
+         dst,
+         g,
+         a,
+         pco_zero,
+         b,
+         r,
+         .sop_args = PCO_SOP_SELS(S5, S4, S1, S2),
+         .sop_coefs = PCO_SOP_SELS(S0_U8_3, S0_U8_3, S0_U8_3, S0_U8_3),
+         .sop_addends = PCO_SOP_SELS(ZERO, ZERO, ZERO, ZERO1),
+         .sop_oneminus = blend == PCO_F16SOP_BLEND_SRC_IN ? 0 : coef_mask,
+         .sop_clamp = PCO_SOP_E | PCO_SOP_F | PCO_SOP_G | PCO_SOP_X);
+
+   case PCO_F16SOP_BLEND_DST_OVER: {
+      const uint32_t clamp =
+         PCO_SOP_B | PCO_SOP_D | PCO_SOP_E | PCO_SOP_F | PCO_SOP_G;
+
+      /* As for ALPHA, the second instruction still needs dst's alpha. */
+      pco_ref rg = pco_ref_new_ssa32(tctx->func);
+      pco_f16sop_u8(&tctx->b,
+                    rg,
+                    dst,
+                    r,
+                    g,
+                    b,
+                    a,
+                    pco_zero,
+                    .sop_args = PCO_SOP_SELS(S0_U8_0, S1, S0_U8_1, S2),
+                    .sop_coefs = PCO_SOP_SELS(ZERO, S0_U8_3, ZERO, S0_U8_3),
+                    .sop_oneminus = coef_mask,
+                    .sop_clamp = clamp,
+                    .sop_out = PCO_SOP_OUT_U8(0, 1));
+
+      return pco_f16sop_u8(&tctx->b,
+                           dest,
+                           rg,
+                           r,
+                           g,
+                           b,
+                           a,
+                           pco_zero,
+                           .sop_args = PCO_SOP_SELS(S0_U8_2, S3, S0_U8_3, S4),
+                           .sop_coefs =
+                              PCO_SOP_SELS(ZERO, S0_U8_3, ZERO, S0_U8_3),
+                           .sop_oneminus = coef_mask,
+                           .sop_clamp = clamp,
+                           .sop_out = PCO_SOP_OUT_U8(2, 3));
+   }
+
+   default:
+      break;
+   }
+
+   UNREACHABLE("Invalid f16sop blend.");
 }
 
 /**
@@ -3184,6 +3358,11 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_pack_pco: {
+      if (nir_intrinsic_flags(intr)) {
+         instr = trans_f16sop_blend(tctx, intr, dest, src[0]);
+         break;
+      }
+
       enum pipe_format fmt = nir_intrinsic_format(intr);
       enum pco_pck_fmt pck_fmt = pco_pck_format_from_pipe_format(fmt);
       bool scale = util_format_is_unorm(fmt) || util_format_is_snorm(fmt);
@@ -4515,6 +4694,7 @@ static void trans_if(trans_ctx *tctx,
 
    pif->cond = pco_ref_nir_src_t(&nif->condition, tctx);
    assert(pco_ref_is_scalar(pif->cond));
+   pif->force_branch = nif->control == nir_selection_control_dont_flatten;
 
    bool has_then = !nir_cf_list_is_empty_block(&nif->then_list);
    bool has_else = !nir_cf_list_is_empty_block(&nif->else_list);

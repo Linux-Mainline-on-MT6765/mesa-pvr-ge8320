@@ -63,6 +63,7 @@ typedef struct _pco_ra_ctx {
    unsigned allocable_temps;
    unsigned allocable_vtxins;
    unsigned allocable_interns;
+   bool round_robin;
 
    unsigned temp_alloc_offset;
    unsigned spilled_temps;
@@ -780,6 +781,67 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          (struct vec_override){ .ref = src, .offset = offset };
    }
 
+   /* Alias contiguous sub-vector VEC(COMP(P, k), COMP(P, k+1), ...) onto P
+    * when all sources are unmodified scalar 32-bit components of the same
+    * root SSA vector in consecutive order.
+    */
+   bool *is_override_target = rzalloc_array(ra_regs, bool, num_ssas);
+   for (unsigned s = 0; s < num_ssas; ++s) {
+      const struct vec_override *so = get_vec_override(overrides, s);
+      if (so && pco_ref_is_ssa(so->ref) && so->ref.val < num_ssas)
+         is_override_target[so->ref.val] = true;
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op != PCO_OP_VEC || instr->num_srcs < 2)
+         continue;
+
+      pco_ref dest = instr->dest[0];
+      if (!pco_ref_is_ssa(dest) || dest.val >= num_ssas ||
+          get_vec_override(overrides, dest.val) ||
+          is_override_target[dest.val] ||
+          pco_ref_get_bits(dest) != 32 ||
+          pco_ref_get_chans(dest) != instr->num_srcs)
+         continue;
+
+      pco_ref base_ref = pco_ref_null();
+      unsigned base_off = 0;
+      bool match = true;
+
+      for (unsigned j = 0; j < instr->num_srcs; ++j) {
+         pco_ref src = instr->src[j];
+         if (!pco_ref_is_ssa(src) || src.val >= num_ssas ||
+             pco_ref_get_bits(src) != 32 || !pco_ref_is_scalar(src) ||
+             pco_ref_has_mods_set(src) || !BITSET_TEST(comps, src.val)) {
+            match = false;
+            break;
+         }
+
+         const struct vec_override *so = get_vec_override(overrides, src.val);
+         if (!so || !pco_ref_is_ssa(so->ref) || so->ref.val >= num_ssas ||
+             so->ref.val == dest.val) {
+            match = false;
+            break;
+         }
+
+         if (j == 0) {
+            base_ref = so->ref;
+            base_off = so->offset;
+         } else if (!pco_refs_are_equal(so->ref, base_ref, true) ||
+                    so->offset != base_off + j) {
+            match = false;
+            break;
+         }
+      }
+
+      if (match && !get_vec_override(overrides, base_ref.val) &&
+          base_off + instr->num_srcs <= pco_ref_get_chans(base_ref)) {
+         overrides[dest.val] =
+            (struct vec_override){ .ref = base_ref, .offset = base_off };
+         is_override_target[base_ref.val] = true;
+      }
+   }
+
    /* Allocate classes. */
    struct hash_table_u64 *ra_classes = _mesa_hash_table_u64_create(ra_regs);
    pco_foreach_instr_in_func (instr, func) {
@@ -813,15 +875,21 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       max_class_width = MAX2(max_class_width, stride);
       struct ra_class *ra_class = entry.data;
 
-      for (unsigned t = 0; t < ctx->allocable_temps - (stride - 1); ++t)
-         ra_class_add_reg(ra_class, t);
+      if (ctx->allocable_temps >= stride) {
+         for (unsigned t = 0; t <= ctx->allocable_temps - stride; ++t)
+            ra_class_add_reg(ra_class, t);
+      }
 
-      for (unsigned t = ctx->allocable_temps;
-           t < ctx->allocable_temps + ctx->allocable_vtxins - (stride - 1);
-           ++t)
-         ra_class_add_reg(ra_class, t);
+      if (ctx->allocable_vtxins >= stride) {
+         for (unsigned t = ctx->allocable_temps;
+              t <= ctx->allocable_temps + ctx->allocable_vtxins - stride;
+              ++t)
+            ra_class_add_reg(ra_class, t);
+      }
    }
 
+   if (ctx->round_robin)
+      ra_set_allocate_round_robin(ra_regs);
    ra_set_finalize(ra_regs, NULL);
 
    struct ra_graph *ra_graph = ra_alloc_interference_graph(ra_regs, num_vars);
@@ -992,8 +1060,20 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
+         const struct vec_override *d =
+            pdest->val < num_ssas ? get_vec_override(overrides, pdest->val)
+                                  : NULL;
+         unsigned d_val =
+            d && pco_ref_is_ssa(d->ref) ? d->ref.val : pdest->val;
+
          pco_foreach_instr_src_ssa (psrc, instr) {
-            ra_add_node_interference(ra_graph, pdest->val, psrc->val);
+            const struct vec_override *s =
+               psrc->val < num_ssas ? get_vec_override(overrides, psrc->val)
+                                    : NULL;
+            unsigned s_val =
+               s && pco_ref_is_ssa(s->ref) ? s->ref.val : psrc->val;
+
+            ra_add_node_interference(ra_graph, d_val, s_val);
          }
       }
    }
@@ -1413,12 +1493,26 @@ bool pco_ra(pco_shader *shader)
          ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
          ctx.allocable_temps = max_temps;
       }
+      /* Round-robin avoids immediate WAR/WAW reuse that blocks P0/P1
+       * co-issue without exceeding the optimal TEMP tier. Skip tiny shaders
+       * where spreading a 4-channel vector breaks copy coalescing.
+       */
+      ctx.round_robin = (pco_ctx_perf_options(shader->ctx) & PCO_PERF_COISSUE) &&
+                        !shader->is_internal &&
+                        func->type == PCO_FUNC_TYPE_ENTRYPOINT &&
+                        ctx.state == PCO_RA_CTX_STATE_OPTIMAL &&
+                        func->next_ssa >= 16;
       progress |= preproc_vecs(func);
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          progress |= pco_ra_func(func, &ctx);
          if (shader->ra_failed)
             return false;
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
+            if (ctx.round_robin) {
+               /* Retry the optimal tier densely before expanding temps. */
+               ctx.round_robin = false;
+               continue;
+            }
             /* Fallback to maximum temp allocation in case optimal allocation
              * fails
              */

@@ -401,12 +401,11 @@ static void pco_print_instr_mods(pco_print_state *state,
          break;
 
       case PCO_MOD_TYPE_UINT:
-         if ((!mod_info->nzdefault || val != mod_info->nzdefault) &&
-             strlen(mod_info->str)) {
+         if (val != mod_info->nzdefault && strlen(mod_info->str)) {
             if (print_early)
                pco_printf(state, "%s%u ", mod_info->str, val);
             else
-               pco_printf(state, "%s%u", mod_info->str, val);
+               pco_printf(state, ".%s=0x%x", mod_info->str, val);
          }
          break;
 

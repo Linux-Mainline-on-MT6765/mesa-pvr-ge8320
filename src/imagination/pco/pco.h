@@ -80,8 +80,12 @@ typedef bool (*pco_lower_resources_cb)(nir_shader *nir,
 struct pco_lower_nir_opts {
    /* Whether the input NIR follows Vulkan semantics for nir_opt_access. */
    bool is_vulkan;
-   /* The Gallium variant is keyed for 1x rasterization and A2C disabled. */
+   /* 1x rasterization with bit 0 of the sample mask set and A2C disabled,
+    * guaranteed for every use of the shader.
+    */
    bool fs_1x_no_a2c;
+   /* Alpha-to-one disabled, guaranteed for every use of the shader. */
+   bool fs_no_alpha_to_one;
    /* Resource ABI lowerer. When NULL, the Vulkan lowerer is used if
     * is_vulkan is set, otherwise resources are left to the caller. */
    pco_lower_resources_cb lower_resources;
@@ -118,12 +122,15 @@ bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
 void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 
-/* Effective shader performance flags, packed for pipeline cache keys.
+/* Effective shader debug and performance flags, packed for pipeline cache keys.
  * Persistent-cache users freeze the flags once, before compiling shaders. */
+uint64_t pco_get_debug_options(void);
 uint32_t pco_get_perf_options(void);
 void pco_freeze_perf_options(pco_ctx *ctx);
 uint32_t pco_ctx_perf_options(const pco_ctx *ctx);
 bool pco_disk_cache_allowed(void);
+/* Same, for users which have the debug options in their cache keys. */
+bool pco_pipeline_cache_allowed(void);
 
 pco_data *pco_shader_data(pco_shader *shader);
 

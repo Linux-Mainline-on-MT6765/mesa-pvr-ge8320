@@ -56,6 +56,8 @@ bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
       PCO_PASS(progress, shader, pco_dce);
    } while (progress);
 
+   PCO_PASS(_, shader, pco_fuse_ditr);
+
    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
     * time a drc result is used.
     */
@@ -65,6 +67,7 @@ bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
    if (shader->ra_failed)
       return false;
    PCO_PASS(_, shader, pco_post_ra_legalize);
+   PCO_PASS(_, shader, pco_dce_self_copies);
    PCO_PASS(_, shader, pco_end);
    /* The optional grouping pass also honors PCO_PASS's skip predicate when
     * called directly, and uses it in the pipeline cache options.
