@@ -830,20 +830,24 @@ graphics_valid(const struct powervr_artifact *a, const struct powervr_variant_ke
            (!f->uses.sample_locations || f->uses.sample_shading));
    for (unsigned i = 0; i < VARYING_SLOT_MAX; i++) {
       const bool generic = i >= VARYING_SLOT_VAR0 && i < VARYING_SLOT_VAR0 + MAX_VARYING;
+      const bool legacy = (i >= VARYING_SLOT_COL0 && i <= VARYING_SLOT_TEX7) ||
+                          (i >= VARYING_SLOT_BFC0 && i <= VARYING_SLOT_CLIP_VERTEX);
       pco_range r = f->varyings[i];
       REQUIRE(mark_registers(outputs, v->varyings[i], v->vtxouts) &&
               within(r, a->data[1].common.coeffs) &&
-              a->fs_interp[i] <= (generic ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_NONE));
+              a->fs_interp[i] <= ((generic || legacy) ? INTERP_MODE_NOPERSPECTIVE
+                                                      : INTERP_MODE_NONE));
       if (v->varyings[i].count && !generic) {
          REQUIRE(i == VARYING_SLOT_POS || i == VARYING_SLOT_PSIZ ||
                  i == VARYING_SLOT_VIEWPORT || i == VARYING_SLOT_LAYER ||
-                 i == VARYING_SLOT_CLIP_DIST0 || i == VARYING_SLOT_CLIP_DIST1);
+                 i == VARYING_SLOT_CLIP_DIST0 || i == VARYING_SLOT_CLIP_DIST1 ||
+                 legacy);
       }
       if (!r.count || i == VARYING_SLOT_POS)
          continue;
       REQUIRE(r.start == coeffs && r.count % 4 == 0 && r.count <= 16);
       if (i != VARYING_SLOT_PNTC) {
-         REQUIRE(generic && v->varyings[i].start >= 4 &&
+         REQUIRE((generic || legacy) && v->varyings[i].start >= 4 &&
                  v->varyings[i].count >= r.count / 4);
       }
       coeffs += r.count;

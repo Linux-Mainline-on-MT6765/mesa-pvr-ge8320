@@ -1144,14 +1144,14 @@ powervr_emit_fs_static_pds(struct powervr_batch *batch,
          };
       }
 
-      for (unsigned varying = VARYING_SLOT_VAR0;
-           varying < VARYING_SLOT_VAR0 + MAX_VARYING; varying++) {
+      for (unsigned varying = 0; varying < VARYING_SLOT_MAX; varying++) {
          pco_range fs_range = fs_data->fs.varyings[varying];
          pco_range vs_range = variant->vs_data.vs.varyings[varying];
          enum glsl_interp_mode interp = variant->fs_interp[varying];
          unsigned count, vtxout;
 
-         if (!fs_range.count || !vs_range.count)
+         if (varying == VARYING_SLOT_POS || varying == VARYING_SLOT_PNTC ||
+             !fs_range.count || !vs_range.count)
             continue;
 
          count = fs_range.count / ROGUE_USC_COEFFICIENT_SET_SIZE;
