@@ -37,6 +37,7 @@
 #include "pvr_ycbcr.h"
 #include "util/u_atomic.h"
 #include "vk_log.h"
+#include "winsys/pvr_drm.h"
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_precomp_programs.h"
@@ -372,4 +373,16 @@ err_pvr_srv_winsys_buffer_unmap_general:
 
 err_out:
    return result;
+}
+
+VkResult
+pvr_winsys_helper_fill_drm_static_memory(struct pvr_drm *const drm,
+                                         const struct pvr_device_info *dev_info)
+{
+   int ret = pvr_drm_static_memory_fill(drm, dev_info);
+
+   if (ret)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   return VK_SUCCESS;
 }

@@ -353,6 +353,30 @@ OM_OFFSET_SD = op_mod_enum('offset_sd', [
 
 OM_IDF = op_mod('idf', BaseType.bool)
 
+# F16SOP: operand selectors (enum pco_sop_sel) and operand masks
+# (enum pco_sop_opnd).
+OM_SOP_ARGS = op_mod('sop_args', BaseType.uint)
+OM_SOP_COEFS = op_mod('sop_coefs', BaseType.uint)
+OM_SOP_ADDENDS = op_mod('sop_addends', BaseType.uint)
+OM_SOP_ONEMINUS = op_mod('sop_oneminus', BaseType.uint)
+OM_SOP_CLAMP = op_mod('sop_clamp', BaseType.uint)
+OM_SOP_ABS = op_mod('sop_abs', BaseType.uint)
+OM_SOP_NEG = op_mod('sop_neg', BaseType.uint)
+OM_SOP_FLR = op_mod('sop_flr', BaseType.uint)
+OM_SOP_OUT = op_mod('sop_out', BaseType.uint)
+OM_SOP_JOP = op_mod_enum('sop_jop', [
+   ('add', 'jadd'),
+   ('sub', 'jsub'),
+   ('min', 'jmin'),
+   ('max', 'jmax'),
+])
+OM_SOP_KOP = op_mod_enum('sop_kop', [
+   ('add', 'kadd'),
+   ('sub', 'ksub'),
+   ('min', 'kmin'),
+   ('max', 'kmax'),
+])
+
 # Ops.
 
 OM_ALU = [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM, OM_RPT]
@@ -386,6 +410,12 @@ O_ADD64_32 = hw_op('add64_32', OM_ALU + [OM_S], 2, 4, [], [[RM_ABS, RM_NEG], [],
 O_IMADD64 = hw_op('imadd64', OM_ALU + [OM_S], 2, 5, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_IMADD32 = hw_op('imadd32', OM_ALU + [OM_S], 1, 4, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_UNPCK = hw_op('unpck', OM_ALU + [OM_PCK_FMT, OM_ROUNDZERO, OM_SCALE], 1, 1, [], [[RM_ELEM]])
+
+O_F16SOP = hw_op('f16sop', OM_ALU_RPT1 + [OM_SOP_JOP, OM_SOP_KOP, OM_SOP_COEFS, OM_SOP_ONEMINUS, OM_SOP_OUT], 1, 6)
+O_F16SOP_U8 = hw_op('f16sop.u8', OM_ALU_RPT1 + [OM_SOP_JOP, OM_SOP_KOP, OM_SOP_ARGS, OM_SOP_COEFS, OM_SOP_ONEMINUS,
+                                                OM_SOP_CLAMP, OM_SOP_ABS, OM_SOP_NEG, OM_SOP_OUT], 1, 6)
+O_F16SOP_U8MAD = hw_op('f16sop.u8mad', OM_ALU_RPT1 + [OM_SOP_ARGS, OM_SOP_COEFS, OM_SOP_ADDENDS, OM_SOP_ONEMINUS,
+                                                      OM_SOP_CLAMP, OM_SOP_ABS, OM_SOP_NEG, OM_SOP_FLR], 1, 6)
 
 O_TST = hw_direct_op('tst', [OM_TST_OP_MAIN, OM_PHASE2END, OM_TST_TYPE_MAIN], 2, 2, [], [[RM_ELEM], [RM_ELEM]])
 O_MOVC = hw_direct_op('movc', [OM_PHASE2END], 2, 5, [[RM_ELEM]])
@@ -492,6 +522,7 @@ O_SAVL = hw_op('savl', [OM_EXEC_CND], 1, 0)
 # Combination (> 1 instructions per group).
 O_SCMP = hw_op('scmp', OM_ALU + [OM_TST_OP_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCMP = hw_op('bcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+O_PCMP = hw_op('pcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCSEL = hw_op('bcsel', OM_ALU, 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_CSEL = hw_op('csel', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_PSEL = hw_op('psel', OM_ALU, 1, 3)

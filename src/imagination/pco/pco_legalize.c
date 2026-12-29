@@ -87,6 +87,75 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
 }
 
 /**
+ * \brief Try to avoid a mov by swapping the multiplicands/addends.
+ *
+ * Shared, coeff, index and pixout registers can't be read through S1. Both
+ * source mappings have to become legal; otherwise a mov is needed anyway and
+ * swapping could only move it around (or make the pass loop forever).
+ *
+ * \param[in,out] instr PCO instr.
+ * \return True if the sources were swapped.
+ */
+static bool try_swap_srcs(pco_instr *instr)
+{
+   pco_ref *src0 = &instr->src[0];
+   pco_ref *src1 = &instr->src[1];
+
+   switch (instr->op) {
+   case PCO_OP_FMAD:
+      /* Both multiplicands support the same modifiers. */
+      break;
+
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+      /* Only the first source supports neg and flr. */
+      if (src0->neg || src0->flr)
+         return false;
+      break;
+
+   default:
+      return false;
+   }
+
+   if (ref_src_map_valid(*src0, PCO_IO_S0, NULL) &&
+       ref_src_map_valid(*src1, PCO_IO_S1, NULL)) {
+      return false;
+   }
+
+   if (!ref_src_map_valid(*src1, PCO_IO_S0, NULL) ||
+       !ref_src_map_valid(*src0, PCO_IO_S1, NULL)) {
+      return false;
+   }
+
+   SWAP(*src0, *src1);
+   return true;
+}
+
+/**
+ * \brief Whether an F16SOP source has to go through a temp.
+ *
+ * These instructions have only been validated with temps and the zero
+ * constant.
+ *
+ * \param[in] instr PCO instr.
+ * \param[in] src Source of the instruction.
+ * \return True if a mov is needed.
+ */
+static bool f16sop_src_needs_mov(const pco_instr *instr, pco_ref src)
+{
+   if (!pco_op_is_f16sop(instr->op))
+      return false;
+
+   if (pco_ref_is_idx_reg(src))
+      return true;
+
+   return pco_ref_is_reg(src) &&
+          pco_ref_get_reg_class(src) != PCO_REG_CLASS_VIRT &&
+          pco_ref_get_reg_class(src) != PCO_REG_CLASS_TEMP &&
+          !pco_refs_are_equal(src, pco_zero, true);
+}
+
+/**
  * \brief Try to legalize an instruction's hardware source mappings.
  *
  * \param[in,out] instr PCO instr.
@@ -96,7 +165,7 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
 static bool try_legalize_src_mappings(pco_instr *instr,
                                       const struct pco_op_info *info)
 {
-   bool progress = false;
+   bool progress = try_swap_srcs(instr);
    bool needs_s124;
 
    /* Check dests. */
@@ -122,7 +191,8 @@ static bool try_legalize_src_mappings(pco_instr *instr,
 
       enum pco_io mapped_src = PCO_IO_S0 + info->src_intrn_map[src_index] - 1;
 
-      if (ref_src_map_valid(*psrc, mapped_src, &needs_s124))
+      if (ref_src_map_valid(*psrc, mapped_src, &needs_s124) &&
+          !f16sop_src_needs_mov(instr, *psrc))
          continue;
 
       insert_mov_ref(instr, psrc, needs_s124);
@@ -612,6 +682,9 @@ static bool legalize_atomic_offset(pco_instr *instr)
    return true;
 }
 
+static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
+                                             const struct pco_op_info *info);
+
 static bool legalize_pseudo_post_ra(pco_instr *instr)
 {
    switch (instr->op) {
@@ -671,7 +744,8 @@ static bool legalize_pseudo_post_ra(pco_instr *instr)
       src = pco_ref_chans(src, 1u);
       src = pco_ref_offset(src, chan);
 
-      pco_mbyp(&b, dest, src);
+      pco_instr *mbyp = pco_mbyp(&b, dest, src);
+      try_legalize_large_hwreg_offsets(mbyp, &pco_op_info[mbyp->op]);
 
       pco_instr_delete(instr);
       return true;
@@ -786,6 +860,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    case PCO_OP_SMP_WRT_DYNIDX:
    case PCO_OP_MOV_OFFSET:
    case PCO_OP_OP_ATOMIC_OFFSET:
+   case PCO_OP_COMP:
       return false;
 
    default:

@@ -92,6 +92,148 @@ test_pressure(pco_ctx *ctx, unsigned narrow_count, bool expire_wide)
    return temps;
 }
 
+static void
+test_spill_info(pco_ctx *ctx, unsigned free_shared)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_shader *shader = b.func->parent_shader;
+   const unsigned live = rogue_get_temps(ctx->dev_info) + 1;
+   pco_ref *values = ralloc_array(shader, pco_ref, live);
+   shader->data.common.shareds = 11;
+   shader->spill_shared_limit = shader->data.common.shareds + free_shared;
+
+   for (unsigned i = 0; i < live; i++) {
+      values[i] = pco_ref_new_ssa32(b.func);
+      pco_mbyp(&b, values[i], pco_zero);
+   }
+   for (unsigned i = 0; i < live; i++)
+      pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), values[i]);
+
+   CHECK(pco_ra(shader) == (free_shared >= 3));
+   CHECK(shader->ra_failed == (free_shared < 3));
+   const pco_common_data *common = &shader->data.common;
+   if (free_shared >= 3) {
+      CHECK(common->shareds == 14 && common->spill_info.start == 11);
+      CHECK(common->spill_info.count == 3 && common->spilled_temps);
+   } else {
+      CHECK(common->shareds == 11 && !common->spill_info.count);
+   }
+   ralloc_free(shader);
+}
+
+/* Several spilled operands of one instruction must not share a register, and
+ * operand modifiers must survive the replacement.
+ */
+static void
+test_spill_operands(pco_ctx *ctx)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+   shader->is_internal = false;
+   shader->data.common.shareds = 8;
+   shader->spill_shared_limit = 11;
+
+   pco_ref x = pco_ref_new_ssa32(func);
+   pco_ref y = pco_ref_new_ssa32(func);
+   pco_ref v = pco_ref_new_vreg(func);
+   pco_mbyp(&b, x, pco_one);
+   pco_mbyp(&b, y, pco_zero);
+   pco_mbyp(&b, v, pco_one);
+   pco_ref sum = pco_ref_new_ssa32(func);
+   pco_instr *add = pco_fadd(&b, sum, pco_ref_neg(x), y);
+   pco_instr *mul =
+      pco_fmul(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), sum, v);
+   pco_ref addr = pco_ref_new_ssa(func, 32, 2);
+   pco_ref addr_comps[] = {
+      pco_ref_hwreg(3, PCO_REG_CLASS_SHARED),
+      pco_ref_hwreg(4, PCO_REG_CLASS_SHARED),
+   };
+   pco_vec(&b, addr, ARRAY_SIZE(addr_comps), addr_comps);
+   pco_ld(&b,
+          pco_ref_hwreg(1, PCO_REG_CLASS_PIXOUT),
+          pco_ref_drc(PCO_DRC_0),
+          pco_ref_imm8(1),
+          addr);
+   pco_index(shader, false);
+
+   const uint64_t debug = pco_debug;
+   pco_debug |= PCO_DEBUG_RA_FORCE_SPILL;
+   CHECK(pco_ra(shader) && !shader->ra_failed);
+   pco_debug = debug;
+
+   CHECK(shader->data.common.spilled_temps == 4);
+   CHECK(add->src[0].val != add->src[1].val);
+   CHECK(add->src[0].neg && !add->src[1].neg);
+   CHECK(mul->src[0].val != mul->src[1].val);
+   /* The base, address and data registers stay reserved. */
+   for (unsigned i = 0; i < 2; ++i)
+      CHECK(add->src[i].val >= 5 && mul->src[i].val >= 5);
+
+   /* Only allocated registers move past them, and all of them are counted. */
+   unsigned addr_srcs = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_MBYP &&
+          pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_SHARED) {
+         CHECK(instr->src[0].val == 3 + addr_srcs);
+         ++addr_srcs;
+      }
+      pco_foreach_instr_dest (pdest, instr) {
+         if (pco_ref_is_temp(*pdest))
+            CHECK(pdest->val + pco_ref_get_chans(*pdest) <= func->temps);
+      }
+   }
+   CHECK(addr_srcs == 2);
+
+   ralloc_free(shader);
+}
+
+/* Repeat > 1 instructions must interfere with the resolved override base of
+ * their sources and destinations, not just the raw SSA indices (B1).
+ */
+static void
+test_rpt_override_interference(pco_ctx *ctx)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+
+   pco_ref pad[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      pad[i] = pco_ref_new_ssa32(func);
+      pco_mbyp(&b, pad[i], pco_ref_hwreg(i, PCO_REG_CLASS_CONST));
+   }
+
+   pco_ref base = pco_ref_new_ssa(func, 32, 4);
+   pco_mbyp(&b, base, pco_ref_hwreg(4, PCO_REG_CLASS_CONST));
+
+   pco_ref comps[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      comps[i] = pco_ref_new_ssa32(func);
+      pco_comp(&b, comps[i], base, pco_ref_val16(i));
+   }
+
+   pco_ref alias = pco_ref_new_ssa(func, 32, 4);
+   pco_vec(&b, alias, 4, comps);
+
+   pco_ref dst = pco_ref_new_ssa32(func);
+   pco_instr *pck =
+      pco_pck(&b, dst, alias, .pck_fmt = PCO_PCK_FMT_U8888, .scale = true);
+   pco_instr_set_rpt(pck, 4);
+   pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), dst);
+   for (unsigned i = 0; i < 4; ++i)
+      pco_mbyp(&b, pco_ref_hwreg(1, PCO_REG_CLASS_PIXOUT), pad[i]);
+
+   CHECK(pco_ra(shader));
+   CHECK(pco_ref_is_temp(pck->dest[0]) && pco_ref_is_temp(pck->src[0]));
+   unsigned d = pck->dest[0].val;
+   unsigned s = pck->src[0].val;
+   /* Destination must not overlap any of the 4 repeated source lanes. */
+   CHECK(d < s || d >= s + 4);
+
+   ralloc_free(shader);
+}
+
 int
 main(void)
 {
@@ -109,6 +251,14 @@ main(void)
    CHECK(test_pressure(ctx, 8, false) == 24);
    CHECK(test_pressure(ctx, 9, false) == 25);
    CHECK(test_pressure(ctx, 9, true) < 24);
+
+   test_case = "spill shared-register capacity";
+   test_spill_info(ctx, 2);
+   test_spill_info(ctx, 3);
+   test_case = "spilled operands";
+   test_spill_operands(ctx);
+   test_case = "repeat override interference (B1)";
+   test_rpt_override_interference(ctx);
 
    ralloc_free(ctx);
    return EXIT_SUCCESS;

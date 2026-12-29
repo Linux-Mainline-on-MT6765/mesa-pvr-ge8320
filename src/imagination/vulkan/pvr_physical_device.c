@@ -35,6 +35,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_instance.h"
 #include "pvr_macros.h"
+#include "pvr_pipeline_cache.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
 
@@ -118,7 +119,7 @@ void pvr_physical_device_free_pipeline_cache(
    disk_cache_destroy(pdevice->vk.disk_cache);
    pdevice->vk.disk_cache = NULL;
 #else
-   assert(pdevice->vk.disk_cache);
+   assert(!pdevice->vk.disk_cache);
 #endif /* ENABLE_SHADER_CACHE */
 }
 
@@ -1085,21 +1086,24 @@ static bool pvr_physical_device_get_properties(
    return true;
 }
 
-static bool pvr_physical_device_setup_pipeline_cache(
+/* Running without a disk cache isn't an error. */
+static void pvr_physical_device_setup_pipeline_cache(
    struct pvr_physical_device *const pdevice)
 {
 #ifdef ENABLE_SHADER_CACHE
-   const struct pvr_instance *instance = pdevice->instance;
    char device_id[BLAKE3_KEY_LEN * 2 + 1];
    char driver_id[BLAKE3_KEY_LEN * 2 + 1];
+   const uint64_t pco_debug_flags = pco_get_debug_options();
+   const uint32_t pco_perf_flags = pco_get_perf_options();
+   assert(!(pco_debug_flags >> 32));
+   const uint64_t driver_flags =
+      (pco_debug_flags & UINT32_MAX) | ((uint64_t)pco_perf_flags << 32);
 
    _mesa_blake3_format(device_id, pdevice->device_uuid);
-   _mesa_blake3_format(driver_id, instance->driver_build_sha);
+   _mesa_blake3_format(driver_id, pdevice->cache_uuid);
 
-   pdevice->vk.disk_cache = disk_cache_create(device_id, driver_id, 0U);
-   return !!pdevice->vk.disk_cache;
-#else
-   return true;
+   pdevice->vk.disk_cache =
+      disk_cache_create(device_id, driver_id, driver_flags);
 #endif /* ENABLE_SHADER_CACHE */
 }
 
@@ -1121,7 +1125,11 @@ static void
 pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
                    uint8_t uuid_out[const static BLAKE3_KEY_LEN])
 {
-   const struct pvr_instance *instance = pdevice->instance;
+   /* A distinct version tag keeps the Vulkan cache UUID and the Mesa disk
+    * namespace from reusing entries written for the removed compiled-pipeline
+    * cache.
+    */
+   static const char cache_version[] = "pvr-vk-cache-3";
    static const char *cache_str = "cache";
    blake3_hasher blake3_ctx;
 
@@ -1131,8 +1139,12 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
                      pdevice->device_uuid,
                      sizeof(pdevice->device_uuid));
    _mesa_blake3_update(&blake3_ctx,
-                     instance->driver_build_sha,
-                     sizeof(instance->driver_build_sha));
+                     cache_version,
+                     sizeof(cache_version) - 1);
+   /* Entries have to come from the same compiler and structure layouts. */
+   _mesa_blake3_update(&blake3_ctx,
+                     pdevice->instance->driver_build_sha,
+                     sizeof(pdevice->instance->driver_build_sha));
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 
@@ -1336,14 +1348,10 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
 
    pvr_physical_device_setup_uuids(pdevice);
 
-   if (!pvr_physical_device_setup_pipeline_cache(pdevice)) {
-      result = vk_errorf(NULL,
-                         VK_ERROR_INITIALIZATION_FAILED,
-                         "Failed to get driver build sha.");
-      goto err_vk_physical_device_finish;
-   }
+   pvr_physical_device_setup_pipeline_cache(pdevice);
 
    pdevice->vk.supported_sync_types = ws->sync_types;
+   pdevice->vk.pipeline_cache_import_ops = pvr_pipeline_cache_import_ops;
 
    pvr_physical_device_init_pdsc(pdevice);
 
@@ -1372,8 +1380,6 @@ err_free_pco_ctx:
 
 err_free_pipeline_cache:
    pvr_physical_device_free_pipeline_cache(pdevice);
-
-err_vk_physical_device_finish:
    vk_physical_device_finish(&pdevice->vk);
 
 err_vk_memory_budget_release:

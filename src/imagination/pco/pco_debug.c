@@ -101,9 +101,41 @@ void pco_debug_init(void)
    util_call_once(&flag, pco_debug_init_once);
 }
 
+uint64_t pco_get_debug_options(void)
+{
+   pco_debug_init();
+   return pco_debug;
+}
+
 uint32_t pco_get_perf_options(void)
 {
    pco_debug_init();
-   return pco_coissue_enabled() | (pco_delay_wdf_enabled() << 1) |
-          (pco_dual_drc_enabled() << 2);
+   return (pco_coissue_enabled() ? PCO_PERF_COISSUE : 0) |
+          (pco_delay_wdf_enabled() ? PCO_PERF_DELAY_WDF : 0) |
+          (pco_fuse_ditrp_enabled() ? PCO_PERF_FUSE_DITRP : 0) |
+          (pco_f16sop_enabled() ? PCO_PERF_F16SOP : 0) |
+          (pco_f16sop_untested_enabled() ? PCO_PERF_F16SOP_UNTESTED : 0) |
+          (pco_preamble_enabled() ? PCO_PERF_PREAMBLE : 0);
+}
+
+void pco_freeze_perf_options(pco_ctx *ctx)
+{
+   ctx->perf_options = pco_get_perf_options();
+   ctx->perf_frozen = true;
+}
+
+uint32_t pco_ctx_perf_options(const pco_ctx *ctx)
+{
+   return ctx && ctx->perf_frozen ? ctx->perf_options : pco_get_perf_options();
+}
+
+bool pco_pipeline_cache_allowed(void)
+{
+   pco_debug_init();
+   return !pco_debug_print && !*pco_skip_passes;
+}
+
+bool pco_disk_cache_allowed(void)
+{
+   return pco_pipeline_cache_allowed() && !pco_debug;
 }

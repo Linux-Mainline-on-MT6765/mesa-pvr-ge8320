@@ -59,6 +59,8 @@ struct pvr_bo {
    uint32_t ref_count;
 };
 
+#define PVR_SUBALLOCATOR_MAX_CACHED_BOS 8U
+
 struct pvr_suballocator {
    /* Pointer to the pvr_device this allocator is associated with */
    struct pvr_device *device;
@@ -72,10 +74,24 @@ struct pvr_suballocator {
 
    /* Current buffer object where sub-allocations are made from */
    struct pvr_bo *bo;
-   /* Previous buffer that can be used when a new buffer object is needed */
-   struct pvr_bo *bo_cached;
+   /* Bounded free-list of recycled buffer objects ready for reuse */
+   struct list_head bo_cache;
+   uint32_t bo_cache_count;
    /* Track from where to start the next sub-allocation */
    uint32_t next_offset;
+};
+
+struct pvr_bo_pool {
+   struct pvr_device *device;
+   struct pvr_winsys_heap *heap;
+   uint64_t bo_size;
+   uint64_t flags;
+   uint32_t max_bos;
+
+   /* Mutex to protect access to bo_list and bo_count */
+   simple_mtx_t mtx;
+   struct list_head bo_list;
+   uint32_t bo_count;
 };
 
 struct pvr_suballoc_bo {
@@ -139,6 +155,18 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                          struct pvr_suballoc_bo **const suballoc_bo_out);
 void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo);
 void *pvr_bo_suballoc_get_map_addr(const struct pvr_suballoc_bo *suballoc_bo);
+
+void pvr_bo_pool_init(struct pvr_bo_pool *pool,
+                      struct pvr_winsys_heap *heap,
+                      struct pvr_device *device,
+                      uint64_t bo_size,
+                      uint64_t flags,
+                      uint32_t max_bos);
+void pvr_bo_pool_fini(struct pvr_bo_pool *pool);
+VkResult pvr_bo_pool_alloc(struct pvr_bo_pool *pool,
+                           uint64_t alignment,
+                           struct pvr_bo **const bo_out);
+void pvr_bo_pool_free(struct pvr_bo_pool *pool, struct pvr_bo *bo);
 
 #if defined(HAVE_VALGRIND)
 VkResult pvr_bo_cpu_map_unchanged(struct pvr_device *device,

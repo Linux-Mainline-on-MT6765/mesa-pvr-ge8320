@@ -84,6 +84,12 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
+   /* The PBE applies the attachment's channel mapping, so the fragment
+    * output must reach it in logical RGBA order.  Without these two the
+    * A8R8G8B8/A8B8G8R8 store is pre-rotated and the PBE rotates it again.
+    */
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_A8B8G8R8_UNORM:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
 
    case PIPE_FORMAT_R8G8B8A8_SRGB:
@@ -501,11 +507,17 @@ static bool lower_sample_mask_out(nir_builder *b, nir_intrinsic_instr *intr, UNU
    return true;
 }
 
-bool pco_nir_lower_sample_mask_out(nir_shader *shader)
+bool pco_nir_lower_sample_mask_out(nir_shader *shader, bool static_1x)
 {
    bool progress = nir_shader_intrinsics_pass(shader, lower_sample_mask_out, nir_metadata_control_flow, NULL);
    if (progress)
       return true;
+
+   /* With a single sample whose mask bit is always set, this check only
+    * repeats the coverage test that nir_lower_is_helper_invocation() emits.
+    */
+   if (static_1x)
+      return false;
 
    /* If the sample check isn't present, then add one ourselves. */
    nir_builder b = nir_builder_at(
@@ -715,27 +727,25 @@ static bool lower_demote_samples(nir_builder *b,
    return true;
 }
 
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader)
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled)
 {
-   nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
-   b.cursor =
-      nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader)));
-   nir_def *a2c_enabled = nir_ine_imm(
-      &b,
-      nir_ubitfield_extract_imm(&b,
-                                nir_load_fs_meta_pco(&b),
-                                PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
-                                PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH),
-      0);
+   bool progress = false;
+   if (!disabled) {
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(shader)));
+      nir_def *a2c_enabled = nir_ine_imm(
+         &b,
+         nir_ubitfield_extract_imm(&b,
+                                   nir_load_fs_meta_pco(&b),
+                                   PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
+                                   PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH),
+         0);
 
-   nir_lower_alpha_to_coverage(shader, true, a2c_enabled);
+      progress = nir_lower_alpha_to_coverage(shader, true, a2c_enabled);
+   }
 
-   nir_shader_intrinsics_pass(shader,
-                              lower_demote_samples,
-                              nir_metadata_control_flow,
-                              NULL);
-
-   return true;
+   return nir_shader_intrinsics_pass(shader, lower_demote_samples,
+                                     nir_metadata_control_flow, NULL) ||
+          progress || !disabled;
 }
 
 static bool lower_alpha_to_one(nir_builder *b,
@@ -812,9 +822,14 @@ static bool lower_color_write_enable(nir_builder *b,
  *
  * \param[in,out] shader NIR shader.
  * \param[in,out] fs Fragment shader-specific data.
+ * \param[in] isp_feedback Emit ISP feedback for the fragment shader.
+ * \param[in] alpha_to_one Alpha-to-one may be enabled.
  * \return True if the pass made progress.
  */
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+bool pco_nir_pfo(nir_shader *shader,
+                 pco_fs_data *fs,
+                 bool isp_feedback,
+                 bool alpha_to_one)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -834,7 +849,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: instead of doing multiple passes, probably better to just cache all
     * the stores
     */
-   if (!shader->info.internal) {
+   if (!shader->info.internal && alpha_to_one) {
       progress |= nir_shader_intrinsics_pass(shader,
                                              lower_alpha_to_one,
                                              nir_metadata_control_flow,
@@ -853,10 +868,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
                                           nir_metadata_control_flow,
                                           &state);
 
-   /* TODO: Move this check and others to outside the pass to align with
-    * rest of the codebase.
-    */
-   if (!shader->info.internal)
+   if (isp_feedback)
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)
@@ -1167,9 +1179,18 @@ static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
    return true;
 }
 
-static bool
-lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+/* The only sample is always enabled in the API mask: use the coverage alone. */
+static bool lower_sample_mask_in_1x(nir_builder *b, nir_intrinsic_instr *intr)
 {
+   nir_def_replace(&intr->def, nir_iand_imm(b, nir_load_savmsk_vm_pco(b), 1));
+   return true;
+}
+
+static bool
+lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   const bool static_1x = *(const bool *)cb_data;
+
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
@@ -1177,7 +1198,15 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
       return lower_front_face(b, intr);
 
    case nir_intrinsic_load_sample_mask_in:
-      return lower_sample_mask_in(b, intr);
+      return static_1x ? lower_sample_mask_in_1x(b, intr)
+                       : lower_sample_mask_in(b, intr);
+
+   case nir_intrinsic_load_sample_id:
+      if (!static_1x)
+         return false;
+
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
 
    /* Drop these, already handled by nir_lower_is_helper_invocation. */
    case nir_intrinsic_demote:
@@ -1192,14 +1221,14 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
    return false;
 }
 
-bool pco_nir_lower_fs_intrinsics(nir_shader *shader)
+bool pco_nir_lower_fs_intrinsics(nir_shader *shader, bool static_1x)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
    return nir_shader_intrinsics_pass(shader,
                                      lower_fs_intr,
                                      nir_metadata_control_flow,
-                                     NULL);
+                                     &static_1x);
 }
 
 static bool
@@ -1657,4 +1686,356 @@ bool pco_nir_link_multiview(nir_shader *producer,
                               view_index_var);
 
    return true;
+}
+
+/* Don't add control flow to skip less than this many ALU instructions. */
+#define DISCARD_EXIT_MIN_ALU 16
+
+/* pass_flags used by pco_nir_opt_discard_exit. */
+enum discard_exit_flag {
+   DISCARD_EXIT_KEEP = 0, /* Outside of the skipped region. */
+   DISCARD_EXIT_SKIP, /* Skipped when every pixel is discarded. */
+   DISCARD_EXIT_FB, /* Depends on a framebuffer read, has to stay outside. */
+};
+
+/**
+ * \brief Checks if the framebuffer reads can be skipped as well.
+ *
+ * Only plain reads of a single on-chip render target qualify. Every pixel still
+ * goes through the overlap check afterwards, with the unconditional write of
+ * the pixel output. Tile buffers and input attachments keep their reads outside
+ * of the branch.
+ */
+static bool can_skip_fb(nir_function_impl *impl, const pco_fs_data *fs)
+{
+   int location = -1;
+
+   if (fs->output_tile_buffers || fs->ia_tile_buffers)
+      return false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_output &&
+             intr->intrinsic != nir_intrinsic_store_output) {
+            continue;
+         }
+
+         int intr_location = nir_intrinsic_io_semantics(intr).location;
+         if (intr_location < FRAG_RESULT_DATA0 ||
+             (location >= 0 && intr_location != location)) {
+            return false;
+         }
+
+         location = intr_location;
+      }
+   }
+
+   return true;
+}
+
+static bool src_is_not_fb(nir_src *src, UNUSED void *data)
+{
+   return nir_def_instr(src->ssa)->pass_flags != DISCARD_EXIT_FB;
+}
+
+/* Only pure per-pixel instructions may be skipped. Derivatives, sampling and
+ * varying iteration need all the pixels of a quad (or their own scheduling), so
+ * they aren't listed here.
+ */
+static bool can_skip_instr(nir_instr *instr, bool skip_fb)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_phi:
+   case nir_instr_type_undef:
+      return true;
+
+   case nir_instr_type_intrinsic:
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_dma_ld_pco:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_pack_pco:
+      case nir_intrinsic_pck_prog_pco:
+      case nir_intrinsic_unpack_pco:
+         return true;
+
+      case nir_intrinsic_load_output:
+         return skip_fb;
+
+      default:
+         return false;
+      }
+
+   default:
+      return false;
+   }
+}
+
+static bool is_used_outside(nir_def *def)
+{
+   nir_foreach_use (src, def) {
+      if (nir_src_use_instr(src)->pass_flags != DISCARD_EXIT_SKIP)
+         return true;
+   }
+
+   return false;
+}
+
+static bool collect_outside_def(nir_def *def, void *data)
+{
+   if (is_used_outside(def))
+      util_dynarray_append((struct util_dynarray *)data, def);
+
+   return true;
+}
+
+static bool
+instr_is_quadgroup(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_intrinsic &&
+       nir_intrinsic_has_semantic(nir_instr_as_intrinsic(instr),
+                                  NIR_INTRINSIC_QUADGROUP))
+      return true;
+
+   return instr->type == nir_instr_type_tex &&
+          nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+}
+
+static bool
+def_reaches_quadgroup(nir_def *def, void *data)
+{
+   struct util_dynarray *visited = data;
+
+   util_dynarray_foreach (visited, nir_def *, d) {
+      if (*d == def)
+         return true;
+   }
+   util_dynarray_append(visited, def);
+
+   nir_foreach_use (src, def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->pass_flags == DISCARD_EXIT_SKIP)
+         continue;
+      if (instr_is_quadgroup(use))
+         return false;
+      if (!nir_foreach_def(use, def_reaches_quadgroup, visited))
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+region_used_by_quadgroup(nir_function_impl *impl)
+{
+   struct util_dynarray visited = { 0 };
+   bool used = false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->pass_flags == DISCARD_EXIT_SKIP &&
+             !nir_foreach_def(instr, def_reaches_quadgroup, &visited)) {
+            used = true;
+            break;
+         }
+      }
+      if (used)
+         break;
+   }
+
+   util_dynarray_fini(&visited);
+   return used;
+}
+
+/**
+ * \brief Classifies everything between the discard condition and the feedback.
+ *
+ * \param[in] first Block with the discard condition.
+ * \param[in] begin Instruction before the region.
+ * \param[in] feedback ISP feedback instruction.
+ * \param[in] skip_fb Whether framebuffer reads can be skipped.
+ * \return True if there is enough to skip and nothing prevents it.
+ */
+static bool classify_region(nir_block *first,
+                            nir_instr *begin,
+                            nir_instr *feedback,
+                            bool skip_fb)
+{
+   unsigned alu_count = 0;
+   bool in_region = false;
+
+   for (nir_block *block = first; block; block = nir_block_cf_tree_next(block)) {
+      nir_foreach_instr (instr, block) {
+         if (instr == feedback)
+            break;
+
+         if (!in_region) {
+            in_region = instr == begin;
+            continue;
+         }
+
+         bool fb = instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_output;
+         if (!skip_fb && block == feedback->block &&
+             (fb || !nir_foreach_src(instr, src_is_not_fb, NULL))) {
+            instr->pass_flags = DISCARD_EXIT_FB;
+            continue;
+         }
+
+         if (!can_skip_instr(instr, skip_fb))
+            return false;
+
+         instr->pass_flags = DISCARD_EXIT_SKIP;
+         alu_count += instr->type == nir_instr_type_alu;
+      }
+   }
+
+   return alu_count >= DISCARD_EXIT_MIN_ALU;
+}
+
+/**
+ * \brief Skips the color calculation once all pixels have been discarded.
+ *
+ * The ISP feedback and the pixel output are always reached, only pure
+ * calculations between the final discard condition and the ISP feedback are
+ * moved behind a branch, including the blending when possible. The branch is
+ * taken when no instance in the task is left; pixels that are discarded in a
+ * task with live pixels are masked but save nothing.
+ *
+ * \param[in,out] shader NIR shader.
+ * \param[in] fs Fragment shader data.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_opt_discard_exit(nir_shader *shader, const pco_fs_data *fs)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_block *last = nir_impl_last_block(impl);
+   nir_intrinsic_instr *feedback = NULL;
+
+   /* The preamble is never changed. */
+   nir_foreach_function_impl (other, shader) {
+      if (other != impl)
+         nir_no_progress(other);
+   }
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         instr->pass_flags = DISCARD_EXIT_KEEP;
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_isp_feedback_pco) {
+            continue;
+         }
+
+         if (feedback || block != last)
+            return nir_no_progress(impl);
+         feedback = nir_instr_as_intrinsic(instr);
+      }
+   }
+
+   /* The depth is needed for the feedback, keep those shaders as they are. */
+   if (!feedback || nir_src_is_undef(feedback->src[0]) ||
+       nir_src_is_const(feedback->src[0]) ||
+       !nir_src_is_undef(feedback->src[1])) {
+      return nir_no_progress(impl);
+   }
+
+   nir_def *discard = feedback->src[0].ssa;
+   nir_block *first = nir_def_instr(discard)->block;
+   if (first->cf_node.parent != &impl->cf_node)
+      return nir_no_progress(impl);
+
+   nir_builder b =
+      nir_builder_at(nir_after_instr_and_phis(nir_def_instr(discard)));
+   nir_instr *begin = nir_def_instr(nir_imm_int(&b, 0));
+   begin->pass_flags = DISCARD_EXIT_KEEP;
+
+   /* The blending alone isn't worth the branch, it's only skipped in addition. */
+   if (!classify_region(first, begin, &feedback->instr, false)) {
+      nir_instr_remove(begin);
+      return nir_no_progress(impl);
+   }
+
+   if (can_skip_fb(impl, fs) &&
+       !classify_region(first, begin, &feedback->instr, true)) {
+      ASSERTED bool skip = classify_region(first, begin, &feedback->instr, false);
+      assert(skip);
+   }
+
+   /* Skipped values are undef for discarded pixels. A derivative or other
+    * quad-group operation outside the region still reads them from the other
+    * pixels in the quad, so keep the shader unchanged.
+    */
+   if (region_used_by_quadgroup(impl)) {
+      nir_instr_remove(begin);
+      return nir_no_progress(impl);
+   }
+
+   /* Leave the remaining framebuffer reads and their users right before the feedback. */
+   b.cursor = nir_before_instr(&feedback->instr);
+   nir_instr *end = nir_def_instr(nir_imm_int(&b, 0));
+   end->pass_flags = DISCARD_EXIT_KEEP;
+
+   struct util_dynarray outside = { 0 };
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->pass_flags == DISCARD_EXIT_FB) {
+            nir_instr_move(nir_before_instr(&feedback->instr), instr);
+            instr->pass_flags = DISCARD_EXIT_KEEP;
+         } else if (instr->pass_flags == DISCARD_EXIT_SKIP) {
+            /* Constants are free and may be required to stay constant. */
+            if ((instr->type == nir_instr_type_load_const ||
+                 instr->type == nir_instr_type_undef) &&
+                is_used_outside(nir_instr_def(instr))) {
+               nir_instr_move(nir_before_instr(begin), instr);
+               instr->pass_flags = DISCARD_EXIT_KEEP;
+            } else {
+               nir_foreach_def(instr, collect_outside_def, &outside);
+            }
+         }
+      }
+   }
+
+   nir_cf_list skipped;
+   nir_cf_extract(&skipped, nir_after_instr(begin), nir_before_instr(end));
+
+   b.cursor = nir_after_instr(begin);
+   nir_if *nif = nir_push_if(&b, discard);
+   nif->control = nir_selection_control_dont_flatten;
+   nir_pop_if(&b, nif);
+   nir_cf_reinsert(&skipped, nir_before_cf_list(&nif->else_list));
+
+   /* Discarded pixels never use the skipped results; leaving the then-branch
+    * empty with an undef phi source avoids emitting a dummy else block and
+    * zero-init copy after from-SSA lowering.
+    */
+   util_dynarray_foreach (&outside, nir_def *, _def) {
+      nir_def *def = *_def;
+
+      b.cursor = nir_before_cf_node(&nif->cf_node);
+      nir_def *undef = nir_undef(&b, def->num_components, def->bit_size);
+      b.cursor = nir_before_instr(end);
+      nir_def *phi = nir_if_phi(&b, undef, def);
+
+      nir_foreach_use_safe (src, def) {
+         nir_instr *use = nir_src_use_instr(src);
+         if (use->pass_flags != DISCARD_EXIT_SKIP && use != nir_def_instr(phi))
+            nir_src_rewrite(src, phi);
+      }
+   }
+   util_dynarray_fini(&outside);
+
+   nir_instr_remove(begin);
+   nir_instr_remove(end);
+
+   return nir_progress(true, impl, nir_metadata_none);
 }

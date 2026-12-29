@@ -554,132 +554,43 @@ static void pvr_render_ctx_switch_fini(struct pvr_device *device,
    pvr_bo_free(device, ctx_switch->vdm_state_bo);
 }
 
-static void
-pvr_rogue_get_vdmctrl_pds_state_words(struct pvr_pds_upload *pds_program,
-                                      enum ROGUE_VDMCTRL_USC_TARGET usc_target,
-                                      uint8_t usc_unified_size,
-                                      uint32_t *const state0_out,
-                                      uint32_t *const state1_out)
-{
-   pvr_csb_pack (state0_out, VDMCTRL_PDS_STATE0, state) {
-      /* Convert the data size from dwords to bytes. */
-      const uint32_t pds_data_size = PVR_DW_TO_BYTES(pds_program->data_size);
-
-      state.dm_target = ROGUE_VDMCTRL_DM_TARGET_VDM;
-      state.usc_target = usc_target;
-      state.usc_common_size = 0;
-      state.usc_unified_size = usc_unified_size;
-      state.pds_temp_size = 0;
-
-      assert(pds_data_size % ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE ==
-             0);
-      state.pds_data_size =
-         pds_data_size / ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE;
-   };
-
-   pvr_csb_pack (state1_out, VDMCTRL_PDS_STATE1, state) {
-      state.pds_data_addr = PVR_DEV_ADDR(pds_program->data_offset);
-      state.sd_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
-      state.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
-   }
-}
-
-static void
-pvr_rogue_get_geom_state_stream_out_words(struct pvr_pds_upload *pds_program,
-                                          uint32_t *const stream_out1_out,
-                                          uint32_t *const stream_out2_out)
-{
-   pvr_csb_pack (stream_out1_out, TA_STATE_STREAM_OUT1, state) {
-      /* Convert the data size from dwords to bytes. */
-      const uint32_t pds_data_size = PVR_DW_TO_BYTES(pds_program->data_size);
-
-      state.sync = true;
-
-      assert(pds_data_size %
-                ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE ==
-             0);
-      state.pds_data_size =
-         pds_data_size / ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE;
-
-      state.pds_temp_size = 0;
-   }
-
-   pvr_csb_pack (stream_out2_out, TA_STATE_STREAM_OUT2, state) {
-      state.pds_data_addr = PVR_DEV_ADDR(pds_program->data_offset);
-   }
-}
-
 static void pvr_render_ctx_ws_static_state_init(
    struct pvr_render_ctx *ctx,
-   struct PVR_PER_ARCH(winsys_render_ctx_static_state) * static_state)
+   struct pvr_rogue_render_ctx_static_state *static_state)
 {
-   uint64_t *q_dst;
-   uint32_t *d_dst;
+   struct pvr_rogue_render_ctx_static_state_params params = {
+      .vdm_ctx_state_base = ctx->ctx_switch.vdm_state_bo->vma->dev_addr,
+      .geom_ctx_state_base = ctx->ctx_switch.geom_state_bo->vma->dev_addr,
+      .sr_code_addr = PVR_DEV_ADDR(
+         ctx->device->pdsc_precomp_programs.shared_storing_code.code_offset),
+   };
 
-   q_dst = &static_state->vdm_ctx_state_base_addr;
-   pvr_csb_pack (q_dst, CR_VDM_CONTEXT_STATE_BASE, base) {
-      base.addr = ctx->ctx_switch.vdm_state_bo->vma->dev_addr;
-   }
-
-   q_dst = &static_state->geom_ctx_state_base_addr;
-   pvr_csb_pack (q_dst, CR_TA_CONTEXT_STATE_BASE, base) {
-      base.addr = ctx->ctx_switch.geom_state_bo->vma->dev_addr;
-   }
+   STATIC_ASSERT(ARRAY_SIZE(ctx->ctx_switch.programs) ==
+                 ARRAY_SIZE(params.programs));
 
    for (uint32_t i = 0; i < ARRAY_SIZE(ctx->ctx_switch.programs); i++) {
-      struct rogue_pt_programs *pt_prog = &ctx->ctx_switch.programs[i].pt;
-      struct rogue_sr_programs *sr_prog = &ctx->ctx_switch.programs[i].sr;
-      uint32_t sr_code =
-         ctx->device->pdsc_precomp_programs.shared_storing_code.code_offset;
+      struct pvr_render_ctx_programs *programs = &ctx->ctx_switch.programs[i];
 
-      /* Context store state. */
-      q_dst = &static_state->geom_state[i].vdm_ctx_store_task0;
-      pvr_csb_pack (q_dst, CR_VDM_CONTEXT_STORE_TASK0, task0) {
-         pvr_rogue_get_vdmctrl_pds_state_words(&sr_prog->pds.store_program,
-                                               ROGUE_VDMCTRL_USC_TARGET_ANY,
-                                               sr_prog->usc.unified_size,
-                                               &task0.pds_state0,
-                                               &task0.pds_state1);
-      }
-
-      d_dst = &static_state->geom_state[i].vdm_ctx_store_task1;
-      pvr_csb_pack (d_dst, CR_VDM_CONTEXT_STORE_TASK1, task1) {
-         pvr_csb_pack (&task1.pds_state2, VDMCTRL_PDS_STATE2, state) {
-            state.pds_code_addr = PVR_DEV_ADDR(sr_code);
-         }
-      }
-
-      q_dst = &static_state->geom_state[i].vdm_ctx_store_task2;
-      pvr_csb_pack (q_dst, CR_VDM_CONTEXT_STORE_TASK2, task2) {
-         pvr_rogue_get_geom_state_stream_out_words(&pt_prog->pds_store_program,
-                                                   &task2.stream_out1,
-                                                   &task2.stream_out2);
-      }
-
-      /* Context resume state. */
-      q_dst = &static_state->geom_state[i].vdm_ctx_resume_task0;
-      pvr_csb_pack (q_dst, CR_VDM_CONTEXT_RESUME_TASK0, task0) {
-         pvr_rogue_get_vdmctrl_pds_state_words(&sr_prog->pds.load_program,
-                                               ROGUE_VDMCTRL_USC_TARGET_ALL,
-                                               sr_prog->usc.unified_size,
-                                               &task0.pds_state0,
-                                               &task0.pds_state1);
-      }
-
-      d_dst = &static_state->geom_state[i].vdm_ctx_resume_task1;
-      pvr_csb_pack (d_dst, CR_VDM_CONTEXT_RESUME_TASK1, task1) {
-         pvr_csb_pack (&task1.pds_state2, VDMCTRL_PDS_STATE2, state) {
-            state.pds_code_addr = PVR_DEV_ADDR(sr_code);
-         }
-      }
-
-      q_dst = &static_state->geom_state[i].vdm_ctx_resume_task2;
-      pvr_csb_pack (q_dst, CR_VDM_CONTEXT_RESUME_TASK2, task2) {
-         pvr_rogue_get_geom_state_stream_out_words(&pt_prog->pds_resume_program,
-                                                   &task2.stream_out1,
-                                                   &task2.stream_out2);
-      }
+      params.programs[i].store_pds = (struct pvr_rogue_pds_program_info){
+         .data_size = programs->sr.pds.store_program.data_size,
+         .data_addr = programs->sr.pds.store_program.data_offset,
+      };
+      params.programs[i].resume_pds = (struct pvr_rogue_pds_program_info){
+         .data_size = programs->sr.pds.load_program.data_size,
+         .data_addr = programs->sr.pds.load_program.data_offset,
+      };
+      params.programs[i].store_pt = (struct pvr_rogue_pds_program_info){
+         .data_size = programs->pt.pds_store_program.data_size,
+         .data_addr = programs->pt.pds_store_program.data_offset,
+      };
+      params.programs[i].resume_pt = (struct pvr_rogue_pds_program_info){
+         .data_size = programs->pt.pds_resume_program.data_size,
+         .data_addr = programs->pt.pds_resume_program.data_offset,
+      };
+      params.programs[i].usc_unified_size = programs->sr.usc.unified_size;
    }
+
+   pvr_rogue_render_ctx_static_state_init(&params, static_state);
 }
 
 static void pvr_render_ctx_ws_create_info_init(

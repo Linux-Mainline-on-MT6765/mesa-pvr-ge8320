@@ -46,6 +46,10 @@ typedef struct _pco_ctx {
    /** Device-specific SPIR-V to NIR options. */
    struct spirv_to_nir_options spirv_options;
 
+   /* Optional immutable options snapshot for persistent shader caches. */
+   uint32_t perf_options;
+   bool perf_frozen;
+
    /** USC library. */
    const nir_shader *usclib;
 } pco_ctx;
@@ -103,9 +107,34 @@ extern bool pco_color;
 
 void pco_debug_init(void);
 
+enum pco_perf_option {
+   PCO_PERF_COISSUE = BITFIELD_BIT(0),
+   PCO_PERF_DELAY_WDF = BITFIELD_BIT(1),
+   PCO_PERF_FUSE_DITRP = BITFIELD_BIT(2),
+   PCO_PERF_F16SOP = BITFIELD_BIT(3),
+   PCO_PERF_PREAMBLE = BITFIELD_BIT(4),
+   PCO_PERF_F16SOP_UNTESTED = BITFIELD_BIT(5),
+};
+
 static inline bool pco_coissue_enabled(void)
 {
-   return debug_get_bool_option("PCO_COISSUE", false);
+   return debug_get_bool_option("PCO_COISSUE", true);
+}
+
+static inline bool pco_preamble_enabled(void)
+{
+   return debug_get_bool_option("PCO_PREAMBLE", true);
+}
+
+static inline bool pco_f16sop_enabled(void)
+{
+   return debug_get_bool_option("PCO_F16SOP", true);
+}
+
+/* Blends whose exact instructions haven't been run on hardware yet. */
+static inline bool pco_f16sop_untested_enabled(void)
+{
+   return debug_get_bool_option("PCO_F16SOP_UNTESTED", false);
 }
 
 typedef struct _pco_cf_node pco_cf_node;
@@ -319,6 +348,7 @@ typedef struct _pco_if {
    pco_func *parent_func; /** Parent function. */
    pco_ref cond; /** If condition. */
    bool pred_exec; /** Whether this if construct uses predicated execution. */
+   bool force_branch; /** Never use predicated execution. */
    struct list_head prologue; /** List of pco_cf_nodes for if prologue. */
    struct list_head then_body; /** List of pco_cf_nodes for if body. */
    struct list_head interlogue; /** List of pco_cf_nodes for if interlogue. */
@@ -397,6 +427,8 @@ typedef struct _pco_shader {
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
+   unsigned spill_shared_limit; /** Limit for a lazily appended spill record. */
+   bool ra_failed; /** Register allocation could not finish. */
 } pco_shader;
 
 /** Op info. */
@@ -1812,6 +1844,7 @@ bool pco_const_imms(pco_shader *shader);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);
+bool pco_dce_self_copies(pco_shader *shader);
 bool pco_post_ra_legalize(pco_shader *shader);
 bool pco_pre_ra_legalize(pco_shader *shader);
 bool pco_end(pco_shader *shader);
@@ -1825,18 +1858,41 @@ bool pco_nir_link_multiview(nir_shader *producer,
                             pco_data *consumer_data);
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
+/** Kinds of blending supported by the pack_pco intrinsic. */
+enum pco_f16sop_blend {
+   PCO_F16SOP_BLEND_NONE = 0,
+   PCO_F16SOP_BLEND_ALPHA, /** src * src.a + dst * (1 - src.a) */
+   PCO_F16SOP_BLEND_PREMUL, /** src + dst * (1 - src.a) */
+   PCO_F16SOP_BLEND_MULINV, /** dst * (1 - src) */
+
+   /* As above, but with different alpha equations. */
+   PCO_F16SOP_BLEND_ALPHA_PREMUL_A, /** ALPHA; a = src.a + dst.a * (1 - src.a) */
+   PCO_F16SOP_BLEND_MULINV_KEEP_A, /** MULINV; a = dst.a */
+
+   /* Porter-Duff operators. */
+   PCO_F16SOP_BLEND_DST_OUT, /** dst * (1 - src.a) */
+   PCO_F16SOP_BLEND_DST_IN, /** dst * src.a */
+   PCO_F16SOP_BLEND_SRC_OUT, /** src * (1 - dst.a) */
+   PCO_F16SOP_BLEND_SRC_IN, /** src * dst.a */
+   PCO_F16SOP_BLEND_DST_OVER, /** dst + src * (1 - dst.a) */
+};
+
+bool pco_nir_lower_blend_f16sop(nir_shader *shader,
+                                nir_lower_blend_options *opts,
+                                bool allow_untested);
+bool pco_nir_opt_pack_unpack(nir_shader *shader);
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
-bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool gallium);
 void pco_nir_lower_clip_cull_vars(nir_shader *shader);
-bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
+bool pco_nir_lower_fs_intrinsics(nir_shader *shader, bool static_1x);
 bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
-bool pco_nir_lower_sample_mask_out(nir_shader *shader);
+bool pco_nir_lower_sample_mask_out(nir_shader *shader, bool static_1x);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
 bool pco_nir_lower_subgroups(nir_shader *shader);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx,
@@ -1844,17 +1900,19 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx,
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+bool pco_nir_pfo(nir_shader *shader,
+                 pco_fs_data *fs,
+                 bool isp_feedback,
+                 bool alpha_to_one);
+bool pco_nir_opt_discard_exit(nir_shader *shader, const pco_fs_data *fs);
 bool pco_nir_point_size(nir_shader *shader);
 bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
 bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
+bool pco_fuse_ditr(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
-bool pco_dual_drc(pco_shader *shader);
-bool pco_dual_drc_shader(const pco_shader *shader);
-bool pco_dual_drc_sample_op(const pco_instr *smp);
 bool pco_delay_wdf(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
 
@@ -3011,6 +3069,68 @@ static inline bool pco_refs_are_overlapping_regs(pco_ref ref0, pco_ref ref1)
    return ref0_start <= ref1_end && ref1_start <= ref0_end;
 }
 
+/** F16SOP operand selectors. Sources are F32 unless specified otherwise. */
+enum pco_sop_sel {
+   PCO_SOP_SEL_S0_F16_LO = 0,
+   PCO_SOP_SEL_S0_F16_HI = 1,
+   PCO_SOP_SEL_S1 = 2,
+   PCO_SOP_SEL_S2_F16_LO = 3,
+   PCO_SOP_SEL_S2_F16_HI = 4,
+   PCO_SOP_SEL_S3_F16_LO = 5,
+   PCO_SOP_SEL_S3_F16_HI = 6,
+   PCO_SOP_SEL_S4 = 7,
+   PCO_SOP_SEL_S5 = 8,
+   PCO_SOP_SEL_ZERO = 9,
+   PCO_SOP_SEL_S1_F16_LO = 10,
+   PCO_SOP_SEL_S1_F16_HI = 11,
+   PCO_SOP_SEL_S4_F16_LO = 12,
+   PCO_SOP_SEL_S4_F16_HI = 13,
+
+   /* Second table; not available in the short form. */
+   PCO_SOP_SEL_S5_F16_LO = 16,
+   PCO_SOP_SEL_S5_F16_HI = 17,
+   PCO_SOP_SEL_S0 = 18,
+   PCO_SOP_SEL_S2 = 19,
+   PCO_SOP_SEL_S3 = 20,
+   PCO_SOP_SEL_ZERO1 = 21,
+
+   /* S0 is the only source with U8 components. */
+   PCO_SOP_SEL_S0_U8_0 = 24,
+   PCO_SOP_SEL_S0_U8_1 = 25,
+   PCO_SOP_SEL_S0_U8_2 = 26,
+   PCO_SOP_SEL_S0_U8_3 = 27,
+};
+
+/** Packs selectors for the args (a..d), coefs (e..h) or addends (v..y). */
+#define PCO_SOP_SELS(s0, s1, s2, s3)                                \
+   ((PCO_SOP_SEL_##s0) | (PCO_SOP_SEL_##s1) << 5 |                  \
+    (PCO_SOP_SEL_##s2) << 10 | (PCO_SOP_SEL_##s3) << 15)
+
+/** F16SOP operands, for the oneminus/clamp/abs/neg/flr masks. */
+enum pco_sop_opnd {
+   PCO_SOP_A = BITFIELD_BIT(0),
+   PCO_SOP_B = BITFIELD_BIT(1),
+   PCO_SOP_C = BITFIELD_BIT(2),
+   PCO_SOP_D = BITFIELD_BIT(3),
+   PCO_SOP_E = BITFIELD_BIT(4),
+   PCO_SOP_F = BITFIELD_BIT(5),
+   PCO_SOP_G = BITFIELD_BIT(6),
+   PCO_SOP_H = BITFIELD_BIT(7),
+   PCO_SOP_V = BITFIELD_BIT(8),
+   PCO_SOP_W = BITFIELD_BIT(9),
+   PCO_SOP_X = BITFIELD_BIT(10),
+   PCO_SOP_Y = BITFIELD_BIT(11),
+};
+
+/** U8 destination component of j and k. */
+#define PCO_SOP_OUT_U8(j, k) ((j) | (k) << 2)
+
+static inline bool pco_op_is_f16sop(enum pco_op op)
+{
+   return op == PCO_OP_F16SOP || op == PCO_OP_F16SOP_U8 ||
+          op == PCO_OP_F16SOP_U8MAD;
+}
+
 /**
  * \brief Checks a reference has a valid hardware source mapping.
  *
@@ -3226,12 +3346,10 @@ static inline bool pco_delay_wdf_enabled(void)
           !pco_should_skip_pass("pco_delay_wdf");
 }
 
-static inline bool pco_dual_drc_enabled(void)
+static inline bool pco_fuse_ditrp_enabled(void)
 {
-   /* The debug DMA override can mask coherent/volatile load qualifiers. */
-   return !PCO_DEBUG(NO_DMA_CACHE) &&
-          debug_get_bool_option("PCO_DUAL_DRC", false) &&
-          !pco_should_skip_pass("pco_dual_drc");
+   return debug_get_bool_option("PCO_FUSE_DITRP", true) &&
+          !pco_should_skip_pass("pco_fuse_ditr");
 }
 
 #define PCO_PASS(progress, shader, pass, ...)                 \

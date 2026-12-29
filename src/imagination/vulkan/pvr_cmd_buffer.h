@@ -213,6 +213,11 @@ struct pvr_sub_cmd_gfx {
     */
    bool frag_has_side_effects;
 
+   /* True if any fragment shader used in this sub command reads the
+    * destination (blending, logic op, partial write mask) or has side effects.
+    */
+   bool frag_prevents_pixel_merging;
+
    /* True if any vertex shader used in this sub command contains both
     * texture reads and texture writes.
     */
@@ -508,6 +513,17 @@ struct pvr_fragment_pds_cache {
 
 static_assert(PVR_MAX_DESCRIPTOR_SETS <= 32, "descriptor set mask is too small");
 
+#define PVR_MAX_PENDING_CLEARS 4
+
+/* A full image clear that has been recorded, but whose result nothing in the
+ * command buffer could have used so far.
+ */
+struct pvr_pending_clear {
+   const struct pvr_image *image;
+   struct pvr_transfer_cmd *transfer_cmd;
+   VkClearValue value;
+};
+
 struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
@@ -612,6 +628,13 @@ struct pvr_cmd_buffer_state {
    } fragment_descriptor;
    uint32_t pds_fragment_descriptor_data_offset;
    uint32_t pds_compute_descriptor_data_offset;
+
+   /* Forgotten whenever a sub-command is started, unless the caller knows that
+    * it can't access the images (keep_pending_clears).
+    */
+   struct pvr_pending_clear pending_clears[PVR_MAX_PENDING_CLEARS];
+   uint32_t pending_clear_count;
+   bool keep_pending_clears;
 };
 
 /* Do not change this. This is the format used for the depth_bias_array
@@ -632,6 +655,12 @@ struct pvr_scissor_words {
    uint32_t w0;
    /* Contains a packed IPF_SCISSOR_WORD_1. */
    uint32_t w1;
+};
+
+struct pvr_cmd_buffer_spill_scratch {
+   struct pvr_bo *bo;
+   struct pvr_suballoc_bo *info_bo;
+   uint32_t block_size;
 };
 
 struct pvr_cmd_buffer {
@@ -668,8 +697,13 @@ struct pvr_cmd_buffer {
 
    /* List of pvr_bo structs associated with this cmd buffer. */
    struct list_head bo_list;
-   /* One pin per EOT cache slot referenced by this recording's PDS data. */
-   uint32_t eot_cache_slots;
+
+   /* Per-stage reusable GPU-only spill and scratch storage for draws. */
+   struct pvr_cmd_buffer_spill_scratch spill[PVR_STAGE_ALLOCATION_COUNT];
+   struct pvr_cmd_buffer_spill_scratch scratch[PVR_STAGE_ALLOCATION_COUNT];
+
+   /* Previous spill/scratch BOs replaced by larger ones; freed on reset. */
+   struct list_head retired_bos;
 
    struct list_head sub_cmds;
 
@@ -737,6 +771,13 @@ pvr_get_descriptors_state(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 #ifdef PVR_PER_ARCH
+
+void PVR_PER_ARCH(cmd_buffer_drop_pending_clears)(
+   struct pvr_cmd_buffer *cmd_buffer,
+   pvr_dev_addr_t dev_addr,
+   uint64_t size);
+#   define pvr_arch_cmd_buffer_drop_pending_clears \
+      PVR_PER_ARCH(cmd_buffer_drop_pending_clears)
 
 VkResult PVR_PER_ARCH(cmd_buffer_add_transfer_cmd)(
    struct pvr_cmd_buffer *cmd_buffer,

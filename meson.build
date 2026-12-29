@@ -234,6 +234,7 @@ with_gallium_llvmpipe = gallium_drivers.contains('llvmpipe')
 with_gallium_vc4 = gallium_drivers.contains('vc4')
 with_gallium_v3d = gallium_drivers.contains('v3d')
 with_gallium_panfrost = gallium_drivers.contains('panfrost')
+with_gallium_powervr = gallium_drivers.contains('powervr')
 with_gallium_etnaviv = gallium_drivers.contains('etnaviv')
 with_gallium_tegra = gallium_drivers.contains('tegra')
 with_gallium_crocus = gallium_drivers.contains('crocus')
@@ -276,9 +277,14 @@ with_gallium_drm = system_has_kms_drm and [
   with_gallium_freedreno,
   with_gallium_lima,
   with_gallium_panfrost,
+  with_gallium_powervr,
   with_gallium_v3d,
   with_gallium_vc4,
 ].contains(true)
+
+if with_gallium_powervr and not system_has_kms_drm
+  error('PowerVR Gallium driver requires kernel DRM support')
+endif
 
 _vulkan_drivers = get_option('vulkan-drivers')
 if _vulkan_drivers.contains('auto')
@@ -1076,6 +1082,7 @@ with_driver_using_cl = [
   with_gallium_panfrost, with_panfrost_vk,
   with_gallium_rusticl,
   with_nouveau_vk, with_imagination_vk,
+  with_gallium_powervr,
   with_kosmickrisp_vk,
 ].contains(true)
 

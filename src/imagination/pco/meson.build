@@ -17,6 +17,7 @@ libpowervr_compiler_files = files(
   'pco_legalize.c',
   'pco_nir.c',
   'pco_nir_alu.c',
+  'pco_nir_blend.c',
   'pco_nir_compute.c',
   'pco_nir_io.c',
   'pco_nir_lower_null_descriptors.c',
@@ -31,6 +32,7 @@ libpowervr_compiler_files = files(
   'pco_schedule.c',
   'pco_trans_nir.c',
   'pco_validate.c',
+  'pvr_rogue_usc.c',
 )
 
 pco_pygen_dep_files = files('pco_pygen_common.py', 'pco_isa.py', 'pco_ops.py', 'pco_map.py')
@@ -138,7 +140,7 @@ libpowervr_compiler = static_library(
 subdir('uscgen')
 
 if with_tests
-  foreach pco_test : ['vec_passes', 'cf_passes', 'ra_vec_lanes', 'coissue_p0_p1', 'delay_wdf', 'dual_drc', 'tex_fastpath']
+  foreach pco_test : ['vec_passes', 'cf_passes', 'ra_vec_lanes', 'coissue_p0_p1', 'delay_wdf', 'tex_fastpath', 'barrier_memory', 'inline_ubo', 'fs_corpus', 'nir_passes', 'ditr_fusion', 'f16sop']
     pco_test_name = 'pco_' + pco_test
     test(
       pco_test_name,

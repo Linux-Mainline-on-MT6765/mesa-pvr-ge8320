@@ -36,17 +36,16 @@
 #include "pvr_drm_job_compute.h"
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
-#include "pvr_winsys_helper.h"
 #include "util/macros.h"
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
+#include "winsys/pvr_drm.h"
 
 struct pvr_drm_winsys_compute_ctx {
    struct pvr_winsys_compute_ctx base;
 
-   /* Handle to kernel context. */
-   uint32_t handle;
+   struct pvr_drm_ctx *drm;
 };
 
 #define to_pvr_drm_winsys_compute_ctx(ctx) \
@@ -91,51 +90,38 @@ VkResult pvr_drm_winsys_compute_ctx_create(
 {
    uint8_t static_ctx_state_fw_stream[64];
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
-   struct drm_pvr_ioctl_create_context_args ctx_args = {
+   struct pvr_drm_ctx_desc desc = {
       .type = DRM_PVR_CTX_TYPE_COMPUTE,
       .priority = pvr_drm_from_winsys_priority(create_info->priority),
-      .static_context_state = (__u64)static_ctx_state_fw_stream,
-      .static_context_state_len = (__u32)sizeof(static_ctx_state_fw_stream),
-      .vm_context_handle = drm_ws->vm_context,
+      .static_state = static_ctx_state_fw_stream,
+      .static_state_len = sizeof(static_ctx_state_fw_stream),
    };
-
    struct pvr_drm_winsys_compute_ctx *drm_ctx;
-   VkResult result;
+   int ret;
 
    drm_ctx = vk_alloc(ws->alloc,
-                      sizeof(*drm_ctx),
-                      8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!drm_ctx) {
-      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_out;
-   }
+                     sizeof(*drm_ctx),
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!drm_ctx)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    pvr_drm_compute_ctx_static_state_init(dev_info->ident.arch,
-                                         create_info,
-                                         static_ctx_state_fw_stream,
-                                         &ctx_args.static_context_state_len);
+                                        create_info,
+                                        static_ctx_state_fw_stream,
+                                        &desc.static_state_len);
 
-   result = pvr_ioctlf(ws->render_fd,
-                       DRM_IOCTL_PVR_CREATE_CONTEXT,
-                       &ctx_args,
-                       VK_ERROR_INITIALIZATION_FAILED,
-                       "Failed to create compute context");
-   if (result != VK_SUCCESS)
-      goto err_free_ctx;
+   ret = pvr_drm_ctx_create(drm_ws->drm, &desc, &drm_ctx->drm);
+   if (ret) {
+      vk_free(ws->alloc, drm_ctx);
+      return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    drm_ctx->base.ws = ws;
-   drm_ctx->handle = ctx_args.handle;
 
    *ctx_out = &drm_ctx->base;
 
    return VK_SUCCESS;
-
-err_free_ctx:
-   vk_free(ws->alloc, drm_ctx);
-
-err_out:
-   return result;
 }
 
 void pvr_drm_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
@@ -143,15 +129,8 @@ void pvr_drm_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx(ctx);
-   struct drm_pvr_ioctl_destroy_context_args args = {
-      .handle = drm_ctx->handle,
-   };
 
-   pvr_ioctlf(drm_ws->base.render_fd,
-              DRM_IOCTL_PVR_DESTROY_CONTEXT,
-              &args,
-              VK_ERROR_UNKNOWN,
-              "Error destroying compute context");
+   pvr_drm_ctx_destroy(drm_ctx->drm);
 
    vk_free(drm_ws->base.alloc, drm_ctx);
 }
@@ -176,52 +155,46 @@ VkResult pvr_drm_winsys_compute_submit(
    UNUSED const struct pvr_device_info *dev_info,
    struct vk_sync *signal_sync)
 {
-   const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx(ctx);
 
-   struct drm_pvr_sync_op sync_ops[2];
-   struct drm_pvr_job job_args = {
-      .type = DRM_PVR_JOB_TYPE_COMPUTE,
-      .context_handle = drm_ctx->handle,
-      .cmd_stream = (__u64)&submit_info->fw_stream[0],
-      .cmd_stream_len = submit_info->fw_stream_len,
-      /* bo_handles is unused and zeroed. */
-      /* num_bo_handles is unused and zeroed. */
+   struct pvr_drm_point wait_point[1], signal_point[1];
+   struct pvr_drm_syncs syncs = { 0 };
+   struct pvr_drm_stream stream = {
+      .bytes = &submit_info->fw_stream[0],
+      .size_B = submit_info->fw_stream_len,
       .flags = pvr_winsys_compute_flags_to_drm(&submit_info->flags),
-      .sync_ops = DRM_PVR_OBJ_ARRAY(0, sync_ops),
    };
-
-   struct drm_pvr_ioctl_submit_jobs_args args = {
-      .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
-   };
+   int ret;
 
    if (submit_info->wait) {
       struct vk_sync *sync = submit_info->wait;
 
       assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
-      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+      wait_point[0] = (struct pvr_drm_point) {
          .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
-         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+         .timeline = false,
          .value = 0,
       };
+      syncs.waits = wait_point;
+      syncs.wait_count = 1;
    }
 
    if (signal_sync) {
       assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
-      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+      signal_point[0] = (struct pvr_drm_point) {
          .handle = vk_sync_as_drm_syncobj(signal_sync)->syncobj,
-         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+         .timeline = false,
          .value = 0,
       };
+      syncs.signals = signal_point;
+      syncs.signal_count = 1;
    }
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit compute job");
+   ret = pvr_drm_submit(drm_ctx->drm, &stream, &syncs, 1);
+   if (ret)
+      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   return VK_SUCCESS;
 }

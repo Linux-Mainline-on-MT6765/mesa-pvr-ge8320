@@ -191,20 +191,7 @@ struct pvr_winsys_render_ctx_create_info {
    pvr_dev_addr_t vdm_callstack_addr;
 
    union {
-      struct pvr_rogue_winsys_render_ctx_static_state {
-         uint64_t vdm_ctx_state_base_addr;
-         uint64_t geom_ctx_state_base_addr;
-
-         struct {
-            uint64_t vdm_ctx_store_task0;
-            uint32_t vdm_ctx_store_task1;
-            uint64_t vdm_ctx_store_task2;
-
-            uint64_t vdm_ctx_resume_task0;
-            uint32_t vdm_ctx_resume_task1;
-            uint64_t vdm_ctx_resume_task2;
-         } geom_state[2];
-      } rogue;
+      struct pvr_rogue_render_ctx_static_state rogue;
    } static_state;
 };
 
@@ -475,7 +462,6 @@ struct pvr_winsys {
    struct {
       bool supports_threaded_submit : 1;
       bool supports_async_submit_boundary : 1;
-      bool supports_dynamic_rt_reuse : 1;
       bool supports_batched_transfer_submit : 1;
    } features;
 

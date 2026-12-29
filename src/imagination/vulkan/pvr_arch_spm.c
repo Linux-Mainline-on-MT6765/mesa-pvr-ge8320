@@ -389,7 +389,6 @@ VkResult pvr_arch_spm_init_eot_state(
    struct pvr_pds_upload pds_eot_program;
    struct pvr_eot_props props;
    uint32_t usc_temp_count;
-   pco_shader *eot;
    VkResult result;
 
    pvr_dev_addr_t next_scratch_buffer_addr =
@@ -504,18 +503,12 @@ VkResult pvr_arch_spm_init_eot_state(
 
    memcpy(props.tile_buffer_addrs, tile_buffer_addrs, sizeof(tile_buffer_addrs));
 
-   eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
-
    /* TODO: Create a #define in the compiler code to replace the 16. */
-   result = pvr_gpu_upload_usc(device,
-                               pco_shader_binary_data(eot),
-                               pco_shader_binary_size(eot),
-                               16,
-                               &spm_eot_state->usc_eot_program);
-
-   ralloc_free(eot);
-
+   result = pvr_gpu_upload_eot_usc(device,
+                                   &props,
+                                   16,
+                                   &spm_eot_state->usc_eot_program,
+                                   &usc_temp_count);
    if (result != VK_SUCCESS)
       return result;
 

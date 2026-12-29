@@ -95,7 +95,7 @@ static inline bool body_has_non_preds(struct list_head *body)
 
 static inline bool can_pred_exec(pco_if *pif)
 {
-   if (PCO_DEBUG(NO_PRED_CF))
+   if (PCO_DEBUG(NO_PRED_CF) || pif->force_branch)
       return false;
 
    /* Skip if there is any nesting. */
@@ -126,8 +126,153 @@ static inline void set_body_exec_cnd(struct list_head *body,
    }
 }
 
+static bool ssa_used_outside_if(pco_func *func, pco_ref ref, pco_if *self_pif)
+{
+   assert(pco_ref_is_ssa(ref));
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src (psrc, instr) {
+         if (pco_ref_is_ssa(*psrc) && psrc->val == ref.val)
+            return true;
+      }
+   }
+
+   pco_foreach_if_in_func (other, func) {
+      if (other != self_pif && pco_ref_is_ssa(other->cond) &&
+          other->cond.val == ref.val)
+         return true;
+   }
+
+   return false;
+}
+
+static bool ref_is_safe_to_hoist_to_prologue(const pco_func *func, pco_ref ref)
+{
+   if (pco_ref_is_ssa(ref) || pco_ref_is_imm(ref))
+      return true;
+   if (pco_ref_is_reg(ref)) {
+      enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+      if (cls == PCO_REG_CLASS_CONST)
+         return true;
+      if ((func->parent_shader->stage == MESA_SHADER_VERTEX ||
+           func->parent_shader->stage == MESA_SHADER_FRAGMENT) &&
+          (cls == PCO_REG_CLASS_SHARED || cls == PCO_REG_CLASS_COEFF))
+         return true;
+   }
+   return false;
+}
+
+static pco_instr *find_cond_def_in_prev_block(pco_if *pif, pco_ref cond,
+                                              bool check_p0)
+{
+   if (!pco_ref_is_ssa(cond))
+      return NULL;
+
+   struct list_head *parent_list = pco_parent_cf_node_head(&pif->cf_node);
+   if (&pif->cf_node == pco_cf_node_head(parent_list))
+      return NULL;
+   pco_cf_node *prev_node =
+      list_entry(pif->cf_node.link.prev, pco_cf_node, link);
+   if (!prev_node || prev_node->type != PCO_CF_NODE_TYPE_BLOCK)
+      return NULL;
+
+   pco_block *prev_block = pco_cf_node_as_block(prev_node);
+   pco_foreach_instr_in_block_rev (instr, prev_block) {
+      if (instr->num_dests >= 1 && pco_ref_is_ssa(instr->dest[0]) &&
+          instr->dest[0].val == cond.val)
+         return instr;
+
+      if (check_p0) {
+         pco_foreach_instr_dest (pdest, instr) {
+            if (pco_ref_is_pred(*pdest) &&
+                pco_ref_get_pred(*pdest) == PCO_PRED_P0)
+               return NULL;
+         }
+         pco_foreach_instr_src (psrc, instr) {
+            if (pco_ref_is_pred(*psrc) &&
+                pco_ref_get_pred(*psrc) == PCO_PRED_P0)
+               return NULL;
+         }
+      }
+   }
+
+   return NULL;
+}
+
+static bool is_bool_producer_in_prev_block(pco_if *pif, pco_ref ref)
+{
+   if (!pco_ref_is_ssa(ref))
+      return false;
+
+   pco_instr *def = find_cond_def_in_prev_block(pif, ref, false);
+   if (!def)
+      return false;
+
+   return def->op == PCO_OP_BCMP || def->op == PCO_OP_SCMP ||
+          def->op == PCO_OP_TSTZ;
+}
+
+static pco_instr *try_fold_if_cond_to_pcmp(pco_if *pif, pco_func *func,
+                                           bool *invert_cond)
+{
+   /* First unwrap xnor(bool, 0) (nir_op_inot on a boolean condition). */
+   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif)) {
+      pco_instr *def = find_cond_def_in_prev_block(pif, pif->cond, false);
+      if (def && def->op == PCO_OP_LOGICAL &&
+          pco_instr_get_logiop(def) == PCO_LOGIOP_XNOR &&
+          pco_ref_is_null(def->src[0]) &&
+          pco_ref_is_null(def->src[2]) &&
+          pco_refs_are_equal(def->src[3], pco_zero, true) &&
+          pco_instr_get_exec_cnd(def) == PCO_EXEC_CND_E1_ZX &&
+          pco_instr_has_default_exec(def) &&
+          is_bool_producer_in_prev_block(pif, def->src[1])) {
+         pif->cond = def->src[1];
+         *invert_cond = !*invert_cond;
+         pco_instr_delete(def);
+      }
+   }
+
+   /* Then check if the final condition is a single-use bcmp in prev_block. */
+   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif)) {
+      pco_instr *def = find_cond_def_in_prev_block(pif, pif->cond, true);
+      if (def && def->op == PCO_OP_BCMP &&
+          pco_instr_get_exec_cnd(def) == PCO_EXEC_CND_E1_ZX &&
+          pco_instr_has_default_exec(def) &&
+          ref_is_safe_to_hoist_to_prologue(func, def->src[0]) &&
+          ref_is_safe_to_hoist_to_prologue(func, def->src[1])) {
+         return def;
+      }
+   }
+
+   return NULL;
+}
+
 static inline void
-lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
+emit_if_cond_tst(pco_builder *b, pco_if *pif, pco_instr *bcmp_def,
+                 bool *invert_cond)
+{
+   if (bcmp_def) {
+      /* pcmp sets p0 = (src0 <op> src1), opposite polarity of tstz. */
+      pco_pcmp(b,
+               pco_ref_pred(PCO_PRED_P0),
+               bcmp_def->src[0],
+               bcmp_def->src[1],
+               .tst_op_main = pco_instr_get_tst_op_main(bcmp_def),
+               .tst_type_main = pco_instr_get_tst_type_main(bcmp_def));
+      pco_instr_delete(bcmp_def);
+      *invert_cond = !*invert_cond;
+   } else {
+      pco_tstz(b,
+               pco_ref_null(),
+               pco_ref_pred(PCO_PRED_P0),
+               pif->cond,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   }
+}
+
+static inline void
+lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
+                   pco_instr *bcmp_def)
 {
    pco_block *prologue = cf_section_create(func,
                                            &pif->cf_node,
@@ -137,12 +282,7 @@ lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
    /* Setup the prologue. */
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
 
-   /* TODO: see if the cond producer can set p0 directly. */
-   pco_tstz(&b,
-            pco_ref_null(),
-            pco_ref_pred(PCO_PRED_P0),
-            pif->cond,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   emit_if_cond_tst(&b, pif, bcmp_def, &invert_cond);
 
    set_body_exec_cnd(&pif->then_body,
                      invert_cond ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_Z0);
@@ -154,7 +294,8 @@ lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
 }
 
 static inline void
-lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
+lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
+                   pco_instr *bcmp_def)
 {
    pco_block *prologue = cf_section_create(func,
                                            &pif->cf_node,
@@ -177,12 +318,7 @@ lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
    pco_ref emc = pco_emc_ref(func, &b);
 
-   /* TODO: see if the cond producer can set p0 directly. */
-   pco_tstz(&b,
-            pco_ref_null(),
-            pco_ref_pred(PCO_PRED_P0),
-            pif->cond,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   emit_if_cond_tst(&b, pif, bcmp_def, &invert_cond);
 
    pco_cndst(&b,
              pco_ref_pred(PCO_PRED_PE),
@@ -248,10 +384,12 @@ static inline void lower_if(pco_if *pif, pco_func *func)
 
    assert(has_then);
 
+   pco_instr *bcmp_def = try_fold_if_cond_to_pcmp(pif, func, &invert_cond);
+
    if (pif->pred_exec)
-      lower_if_pred_exec(pif, func, has_else, invert_cond);
+      lower_if_pred_exec(pif, func, has_else, invert_cond, bcmp_def);
    else
-      lower_if_cond_exec(pif, func, has_else, invert_cond);
+      lower_if_cond_exec(pif, func, has_else, invert_cond, bcmp_def);
 
    pif->cond = pco_ref_null();
 }
