@@ -1385,7 +1385,7 @@ test_image_records(const struct pvr_device_info *info)
       CHECK_EQ(w.baselevel, 1);
       CHECK_EQ(record[4 + PCO_IMAGE_META_LAYER_SIZE], 8192);
       CHECK_EQ(record[4 + PCO_IMAGE_META_BUFFER_ELEMS], 4096);
-      CHECK_EQ(record[4 + PCO_IMAGE_META_Z_SLICE], (5u << 11) | (3u << 16));
+      CHECK_EQ(record[4 + PCO_IMAGE_META_Z_SLICE], (4u << 11) | (2u << 16));
       CHECK_EQ(record[12], 0xfeedface);
    }
    iv.u.tex.first_layer = iv.u.tex.last_layer = 3;
@@ -1447,6 +1447,83 @@ test_image_records(const struct pvr_device_info *info)
    CHECK_EQ(stride.texaddr.addr, 0x100000);
    CHECK_EQ(record[4 + PCO_IMAGE_META_BUFFER_ELEMS], 0);
    CHECK_EQ(record[12], 0xfeedface);
+}
+
+static void
+test_linear_pitch_blocks(void)
+{
+   static const struct {
+      enum pipe_format format;
+      unsigned pitches[3];
+   } cases[] = {
+      { PIPE_FORMAT_R8G8B8_UNORM, { 192, 192, 384 } },
+      { PIPE_FORMAT_R16G16B16_UNORM, { 384, 384, 576 } },
+      { PIPE_FORMAT_R32G32B32_UNORM, { 768, 768, 960 } },
+   };
+   static const unsigned widths[] = { 54, 64, 65 };
+   struct powervr_layout layout;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      for (unsigned j = 0; j < ARRAY_SIZE(widths); j++) {
+         CHECK(powervr_layout_init(&layout, cases[i].format, widths[j], 3, 1,
+                                   1, 0, false, 4096, 1));
+         CHECK_EQ(layout.level[0].pitch, cases[i].pitches[j]);
+      }
+   }
+}
+
+static void
+test_npot_mip_order(void)
+{
+   struct powervr_layout layout;
+
+   if (!powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 1600, 1200, 1, 1,
+                            10, true, 4096, 1)) {
+      CHECK(false);
+      return;
+   }
+   /* The 6x4 level occupies two live ETC blocks in a four-block footprint. */
+   CHECK_EQ(layout.level[8].offset, 2796160);
+   CHECK_EQ(layout.level[8].width, 2);
+   CHECK_EQ(layout.level[8].height, 1);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 8, 0, 0, 1, 0), 2796168);
+   CHECK_EQ(layout.level[9].offset, 2796192);
+   CHECK_EQ(layout.total_size, 2796208);
+
+   if (!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 19, 9, 13, 1,
+                            4, true, 4096, 1)) {
+      CHECK(false);
+      return;
+   }
+   /* 9x4x6: the Y tile axis is exhausted before the first Morton bit. */
+   CHECK_EQ(layout.level[1].offset, 32768);
+   CHECK_EQ(layout.level[1].width, 16);
+   CHECK_EQ(layout.level[1].height, 4);
+   CHECK_EQ(layout.level[1].depth, 8);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 4, 0), 33024);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 4, 0, 0), 33280);
+   CHECK_EQ(layout.level[2].offset, 36864);
+   CHECK_EQ(layout.total_size, 37888);
+
+   /* 28x22 2D array: levels 2 and 3 have their own padded extents, while the
+    * chain footprint keeps halving the padded base.
+    */
+   if (!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 28, 22, 1, 5,
+                            4, true, 4096, 1)) {
+      CHECK(false);
+      return;
+   }
+   CHECK_EQ(layout.level[1].width, 16);
+   CHECK_EQ(layout.level[1].height, 16);
+   CHECK_EQ(layout.level[2].width, 8);
+   CHECK_EQ(layout.level[2].height, 8);
+   CHECK_EQ(layout.level[3].width, 4);
+   CHECK_EQ(layout.level[3].height, 2);
+   CHECK_EQ(layout.level[4].width, 1);
+   CHECK_EQ(layout.level[4].height, 1);
+   CHECK_EQ(layout.level[2].offset, 5120);
+   CHECK_EQ(layout.layer_stride, 8192);
+   CHECK_EQ(layout.total_size, 5 * 8192);
 }
 
 static void
@@ -2824,56 +2901,28 @@ test_cb0_bound_nir(void)
 {
    struct cb0_stats st;
 
-   /* 32-bit vec4 at offset 0 for a 16-byte range: the wide load is kept. */
-   {
+   static const struct {
+      const char *name;
+      unsigned offset, range, lanes;
+      bool inline_ubo;
+   } cases[] = {
+      { "cb0-full", 0, 16, 4, false },
+      { "cb0-part", 12, 16, 1, false },
+      { "cb0-out", 16, 16, 0, false },
+      { "cb0-3B", 0, 3, 0, false },
+      /* Inline reads shared registers, so the load stays wide. */
+      { "cb0-inline", 12, 16, 4, true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
-                                                     "cb0-full");
-      nir_def *off = nir_imm_int(&b, 0);
+                                                     "%s", cases[i].name);
+      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, cases[i].offset),
+                   .range = cases[i].range);
 
-      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), off, .range = 16);
-
-      cb0_lower(b.shader, &st, 16, false);
-      CHECK_EQ(st.loads, 1);
-      CHECK_EQ(st.multi_component, 1);
-      CHECK_EQ(st.max_components, 4);
-      ralloc_free(b.shader);
-   }
-
-   /* Offset 12 of a 16-byte range: only lane 0 is fully inside. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
-                                                     "cb0-part");
-      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 12),
-                   .range = 16);
-
-      cb0_lower(b.shader, &st, 16, false);
-      CHECK_EQ(st.loads, 1);
-      CHECK_EQ(st.max_components, 1);
-      ralloc_free(b.shader);
-   }
-
-   /* Offset 16 of a 16-byte range: every lane is out, no load at all. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
-                                                     "cb0-out");
-      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
-                   .range = 16);
-
-      cb0_lower(b.shader, &st, 16, false);
-      CHECK_EQ(st.loads, 0);
-      ralloc_free(b.shader);
-   }
-
-   /* A 3-byte binding cannot hold one 32-bit lane. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
-                                                     "cb0-3B");
-      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-                   .range = 3);
-
-      cb0_lower(b.shader, &st, 3, false);
-      CHECK_EQ(st.loads, 0);
-      CHECK_EQ(st.max_components, 0);
+      cb0_lower(b.shader, &st, cases[i].range, cases[i].inline_ubo);
+      CHECK_EQ(st.loads, cases[i].lanes != 0);
+      CHECK_EQ(st.max_components, cases[i].lanes);
+      CHECK_EQ(st.multi_component, cases[i].lanes > 1);
       ralloc_free(b.shader);
    }
 
@@ -2906,19 +2955,6 @@ test_cb0_bound_nir(void)
 
       cb0_lower(b.shader, &st, 16, false);
       CHECK(st.max_components <= 1);
-      ralloc_free(b.shader);
-   }
-
-   /* Inline mode reads shared registers: the loads stay wide. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
-                                                     "cb0-inline");
-      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 12),
-                   .range = 16);
-
-      cb0_lower(b.shader, &st, 16, true);
-      CHECK_EQ(st.loads, 1);
-      CHECK_EQ(st.max_components, 4);
       ralloc_free(b.shader);
    }
 }
@@ -3168,6 +3204,169 @@ test_strided_twiddle_upload(void)
    }
 }
 
+static int8_t
+r8i_texel(unsigned level, unsigned x, unsigned y, unsigned z,
+          unsigned w, unsigned h, unsigned d)
+{
+   if (x == 0 && y == 0 && z == 0)
+      return INT8_MIN;
+   if (x == w - 1 && y == h - 1 && z == d - 1)
+      return INT8_MAX;
+   if (y == 0 && z == 0 && (x == 1 || x == 2))
+      return (int)x - 2;
+   return (int8_t)(level * 37 + z * 19 + y * 7 + x * 3 - 128);
+}
+
+static int8_t
+r8i_patch_texel(unsigned x, unsigned y, unsigned dz)
+{
+   return -((int)(dz * 53 + y * 5 + x) & 0x7f) - 1;
+}
+
+static void
+test_r8i_volume_mips(void)
+{
+   static const struct {
+      unsigned w, h, d;
+   } dims[] = {
+      { 59, 37, 11 },
+      { 58, 36, 10 },
+   };
+
+   for (unsigned di = 0; di < ARRAY_SIZE(dims); di++) {
+      struct powervr_layout layout;
+      const unsigned bw = dims[di].w, bh = dims[di].h, bd = dims[di].d;
+      CHECK(powervr_layout_init_target(&layout, PIPE_FORMAT_R8_SINT,
+                                       bw, bh, bd, 1, 5, true, 4096, 1, true));
+      CHECK_EQ(layout.levels, 6);
+      /* Level 3 is 7x4x1: logical height 4 rounds to 4, not 64 >> 3 = 8,
+       * so tile (1, 0, 0) at x=4 sits at tile 1 (+64), not tile 2 (+128).
+       */
+      CHECK_EQ(layout.level[3].width, 8);
+      CHECK_EQ(layout.level[3].height, 4);
+      CHECK_EQ(layout.level[3].depth, 1);
+      CHECK_EQ(powervr_layout_element_offset(&layout, 3, 0, 0, 0, 0),
+               layout.level[3].offset);
+      CHECK_EQ(powervr_layout_element_offset(&layout, 3, 0, 0, 1, 0),
+               layout.level[3].offset + 2);
+      CHECK_EQ(powervr_layout_element_offset(&layout, 3, 0, 0, 0, 1),
+               layout.level[3].offset + 1);
+      CHECK_EQ(powervr_layout_element_offset(&layout, 3, 0, 0, 4, 0),
+               layout.level[3].offset + 64);
+      CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 1, 0, 0),
+               layout.level[0].offset + 16);
+      CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 4, 0, 0),
+               layout.level[0].offset + 64 * 4);
+
+      const uint64_t guard = 64;
+      uint8_t *buf = malloc(layout.total_size + 2 * guard);
+      uint8_t *seen = calloc(1, layout.total_size);
+      CHECK(buf && seen);
+      if (!buf || !seen) {
+         free(buf);
+         free(seen);
+         return;
+      }
+      memset(buf, 0x5a, layout.total_size + 2 * guard);
+      uint8_t *img = buf + guard;
+
+      /* Upload all 6 levels (tight & 4-byte padded rows, padded slice stride). */
+      for (unsigned lvl = 0; lvl <= 5; lvl++) {
+         const unsigned lw = MAX2(bw >> lvl, 1);
+         const unsigned lh = MAX2(bh >> lvl, 1);
+         const unsigned ld = MAX2(bd >> lvl, 1);
+         const uint64_t stride = (lvl & 1) ? align(lw, 4) : lw;
+         const uint64_t slice_stride = stride * lh + ((lvl & 1) ? 13 : 0);
+         const uint64_t src_sz = slice_stride * ld;
+         int8_t *src = malloc(src_sz);
+         CHECK(src != NULL);
+         if (!src)
+            break;
+         memset(src, 0x77, src_sz);
+
+         const uint64_t lvl_lo = layout.level[lvl].offset;
+         const uint64_t lvl_hi =
+            lvl + 1 < layout.levels ? layout.level[lvl + 1].offset : layout.total_size;
+         for (unsigned z = 0; z < ld; z++) {
+            for (unsigned y = 0; y < lh; y++) {
+               for (unsigned x = 0; x < lw; x++) {
+                  const uint64_t off =
+                     powervr_layout_element_offset(&layout, lvl, 0, z, x, y);
+                  CHECK(off >= lvl_lo && off < lvl_hi);
+                  CHECK(!seen[off]);
+                  seen[off] = 1;
+                  src[z * slice_stride + y * stride + x] =
+                     r8i_texel(lvl, x, y, z, lw, lh, ld);
+               }
+            }
+         }
+         powervr_layout_copy_in(&layout, img, lvl, 0, 0, 0, 0, lw, lh, ld,
+                                src, stride, slice_stride);
+         free(src);
+      }
+
+      /* Interior z sub-update on level 1 (z = 2..3). */
+      {
+         const unsigned lw = MAX2(bw >> 1, 1), lh = MAX2(bh >> 1, 1);
+         const uint64_t stride = align(lw, 4);
+         const uint64_t slice_stride = stride * lh + 7;
+         int8_t *patch = malloc(slice_stride * 2);
+         CHECK(patch != NULL);
+         if (patch) {
+            memset(patch, 0x33, slice_stride * 2);
+            for (unsigned dz = 0; dz < 2; dz++)
+               for (unsigned y = 0; y < lh; y++)
+                  for (unsigned x = 0; x < lw; x++)
+                     patch[dz * slice_stride + y * stride + x] =
+                        r8i_patch_texel(x, y, dz);
+            powervr_layout_copy_in(&layout, img, 1, 0, 0, 0, 2, lw, lh, 2,
+                                   patch, stride, slice_stride);
+            free(patch);
+         }
+      }
+
+      /* Guard bytes and untouched padding inside the layout stay 0x5a. */
+      for (uint64_t i = 0; i < guard; i++) {
+         CHECK_EQ(buf[i], 0x5a);
+         CHECK_EQ(buf[guard + layout.total_size + i], 0x5a);
+      }
+      for (uint64_t i = 0; i < layout.total_size; i++) {
+         if (!seen[i])
+            CHECK_EQ(img[i], 0x5a);
+      }
+
+      /* Read back every level and verify every texel. */
+      for (unsigned lvl = 0; lvl <= 5; lvl++) {
+         const unsigned lw = MAX2(bw >> lvl, 1);
+         const unsigned lh = MAX2(bh >> lvl, 1);
+         const unsigned ld = MAX2(bd >> lvl, 1);
+         const uint64_t stride = align(lw, 4);
+         const uint64_t slice_stride = stride * lh + 5;
+         int8_t *back = malloc(slice_stride * ld);
+         CHECK(back != NULL);
+         if (!back)
+            break;
+         memset(back, 0x6b, slice_stride * ld);
+         powervr_layout_copy_out(&layout, img, lvl, 0, 0, 0, 0, lw, lh, ld,
+                                 back, stride, slice_stride);
+         for (unsigned z = 0; z < ld; z++) {
+            for (unsigned y = 0; y < lh; y++) {
+               for (unsigned x = 0; x < lw; x++) {
+                  const int8_t want = lvl == 1 && (z == 2 || z == 3)
+                     ? r8i_patch_texel(x, y, z - 2)
+                     : r8i_texel(lvl, x, y, z, lw, lh, ld);
+                  CHECK_EQ(back[z * slice_stride + y * stride + x], want);
+               }
+            }
+         }
+         free(back);
+      }
+
+      free(seen);
+      free(buf);
+   }
+}
+
 static void
 test_import_recovery(const struct pvr_device_info *info)
 {
@@ -3396,6 +3595,8 @@ int main(void)
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
+   test_linear_pitch_blocks();
+   test_npot_mip_order();
    test_image_records(&info);
    test_layout_external_pitch();
    test_import_recovery(&info);
@@ -3432,6 +3633,7 @@ int main(void)
    test_cb0_bound_nir();
    test_internal_vs_input_locations();
    test_strided_twiddle_upload();
+   test_r8i_volume_mips();
    test_cs_preamble_num_workgroups();
 
    if (failures) {

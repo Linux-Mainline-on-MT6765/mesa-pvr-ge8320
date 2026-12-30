@@ -14,6 +14,29 @@
 
 #include "util/format/u_format.h"
 
+/* Checked unsigned 64-bit arithmetic: a layout span is a GPU address range,
+ * so an overflow must reject the layout instead of wrapping.
+ */
+static inline bool
+powervr_mul64(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (a && b > UINT64_MAX / a)
+      return false;
+
+   *out = a * b;
+   return true;
+}
+
+static inline bool
+powervr_add64(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (b > UINT64_MAX - a)
+      return false;
+
+   *out = a + b;
+   return true;
+}
+
 /* One mip level of a resource. Extents are in format elements: texels for
  * uncompressed formats and 4x4 blocks for block-compressed ones.
  */

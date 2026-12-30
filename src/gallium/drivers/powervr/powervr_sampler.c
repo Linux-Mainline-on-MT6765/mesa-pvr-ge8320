@@ -928,8 +928,9 @@ powervr_pack_image_record(uint32_t *dst,
    if (!volume && !array)
       powervr_image_view_rebase(&view, first, last - first + 1);
 
-   /* Set 3 only. Physical dimensions are POT(base) >> level, which can
-    * differ from POT(base >> level). Keep logical bounds in the TPU state.
+   /* Set 3 only. Physical dimensions are the padded extent of this level,
+    * which can differ from halving the padded base. Keep logical bounds in
+    * the TPU state.
     */
    view.meta[PCO_IMAGE_META_BUFFER_ELEMS] = layout->twiddled
       ? mip->offset - layout->level[0].offset : 0;

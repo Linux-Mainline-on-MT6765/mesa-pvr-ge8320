@@ -28,6 +28,7 @@
 #include "powervr_context.h"
 #include "powervr_blit.h"
 #include "powervr_fence.h"
+#include "powervr_layout.h"
 #include "powervr_resource.h"
 #include "powervr_screen.h"
 
@@ -168,9 +169,7 @@ powervr_cpu_start(struct powervr_cpu_access *cpu, uint64_t flags, bool ordered)
       cpu->started = true;
       return true;
    case POWERVR_SYNC_UNSUPPORTED:
-      if (pvr_drm_bo_is_shared(cpu->bo) || !ordered)
-         return false;
-      return true;
+      return !pvr_drm_bo_is_shared(cpu->bo) && ordered;
    case POWERVR_SYNC_ERROR:
       return false;
    }
@@ -181,13 +180,10 @@ powervr_cpu_start(struct powervr_cpu_access *cpu, uint64_t flags, bool ordered)
 static bool
 powervr_cpu_end(struct powervr_cpu_access *cpu)
 {
-   bool ok = true;
-
    if (!cpu->started)
       return true;
 
-   if (powervr_dma_sync(cpu, cpu->flags, false) != POWERVR_SYNC_OK)
-      ok = false;
+   const bool ok = powervr_dma_sync(cpu, cpu->flags, false) == POWERVR_SYNC_OK;
 
    cpu->started = false;
    cpu->flags = 0;
@@ -375,7 +371,7 @@ powervr_buffer_box_valid(const struct pipe_resource *pres,
 }
 
 struct powervr_block_box {
-   unsigned bx, by, bz;
+   unsigned bx, by;
    unsigned bw, bh, bd;
    unsigned layer;
    unsigned z;
@@ -429,7 +425,6 @@ powervr_block_box_init(const struct powervr_layout *layout,
 
    out->bx = x / block_w;
    out->by = y / block_h;
-   out->bz = z;
    out->bw = DIV_ROUND_UP(box->width + (x % block_w), block_w);
    out->bh = DIV_ROUND_UP(box->height + (y % block_h), block_h);
    out->bd = depth;
@@ -481,7 +476,6 @@ powervr_transfer_create(struct pipe_context *pctx,
    trans->base.usage = usage;
    trans->base.box = *box;
    trans->res = res;
-   trans->cpu.fd = -1;
    trans->ordered = !(usage & PIPE_MAP_UNSYNCHRONIZED);
 
    if (!is_buffer &&
@@ -547,8 +541,6 @@ powervr_transfer_create(struct pipe_context *pctx,
       goto fail_transfer;
 
    if (is_buffer) {
-      trans->base.stride = 0;
-      trans->base.layer_stride = 0;
       trans->map_offset = box->x;
       return &trans->base;
    }
@@ -603,24 +595,15 @@ powervr_transfer_create(struct pipe_context *pctx,
       pres->target == PIPE_TEXTURE_3D ? pitch * mip->height
                                      : layout->layer_stride;
 
-   {
-      const uint64_t layer_offset =
-         pres->target == PIPE_TEXTURE_3D
-            ? (uint64_t)block.bz * pitch * mip->height
-            : (uint64_t)block.layer * trans->base.layer_stride;
-      const uint64_t row_offset = (uint64_t)block.by * pitch;
-      uint64_t offset = res->cpu_offset;
-
-      if (offset > UINT64_MAX - mip->offset ||
-          offset + mip->offset > UINT64_MAX - row_offset ||
-          offset + mip->offset + row_offset > UINT64_MAX - layer_offset ||
-          offset + mip->offset + row_offset + layer_offset >
-             UINT64_MAX - (uint64_t)block.bx * block_bytes)
-         goto fail_map;
-
-      trans->map_offset = offset + mip->offset + row_offset + layer_offset +
-                          (uint64_t)block.bx * block_bytes;
-   }
+   const uint64_t layer_offset = pres->target == PIPE_TEXTURE_3D
+      ? (uint64_t)block.z * pitch * mip->height
+      : (uint64_t)block.layer * trans->base.layer_stride;
+   uint64_t offset;
+   if (!powervr_add64(res->cpu_offset, mip->offset, &offset) ||
+       !powervr_add64(offset, (uint64_t)block.by * pitch, &offset) ||
+       !powervr_add64(offset, layer_offset, &offset) ||
+       !powervr_add64(offset, (uint64_t)block.bx * block_bytes, &trans->map_offset))
+      goto fail_map;
 
    return &trans->base;
 
@@ -688,8 +671,6 @@ powervr_transfer_upload_box(struct powervr_context *ctx,
 {
    const struct powervr_layout *layout = &trans->res->layout;
    const struct pipe_box *base = &trans->base.box;
-   const unsigned block_w = layout->block_w;
-   const unsigned block_h = layout->block_h;
    const unsigned block_bytes = layout->block_bytes;
    const unsigned depth = MAX2(relative->depth, 1);
    struct pipe_box absolute;
@@ -722,14 +703,6 @@ powervr_transfer_upload_box(struct powervr_context *ctx,
    if (!powervr_block_box_init(layout, trans->base.resource,
                               trans->base.level, &absolute, &block))
       return false;
-
-   /* A compressed upload must cover whole blocks, except at the logical
-    * edge that the box normalizer already accepted.
-    */
-   if (util_format_is_compressed(layout->format)) {
-      if (absolute.x % block_w || absolute.y % block_h)
-         return false;
-   }
 
    if (!(trans->base.usage & PIPE_MAP_UNSYNCHRONIZED)) {
       if (!powervr_context_sync_bo(ctx, trans->res->bo, true, false,
@@ -772,22 +745,15 @@ powervr_transfer_unmap(struct pipe_context *pctx,
    struct powervr_context *ctx = powervr_context(pctx);
 
    if (trans->staging) {
-      bool ok = true;
-
-      if (trans->base.usage & PIPE_MAP_WRITE) {
-         /* Explicit unmap performs zero dirty uploads: only the flushed
-          * regions were promised to the resource.
-          */
-         if (!(trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT)) {
-            const struct pipe_box full = {
-               .width = trans->base.box.width,
-               .height = trans->base.box.height,
-               .depth = MAX2(trans->base.box.depth, 1),
-            };
-            ok = powervr_transfer_upload_box(ctx, trans, &full);
-         }
-
-         if (!ok) {
+      /* On explicit maps only the flushed regions are uploaded. */
+      if ((trans->base.usage & PIPE_MAP_WRITE) &&
+          !(trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+         const struct pipe_box full = {
+            .width = trans->base.box.width,
+            .height = trans->base.box.height,
+            .depth = MAX2(trans->base.box.depth, 1),
+         };
+         if (!powervr_transfer_upload_box(ctx, trans, &full)) {
             mesa_loge("powervr: staged transfer unmap could not upload");
             powervr_context_mark_sync_failed(ctx);
          }
@@ -874,26 +840,6 @@ powervr_buffer_subdata(struct pipe_context *pctx,
    pctx->buffer_unmap(pctx, trans);
 }
 
-static bool
-powervr_u64_mul(uint64_t a, uint64_t b, uint64_t *out)
-{
-   if (a && b > UINT64_MAX / a)
-      return false;
-
-   *out = a * b;
-   return true;
-}
-
-static bool
-powervr_u64_add(uint64_t a, uint64_t b, uint64_t *out)
-{
-   if (b > UINT64_MAX - a)
-      return false;
-
-   *out = a + b;
-   return true;
-}
-
 /* Does the source byte span [src, src+span) overlap the mapped backing?
  * Conservative: the whole resource BO span counts, not only the copied texels.
  */
@@ -958,12 +904,12 @@ powervr_texture_subdata(struct pipe_context *pctx,
    if (src_stride < row_bytes)
       return;
 
-   if (!powervr_u64_mul(block.bh - 1, src_stride, &per_layer) ||
-       !powervr_u64_add(per_layer, row_bytes, &per_layer))
+   if (!powervr_mul64(block.bh - 1, src_stride, &per_layer) ||
+       !powervr_add64(per_layer, row_bytes, &per_layer))
       return;
 
-   if (!powervr_u64_mul(block.bd - 1, src_layer_stride, &last) ||
-       !powervr_u64_add(last, per_layer, &last))
+   if (!powervr_mul64(block.bd - 1, src_layer_stride, &last) ||
+       !powervr_add64(last, per_layer, &last))
       return;
 
    /* The final source byte must be representable. */

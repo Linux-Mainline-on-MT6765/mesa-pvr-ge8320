@@ -15,29 +15,6 @@
 
 #define POWERVR_LAYOUT_ROW_ALIGN 64
 
-/* Checked unsigned 64-bit arithmetic: a layout span is a GPU address range,
- * so an overflow must reject the layout instead of wrapping.
- */
-static bool
-powervr_mul64(uint64_t a, uint64_t b, uint64_t *out)
-{
-   if (a && b > UINT64_MAX / a)
-      return false;
-
-   *out = a * b;
-   return true;
-}
-
-static bool
-powervr_add64(uint64_t a, uint64_t b, uint64_t *out)
-{
-   if (b > UINT64_MAX - a)
-      return false;
-
-   *out = a + b;
-   return true;
-}
-
 /* Morton order of a 2D grid: Y is the low bit of each pair. The high parts of
  * the coordinates are simply concatenated above the common interleaved bits,
  * which works because the smaller axis is exhausted at that point.
@@ -290,8 +267,6 @@ powervr_layout_init_target(struct powervr_layout *layout, enum pipe_format forma
       const unsigned pot_d = util_next_power_of_two(base_d);
       /* 3D textures tile in 4x4x4 elements; everything else is packed. */
       const unsigned a = volume ? 4 : 1;
-      const bool compact_2d = !volume && layout->samples == 1 &&
-                              block_w == 1 && block_h == 1;
 
       unsigned level = 0;
       unsigned ew = pot_w, eh = pot_h, ed = pot_d;
@@ -315,15 +290,16 @@ powervr_layout_init_target(struct powervr_layout *layout, enum pipe_format forma
              !powervr_add64(offset, level_bytes, &offset))
             return false;
 
-         /* Keep the padded chain and layer stride, but do not interleave an
-          * unused Morton bit when a 2D mip's logical axis has shrunk to one
-          * texel. The same addressing applies within each array layer.
+         /* Chain offsets follow the padded base; Morton addressing uses
+          * the padded element extent of the level itself.
           */
          layout->level[level] = (struct powervr_mip_level){
             .offset = offset - level_bytes,
-            .width = compact_2d && (width >> level) <= 1 ? 1 : ew,
-            .height = compact_2d && (height >> level) <= 1 ? 1 : eh,
-            .depth = ed,
+            .width = util_next_power_of_two(
+               util_format_get_nblocksx(format, MAX2(width >> level, 1))),
+            .height = util_next_power_of_two(
+               util_format_get_nblocksy(format, MAX2(height >> level, 1))),
+            .depth = util_next_power_of_two(MAX2(depth >> level, 1)),
          };
 
          ew = MAX2(ew >> 1, 1);
@@ -345,14 +321,15 @@ powervr_layout_init_target(struct powervr_layout *layout, enum pipe_format forma
          const unsigned level_w = MAX2(width >> level, 1);
          const unsigned level_h = MAX2(height >> level, 1);
          const unsigned level_d = MAX2(depth >> level, 1);
-         const uint64_t row_bytes =
-            (uint64_t)util_format_get_nblocksx(format, level_w) * block_bytes;
-         uint64_t pitch, level_bytes;
+         const unsigned blocks = util_format_get_nblocksx(format, level_w);
+         const unsigned block_align = block_bytes & -block_bytes;
+         const unsigned row_align_blocks =
+            MAX2(1u, POWERVR_LAYOUT_ROW_ALIGN / block_align);
+         const uint64_t pitch = align64(blocks, row_align_blocks) * block_bytes;
+         uint64_t level_bytes;
 
-         if (row_bytes > UINT32_MAX - (POWERVR_LAYOUT_ROW_ALIGN - 1))
+         if (pitch > UINT32_MAX)
             return false;
-
-         pitch = align(row_bytes, POWERVR_LAYOUT_ROW_ALIGN);
 
          if (!powervr_mul64(pitch,
                             util_format_get_nblocksy(format, level_h),

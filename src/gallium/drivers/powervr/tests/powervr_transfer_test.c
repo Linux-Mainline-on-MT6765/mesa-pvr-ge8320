@@ -9,12 +9,21 @@
  */
 #include "powervr_transfer.c"
 
-#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "winsys/pvr_drm_private.h"
+
+static void check_fail(const char *file, int line, const char *expr)
+{
+   fprintf(stderr, "FAIL %s:%d: %s\n", file, line, expr);
+   abort();
+}
+
+#define CHECK(cond) ((cond) ? (void)0 : check_fail(__FILE__, __LINE__, #cond))
 
 static bool shared, deny_map, deny_order, deny_staging, failed;
 static unsigned count_order, count_maps, count_unmaps, count_dma;
@@ -53,7 +62,7 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
                              bool dontblock,
                              enum powervr_wait_reason reason)
 {
-   assert(bo == &mock_bo || in_pool(bo));
+   CHECK(bo == &mock_bo || in_pool(bo));
    count_order++;
    last_write = cpu_write;
    last_dontblock = dontblock;
@@ -73,7 +82,7 @@ enum pipe_reset_status powervr_context_reset_status(struct powervr_context *ctx)
 void powervr_context_mark_sync_failed(struct powervr_context *ctx) { failed = true; }
 int pvr_drm_bo_map(struct pvr_drm_bo *bo, void *addr, void **out)
 {
-   assert(bo == &mock_bo || in_pool(bo));
+   CHECK(bo == &mock_bo || in_pool(bo));
    count_maps++;
    if (deny_map)
       return -ENOMEM;
@@ -84,10 +93,10 @@ int pvr_drm_bo_map(struct pvr_drm_bo *bo, void *addr, void **out)
 }
 int pvr_drm_bo_unmap(struct pvr_drm_bo *bo, bool reserve)
 {
-   assert(bo == &mock_bo || in_pool(bo));
+   CHECK(bo == &mock_bo || in_pool(bo));
    count_unmaps++;
    if (in_pool(bo))
-      assert(--pool_maps[bo - pool] >= 0);
+      CHECK(--pool_maps[bo - pool] >= 0);
    return 0;
 }
 bool pvr_drm_bo_is_shared(const struct pvr_drm_bo *bo) { return shared; }
@@ -107,13 +116,13 @@ void powervr_wait_record(struct powervr_sync_file *file,
 int __wrap_ioctl(int fd, unsigned long request, ...);
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
-   assert(count_order > 0);
-   assert(request == DMA_BUF_IOCTL_SYNC);
+   CHECK(count_order > 0);
+   CHECK(request == DMA_BUF_IOCTL_SYNC);
    va_list args;
    va_start(args, request);
    const struct dma_buf_sync *sync = va_arg(args, void *);
    va_end(args);
-   assert(count_dma < ARRAY_SIZE(sync_flags));
+   CHECK(count_dma < ARRAY_SIZE(sync_flags));
    sync_flags[count_dma++] = sync->flags;
    if (deny_sync) {
       errno = deny_sync;
@@ -146,64 +155,64 @@ check_buffer_map_cache(void)
    struct pipe_transfer *transfer;
 
    reset();
-   assert(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+   CHECK(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
                               &transfer) == backing + box.x);
    const int idle_fd = last_export_fd;
    powervr_transfer_unmap(&ctx.base, transfer);
-   assert(count_order == 1 && count_maps == 1 && count_exports == 1 &&
+   CHECK(count_order == 1 && count_maps == 1 && count_exports == 1 &&
           count_dma == 2 && !count_unmaps);
 
    /* A cached pointer cannot bypass a conflicting draw, including a
     * nonblocking request. A successful remap must enter a fresh epoch.
     */
    deny_order = true;
-   assert(!powervr_buffer_map(&ctx.base, &res.base, 0,
+   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0,
                                PIPE_MAP_WRITE | PIPE_MAP_DONTBLOCK, &box,
                                &transfer));
-   assert(!transfer && count_order == 2 && last_dontblock && count_dma == 2);
+   CHECK(!transfer && count_order == 2 && last_dontblock && count_dma == 2);
    deny_order = false;
-   assert(powervr_buffer_map(&ctx.base, &res.base, 0,
+   CHECK(powervr_buffer_map(&ctx.base, &res.base, 0,
                               PIPE_MAP_WRITE | PIPE_MAP_FLUSH_EXPLICIT, &box,
                               &transfer) == backing + box.x);
    powervr_transfer_flush_region(&ctx.base, transfer, &flush);
    powervr_transfer_unmap(&ctx.base, transfer);
-   assert(count_order == 3 && count_maps == 1 && count_exports == 1 &&
+   CHECK(count_order == 3 && count_maps == 1 && count_exports == 1 &&
           count_dma == 6 && !count_unmaps);
    for (unsigned i = 0; i < count_dma; i++)
-      assert(sync_flags[i] == (DMA_BUF_SYNC_WRITE |
+      CHECK(sync_flags[i] == (DMA_BUF_SYNC_WRITE |
                                (i % 2 ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START)));
 
    /* Late sharing keeps using the external BO path and its sync ioctls. */
    shared = true;
-   assert(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+   CHECK(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
                               &transfer));
    powervr_transfer_unmap(&ctx.base, transfer);
-   assert(count_order == 4 && count_maps == 2 && count_exports == 2 &&
+   CHECK(count_order == 4 && count_maps == 2 && count_exports == 2 &&
           count_dma == 8 && count_unmaps == 1);
    powervr_transfer_cache_fini(&ctx);
-   assert(count_unmaps == 2 && fcntl(idle_fd, F_GETFD) == -1 && errno == EBADF);
+   CHECK(count_unmaps == 2 && fcntl(idle_fd, F_GETFD) == -1 && errno == EBADF);
 
    reset();
    ctx.timeline = (struct powervr_timeline *)&mock_bo;
    const struct pipe_box whole = { .width = sizeof(backing), .height = 1, .depth = 1 };
    const unsigned discard = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
    deny_order = true;
-   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE,
+   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE,
                                &whole, &transfer));
-   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, discard | PIPE_MAP_DONTBLOCK,
+   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, discard | PIPE_MAP_DONTBLOCK,
                                &whole, &transfer));
-   assert(!count_orphans);
-   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, discard, &whole, &transfer));
-   assert(count_orphans == 1);
+   CHECK(!count_orphans);
+   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, discard, &whole, &transfer));
+   CHECK(count_orphans == 1);
 
    reset();
    deny_sync = EIO;
-   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
                                &transfer));
-   assert(!transfer && count_dma == 1 && count_unmaps == 1 &&
+   CHECK(!transfer && count_dma == 1 && count_unmaps == 1 &&
           fcntl(last_export_fd, F_GETFD) == -1 && errno == EBADF);
    powervr_transfer_cache_fini(&ctx);
-   assert(count_unmaps == 1);
+   CHECK(count_unmaps == 1);
 }
 
 /* Upload one glyph to a linear square RGBA8 atlas held by pool[index]. */
@@ -214,7 +223,7 @@ upload_glyph(struct powervr_context *ctx, unsigned index, unsigned size)
    const struct pipe_box box = { .x = 5, .y = 7, .width = 2, .height = 2, .depth = 1 };
    struct powervr_resource res = { .bo = &pool[index] };
 
-   assert(powervr_layout_init(&res.layout, PIPE_FORMAT_B8G8R8A8_UNORM, size,
+   CHECK(powervr_layout_init(&res.layout, PIPE_FORMAT_B8G8R8A8_UNORM, size,
                               size, 1, 1, 0, false, 4096, 1));
    res.base.target = PIPE_TEXTURE_2D;
    res.base.format = PIPE_FORMAT_B8G8R8A8_UNORM;
@@ -227,10 +236,10 @@ upload_glyph(struct powervr_context *ctx, unsigned index, unsigned size)
    powervr_texture_subdata(&ctx->base, &res.base, 0, PIPE_MAP_WRITE, &box,
                            glyph, 8, 0);
    /* A cached mapping still orders and brackets every write. */
-   assert(count_dma == 2 && last_write && last_reason == POWERVR_WAIT_UPLOAD);
+   CHECK(count_dma == 2 && last_write && last_reason == POWERVR_WAIT_UPLOAD);
    const uint32_t *texel = (const uint32_t *)(pool_backing +
       powervr_layout_element_offset(&res.layout, 0, 0, 0, 5, 8));
-   assert(texel[0] == glyph[2] && texel[1] == glyph[3]);
+   CHECK(texel[0] == glyph[2] && texel[1] == glyph[3]);
 }
 
 static void
@@ -242,12 +251,12 @@ check_budget(const struct powervr_context *ctx)
       if (ctx->idle_maps[i].bo)
          bytes += ctx->idle_maps[i].bo->size;
    }
-   assert(bytes == ctx->idle_map_bytes && bytes <= POWERVR_IDLE_MAP_TOTAL_BYTES);
+   CHECK(bytes == ctx->idle_map_bytes && bytes <= POWERVR_IDLE_MAP_TOTAL_BYTES);
 
    uint64_t live = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(pool); i++)
       live += pool_maps[i] * pool[i].size;
-   assert(live == bytes);
+   CHECK(live == bytes);
 }
 
 static void
@@ -259,7 +268,7 @@ check_idle_map_budget(void)
    const unsigned atlases = POWERVR_IDLE_MAP_TOTAL_BYTES / (4 * MIB);
 
    pool_backing = calloc(1, 16 * MIB);
-   assert(pool_backing);
+   CHECK(pool_backing);
 
    /* A 4 MiB glyph atlas is mapped and exported once for all its uploads. */
    reset();
@@ -267,8 +276,8 @@ check_idle_map_budget(void)
       upload_glyph(&ctx, 0, 1024);
       check_budget(&ctx);
    }
-   assert(pool[0].size == 4 * MIB && ctx.idle_map_bytes == 4 * MIB);
-   assert(count_order == 100 && count_maps == 1 && count_exports == 1 && !count_unmaps);
+   CHECK(pool[0].size == 4 * MIB && ctx.idle_map_bytes == 4 * MIB);
+   CHECK(count_order == 100 && count_maps == 1 && count_exports == 1 && !count_unmaps);
 
    /* Fill the budget, then touch the first atlas: the next one must evict the
     * least recently used atlas, not the oldest slot.
@@ -276,12 +285,12 @@ check_idle_map_budget(void)
    for (unsigned i = 1; i < atlases; i++)
       upload_glyph(&ctx, i, 1024);
    upload_glyph(&ctx, 0, 1024);
-   assert(count_maps == atlases && !count_unmaps);
-   assert(ctx.idle_map_bytes == POWERVR_IDLE_MAP_TOTAL_BYTES);
+   CHECK(count_maps == atlases && !count_unmaps);
+   CHECK(ctx.idle_map_bytes == POWERVR_IDLE_MAP_TOTAL_BYTES);
    upload_glyph(&ctx, atlases, 1024);
    check_budget(&ctx);
-   assert(count_maps == atlases + 1 && count_unmaps == 1);
-   assert(pool_maps[0] == 1 && !pool_maps[1] && pool_maps[atlases] == 1);
+   CHECK(count_maps == atlases + 1 && count_unmaps == 1);
+   CHECK(pool_maps[0] == 1 && !pool_maps[1] && pool_maps[atlases] == 1);
 
    /* The budget holds for many atlases in turn. */
    for (unsigned i = 0; i < 3 * ARRAY_SIZE(pool); i++) {
@@ -293,15 +302,15 @@ check_idle_map_budget(void)
    const uint64_t before = ctx.idle_map_bytes;
    const unsigned unmaps = count_unmaps;
    upload_glyph(&ctx, 0, 2048);
-   assert(pool[0].size == 16 * MIB && !pool_maps[0]);
-   assert(ctx.idle_map_bytes == before && count_unmaps == unmaps + 1);
+   CHECK(pool[0].size == 16 * MIB && !pool_maps[0]);
+   CHECK(ctx.idle_map_bytes == before && count_unmaps == unmaps + 1);
    check_budget(&ctx);
 
    /* Replacing a buffer's BO drops its mapping and its share of the budget. */
    const unsigned last = ARRAY_SIZE(pool) - 1;
-   assert(pool_maps[last] == 1);
+   CHECK(pool_maps[last] == 1);
    powervr_transfer_cache_evict_bo(&ctx, &pool[last]);
-   assert(!pool_maps[last] && ctx.idle_map_bytes == before - 4 * MIB);
+   CHECK(!pool_maps[last] && ctx.idle_map_bytes == before - 4 * MIB);
    check_budget(&ctx);
 
    /* Small mappings are still limited by the number of slots. */
@@ -310,26 +319,36 @@ check_idle_map_budget(void)
       upload_glyph(&ctx, i, 64);
       check_budget(&ctx);
    }
-   assert(ctx.idle_map_bytes == ARRAY_SIZE(ctx.idle_maps) * pool[0].size);
+   CHECK(ctx.idle_map_bytes == ARRAY_SIZE(ctx.idle_maps) * pool[0].size);
 
    const int fd = last_export_fd;
-   assert(fcntl(fd, F_GETFD) != -1);
+   CHECK(fcntl(fd, F_GETFD) != -1);
    powervr_transfer_cache_fini(&ctx);
-   assert(!ctx.idle_map_bytes && count_maps == count_unmaps);
-   assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+   CHECK(!ctx.idle_map_bytes && count_maps == count_unmaps);
+   CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
    check_budget(&ctx);
-   assert(!failed);
+   CHECK(!failed);
    free(pool_backing);
 }
 
 int main(void)
 {
+   uint64_t v = 1, sentinel = UINT64_MAX / 2 + 1;
+   CHECK(powervr_mul64(0, UINT64_MAX, &v) && !v);
+   CHECK(powervr_mul64(UINT64_MAX, 1, &v) && v == UINT64_MAX);
+   CHECK(powervr_add64(UINT64_MAX, 0, &v) && v == UINT64_MAX);
+   v = sentinel;
+   CHECK(!powervr_mul64(2, UINT64_MAX / 2 + 1, &v) && v == sentinel);
+   CHECK(!powervr_add64(UINT64_MAX, 1, &v) && v == sentinel);
+   v = 7;
+   CHECK(powervr_mul64(v, v, &v) && v == 49);
+   CHECK(powervr_add64(v, v, &v) && v == 98);
    check_buffer_map_cache();
    check_idle_map_budget();
    struct powervr_screen screen = {0};
    struct powervr_context ctx = {.screen = &screen};
    struct powervr_resource res = {.bo = &mock_bo};
-   assert(powervr_layout_init(&res.layout, PIPE_FORMAT_R8_UNORM, 8, 8, 1, 2, 1,
+   CHECK(powervr_layout_init(&res.layout, PIPE_FORMAT_R8_UNORM, 8, 8, 1, 2, 1,
                               true, 4, 1));
    res.base.target = PIPE_TEXTURE_2D_ARRAY;
    res.base.width0 = res.base.height0 = 8;
@@ -344,60 +363,60 @@ int main(void)
    reset();
    uint8_t *map = powervr_texture_map(&ctx.base, &res.base, 1,
       PIPE_MAP_WRITE | PIPE_MAP_FLUSH_EXPLICIT, &box, &transfer);
-   assert(map && !count_order && count_maps == 1 && !count_dma);
+   CHECK(map && !count_order && count_maps == 1 && !count_dma);
    memset(map, 0x88, 4);
-   assert(backing[off] == 0x11);
+   CHECK(backing[off] == 0x11);
    powervr_transfer_flush_region(&ctx.base, transfer, &sub);
-   assert(count_order == 1 && count_dma == 2 && backing[off] == 0x88);
-   assert(last_write && !last_dontblock && last_reason == POWERVR_WAIT_UPLOAD);
-   assert(backing[powervr_layout_element_offset(&res.layout, 1, 1, 0, 1, 1)] == 0x11);
-   assert(backing[powervr_layout_element_offset(&res.layout, 1, 0, 0, 2, 1)] == 0x11);
+   CHECK(count_order == 1 && count_dma == 2 && backing[off] == 0x88);
+   CHECK(last_write && !last_dontblock && last_reason == POWERVR_WAIT_UPLOAD);
+   CHECK(backing[powervr_layout_element_offset(&res.layout, 1, 1, 0, 1, 1)] == 0x11);
+   CHECK(backing[powervr_layout_element_offset(&res.layout, 1, 0, 0, 2, 1)] == 0x11);
    powervr_transfer_unmap(&ctx.base, transfer);
-   assert(count_order == 1 && count_unmaps == 1 && !failed);
+   CHECK(count_order == 1 && count_unmaps == 1 && !failed);
 
    reset();
-   assert(powervr_texture_map(&ctx.base, &res.base, 1,
+   CHECK(powervr_texture_map(&ctx.base, &res.base, 1,
       PIPE_MAP_WRITE | PIPE_MAP_FLUSH_EXPLICIT, &box, &transfer));
    powervr_transfer_unmap(&ctx.base, transfer);
-   assert(!count_order && !count_dma && count_unmaps == 1);
+   CHECK(!count_order && !count_dma && count_unmaps == 1);
 
    reset();
    map = powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                              &transfer);
-   assert(map && !count_order);
+   CHECK(map && !count_order);
    memset(map, 0x99, 4);
    deny_order = true;
    powervr_transfer_unmap(&ctx.base, transfer);
-   assert(failed && count_order == 1 && !count_dma && backing[off] == 0x11 &&
+   CHECK(failed && count_order == 1 && !count_dma && backing[off] == 0x11 &&
           count_unmaps == 1);
 
    reset();
    deny_map = true;
-   assert(!powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
+   CHECK(!powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                                &transfer));
-   assert(!transfer && count_maps == 1 && !count_order && !count_dma);
+   CHECK(!transfer && count_maps == 1 && !count_order && !count_dma);
 
    reset();
    deny_staging = true;
-   assert(!powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
+   CHECK(!powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                                &transfer));
-   assert(!transfer && count_maps == 1 && count_unmaps == 1 && !count_order &&
+   CHECK(!transfer && count_maps == 1 && count_unmaps == 1 && !count_order &&
           !count_dma && !failed);
 
    reset();
    map = powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                              &transfer);
-   assert(map && !count_order);
+   CHECK(map && !count_order);
    memset(map, 0x99, 4);
    powervr_transfer_unmap(&ctx.base, transfer);
-   assert(!failed && count_order == 1 && count_dma == 2 && backing[off] == 0x99);
+   CHECK(!failed && count_order == 1 && count_dma == 2 && backing[off] == 0x99);
 
    reset();
    deny_order = true;
-   assert(!powervr_texture_map(&ctx.base, &res.base, 1,
+   CHECK(!powervr_texture_map(&ctx.base, &res.base, 1,
                                PIPE_MAP_WRITE | PIPE_MAP_DONTBLOCK, &box,
                                &transfer));
-   assert(!transfer && count_order == 1 && last_dontblock && !count_maps);
+   CHECK(!transfer && count_order == 1 && last_dontblock && !count_maps);
 
    for (unsigned i = 0; i < 4; i++) {
       reset();
@@ -407,11 +426,11 @@ int main(void)
       res.base.bind = i == 3 ? PIPE_BIND_SHARED : 0;
       if (i == 2)
          usage |= PIPE_MAP_READ;
-      assert(powervr_texture_map(&ctx.base, &res.base, 1, usage, &box,
+      CHECK(powervr_texture_map(&ctx.base, &res.base, 1, usage, &box,
                                  &transfer));
-      assert(count_order == 1);
+      CHECK(count_order == 1);
       powervr_transfer_unmap(&ctx.base, transfer);
-      assert(count_unmaps == 1 && !failed);
+      CHECK(count_unmaps == 1 && !failed);
    }
    return 0;
 }
