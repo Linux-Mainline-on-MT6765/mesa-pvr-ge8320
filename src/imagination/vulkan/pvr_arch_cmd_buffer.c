@@ -5988,7 +5988,7 @@ static VkResult pvr_setup_descriptor_mappings(
       desc_state = &cmd_buffer->state.compute_desc_state;
       data = &cmd_buffer->state.compute_pipeline->cs_data;
       layout = state->compute_pipeline->base.layout;
-      /* shader_bo unused for compute as preamble implemented via CCS. */
+      shader_bo = state->compute_pipeline->shader_state.shader_bo;
       break;
 
    default:
@@ -6519,14 +6519,6 @@ static void pvr_compute_update_shared(struct pvr_cmd_buffer *cmd_buffer,
    info.pds_code_offset =
       cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
 
-   info.pds_data_offset = state->pds_compute_descriptor_data_offset;
-   info.pds_data_size =
-      DIV_ROUND_UP(pdsc_program_data_size(
-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
-                   ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
-   info.pds_code_offset =
-      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
-
    /* We don't need to pad the workgroup size. */
 
    info.max_instances =
@@ -6722,16 +6714,6 @@ static void pvr_compute_update_kernel(
    pvr_dev_addr_t shader_addr =
       PVR_DEV_ADDR_OFFSET(shader_bo->dev_addr, cs_data->common.entry_offset);
 
-   unsigned coeff_update_temps = 0u;
-   pvr_dev_addr_t coeff_update_addr = { 0 };
-   if (cs_data->common.uses.preamble) {
-      coeff_update_temps = cs_data->common.preamble_temps;
-
-      coeff_update_addr =
-         PVR_DEV_ADDR_OFFSET(shader_bo->dev_addr,
-                             cs_data->common.preamble_offset);
-   }
-
    struct pdsc_compute_arguments args = {
       .global_base_group[0] = global_base_group[0],
       .global_base_group[1] = global_base_group[1],
@@ -6751,8 +6733,6 @@ static void pvr_compute_update_kernel(
       .cond_render_invert = state->cond_render_invert,
       .shader_temps = cs_data->common.temps,
       .shader_addr = shader_addr.addr,
-      .coeff_update_shader_temps = coeff_update_temps,
-      .coeff_update_shader_addr = coeff_update_addr.addr,
    };
 
    if (indirect_addr.addr) {

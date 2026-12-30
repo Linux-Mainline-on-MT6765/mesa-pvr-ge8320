@@ -61,8 +61,10 @@
 #include "powervr_xfb.h"
 #include "powervr_vs_pds.h"
 
+#include "nir_builder.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
+#include "pco/pco_internal.h"
 #include "pco/pvr_rogue_usc.h"
 
 #include "pdsc/pdsc.h"
@@ -3336,6 +3338,37 @@ test_blend_srgb_zero_zero(const struct pvr_device_info *info)
    ralloc_free(pco);
 }
 
+static void
+test_cs_preamble_num_workgroups(void)
+{
+   const nir_shader_compiler_options *opts = pco_nir_options();
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts,
+                                                  "cs_preamble_ok");
+   nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                        .base = 0, .range = 4);
+   nir_def *val = nir_iadd(&b, pc, nir_imm_int(&b, 7));
+   nir_store_global(&b, val, nir_imm_int64(&b, 0x1000), .write_mask = 1);
+
+   pco_data data = { 0 };
+   CHECK(pco_nir_opt_preamble(b.shader, &data));
+   CHECK(data.common.uses.preamble);
+   CHECK(data.common.preamble.count > 0);
+   ralloc_free(b.shader);
+
+   nir_builder b_nw = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts,
+                                                     "cs_preamble_num_wgs");
+   nir_def *nw = nir_load_num_workgroups(&b_nw);
+   nir_def *scaled = nir_imul_imm(&b_nw, nir_channel(&b_nw, nw, 0), 4);
+   nir_store_global(&b_nw, scaled, nir_imm_int64(&b_nw, 0x1000),
+                    .write_mask = 1);
+
+   pco_data data_nw = { 0 };
+   CHECK(!pco_nir_opt_preamble(b_nw.shader, &data_nw));
+   CHECK(!data_nw.common.uses.preamble);
+   ralloc_free(b_nw.shader);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -3399,6 +3432,7 @@ int main(void)
    test_cb0_bound_nir();
    test_internal_vs_input_locations();
    test_strided_twiddle_upload();
+   test_cs_preamble_num_workgroups();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

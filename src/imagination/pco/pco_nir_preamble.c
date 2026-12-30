@@ -81,6 +81,14 @@ static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
 static bool avoid_instr(const nir_instr *instr, const void *data)
 {
    switch (instr->type) {
+   case nir_instr_type_alu:
+      /* Keep vec/mov out of preamble candidates so constant lanes (such as
+       * packed descriptor set/binding handles in vec2(desc, dyn_elem)) stay
+       * compile-time constants instead of becoming load_preamble. Uniform
+       * non-constant components are still hoisted individually.
+       */
+      return nir_op_is_vec_or_mov(nir_instr_as_alu(instr)->op);
+
    case nir_instr_type_intrinsic:
       return avoid_intr(nir_instr_as_intrinsic(instr), data);
 
@@ -91,10 +99,32 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
    return false;
 }
 
+static bool
+is_load_num_workgroups(UNUSED nir_builder *b,
+                       nir_intrinsic_instr *intr,
+                       UNUSED void *cb_data)
+{
+   return intr->intrinsic == nir_intrinsic_load_num_workgroups;
+}
+
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
 {
+   /* Compute preambles run in the shared-register update kernel before
+    * per-workgroup coefficients (such as num_workgroups) are populated.
+    */
+   if (shader->info.stage == MESA_SHADER_COMPUTE &&
+       nir_shader_intrinsics_pass(shader,
+                                  is_load_num_workgroups,
+                                  nir_metadata_all,
+                                  NULL))
+      return false;
+
    nir_opt_preamble_options options = {
-      .drawid_uniform = true,
+      /* DrawID, BaseVertex and BaseInstance are vertex inputs populated by
+       * the vertex fetch program, after the graphics preamble runs. In
+       * particular, an indirect batch can change them between draws without
+       * rerunning the preamble. */
+      .drawid_uniform = false,
       .subgroup_size_uniform = true,
       .load_workgroup_size_allowed = true,
       .def_size = def_size,

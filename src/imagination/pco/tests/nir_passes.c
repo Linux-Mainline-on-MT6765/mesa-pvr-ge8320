@@ -429,6 +429,117 @@ check_pco_divergence(void)
    test_case = NULL;
 }
 
+static void
+check_draw_parameters_stay_in_main(void)
+{
+   test_case = "draw_parameters_stay_in_main";
+   for (unsigned param = 0; param < 5; ++param) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                      pco_nir_options(),
+                                                      "preamble_draw_param");
+      nir_def *value;
+      switch (param) {
+      case 0: value = nir_load_draw_id(&b); break;
+      case 1: value = nir_load_base_instance(&b); break;
+      case 2: value = nir_load_base_vertex(&b); break;
+      case 3: value = nir_load_first_vertex(&b); break;
+      default:
+         value = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+         break;
+      }
+      nir_store_output(&b, nir_imul_imm(&b, value, 7), nir_imm_int(&b, 0),
+                       .io_semantics = { .location = VARYING_SLOT_VAR0,
+                                         .num_slots = 1 });
+
+      pco_data data = { 0 };
+      /* Positive control: an otherwise identical uniform can be hoisted. */
+      bool hoisted = pco_nir_opt_preamble(b.shader, &data);
+      CHECK(hoisted == (param == 4));
+      CHECK(data.common.uses.preamble == (param == 4));
+      ralloc_free(b.shader);
+   }
+
+   /* A vertex shader mixing draw parameters with a uniform still hoists the
+    * uniform while keeping the draw parameter in main.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                      pco_nir_options(),
+                                                      "preamble_mixed_draw_param");
+      nir_def *draw = nir_load_draw_id(&b);
+      nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *out = nir_iadd(&b, draw, nir_imul_imm(&b, pc, 7));
+      nir_store_output(&b, out, nir_imm_int(&b, 0),
+                       .io_semantics = { .location = VARYING_SLOT_VAR0,
+                                         .num_slots = 1 });
+
+      pco_data data = { 0 };
+      CHECK(pco_nir_opt_preamble(b.shader, &data));
+      nir_function_impl *pre = nir_shader_get_entrypoint(b.shader)->preamble->impl;
+      bool draw_in_preamble = false;
+      nir_foreach_block(block, pre) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_draw_id)
+               draw_in_preamble = true;
+         }
+      }
+      CHECK(!draw_in_preamble);
+      ralloc_free(b.shader);
+   }
+
+   /* Compute and fragment preambles remain unaffected. */
+   const mesa_shader_stage stages[] = { MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(stages[i],
+                                                      pco_nir_options(),
+                                                      "preamble_other_stage");
+      nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *val = nir_imul_imm(&b, pc, 7);
+      if (stages[i] == MESA_SHADER_FRAGMENT)
+         nir_frag_store_pco(&b, val, .base = 0);
+      else
+         nir_store_shared(&b, val, nir_imm_int(&b, 0), .write_mask = 1);
+
+      pco_data data = { 0 };
+      CHECK(pco_nir_opt_preamble(b.shader, &data));
+      CHECK(data.common.uses.preamble);
+      ralloc_free(b.shader);
+   }
+   test_case = NULL;
+}
+
+static void
+check_descriptor_vec_stays_const(void)
+{
+   test_case = "descriptor_vec_stays_const";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "preamble_desc_vec");
+   uint32_t packed = pco_pack_desc(2, 4);
+   nir_def *idx =
+      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *desc = nir_vec2(&b, nir_imm_int(&b, packed), idx);
+   nir_def *val = nir_load_ssbo(&b, 1, 32, desc, nir_imm_int(&b, 0));
+   nir_frag_store_pco(&b, val, .base = 0);
+
+   pco_data data = { 0 };
+   CHECK(pco_nir_opt_preamble(b.shader, &data));
+   pco_nir_lower_preamble_to_scalar(b.shader);
+
+   nir_intrinsic_instr *ssbo = nir_def_as_intrinsic(val);
+   nir_scalar s0 = nir_scalar_resolved(ssbo->src[0].ssa, 0);
+   nir_scalar s1 = nir_scalar_resolved(ssbo->src[0].ssa, 1);
+   CHECK(nir_scalar_is_const(s0));
+   CHECK(nir_scalar_as_uint(s0) == packed);
+   CHECK(nir_def_instr(s1.def)->type == nir_instr_type_intrinsic);
+   CHECK(nir_def_as_intrinsic(s1.def)->intrinsic ==
+         nir_intrinsic_load_preamble);
+
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
 int
 main(void)
 {
@@ -445,6 +556,8 @@ main(void)
    check_lower_vec_load_preamble(16);
    check_back_prop_bool_preamble(ctx);
    check_pco_divergence();
+   check_draw_parameters_stay_in_main();
+   check_descriptor_vec_stays_const();
 
    ralloc_free(ctx);
    glsl_type_singleton_decref();
