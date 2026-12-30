@@ -78,6 +78,10 @@
 #include "vk_sampler.h"
 #include "vk_util.h"
 
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+#include <vndk/hardware_buffer.h>
+#endif
+
 /** Gets the amount of memory to allocate per-core for a tile buffer. */
 static uint32_t
 pvr_get_tile_buffer_size_per_core(const struct pvr_device *device)
@@ -214,7 +218,6 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    VkResult result;
 
    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-   assert(pAllocateInfo->allocationSize > 0);
 
    const VkMemoryType *mem_type =
       &device->pdevice->memory.memoryTypes[pAllocateInfo->memoryTypeIndex];
@@ -245,6 +248,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          break;
       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
          break;
+      case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
+         /* This case is handled in the common code. */
+         break;
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
          /* We don't have particular optimizations associated with memory
           * allocations that won't be suballocated to multiple resources.
@@ -259,34 +265,38 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       }
    }
 
-   if (fd_info && fd_info->handleType) {
-      assert(
-         fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
-         fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-
-      result = device->ws->ops->buffer_create_from_fd(device->ws,
-                                                      fd_info->fd,
-                                                      &mem->bo);
+   const bool import_fd = fd_info && fd_info->handleType;
+   int fd = import_fd ? fd_info->fd : -1;
+   VkDeviceSize required_size = aligned_alloc_size;
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (mem->vk.ahardware_buffer) {
+      /* The common memory object holds the AHB reference. Borrow its fd. */
+      const native_handle_t *handle =
+         AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
+      if (!handle || handle->numFds <= 0 || handle->data[0] < 0) {
+         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+         goto err_vk_device_memory_destroy;
+      }
+      fd = handle->data[0];
+      required_size = pAllocateInfo->allocationSize;
+   }
+#endif
+   if (import_fd || fd >= 0) {
+      result = device->ws->ops->buffer_create_from_fd(device->ws, fd, &mem->bo);
       if (result != VK_SUCCESS)
          goto err_vk_device_memory_destroy;
 
-      /* For security purposes, we reject importing the bo if it's smaller
-       * than the requested allocation size. This prevents a malicious client
-       * from passing a buffer to a trusted client, lying about the size, and
-       * telling the trusted client to try and texture from an image that goes
-       * out-of-bounds. This sort of thing could lead to GPU hangs or worse
-       * in the trusted client. The trusted client can protect itself against
-       * this sort of attack but only if it can trust the buffer size.
-       */
-      if (aligned_alloc_size > mem->bo->size) {
-         result = vk_errorf(device,
-                            VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                            "Aligned requested size too large for the given fd "
-                            "%" PRIu64 "B > %" PRIu64 "B",
-                            pAllocateInfo->allocationSize,
-                            mem->bo->size);
+      /* Do not trust the caller's allocation size over the imported BO. */
+      if (required_size > mem->bo->size) {
+         result = vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                            "Requested import size %" PRIu64 "B exceeds BO size %" PRIu64 "B",
+                            required_size, mem->bo->size);
          goto err_winsys_buffer_destroy;
       }
+
+      /* Dedicated AHB image export leaves the actual size to gralloc. */
+      if (!mem->vk.size && mem->vk.ahardware_buffer)
+         mem->vk.size = mem->bo->size;
    } else {
       /* Align physical allocations to the page size of the heap that will be
        * used when binding device memory (see pvr_bind_memory()) to ensure the
@@ -322,7 +332,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    }
 
    /* Ownership transfers only on success, including the heap limit check. */
-   if (fd_info && fd_info->handleType)
+   if (import_fd)
       close(fd_info->fd);
 
    *pMem = pvr_device_memory_to_handle(mem);

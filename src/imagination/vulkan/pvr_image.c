@@ -41,9 +41,15 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+#include "vk_android.h"
 #include "vk_format.h"
 #include "vk_image.h"
 #include "vk_log.h"
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+#include <vndk/hardware_buffer.h>
+#include "vk_common_entrypoints.h"
+#endif
 #include "vk_object.h"
 #include "vk_util.h"
 #include "wsi_common.h"
@@ -269,6 +275,137 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
    return VK_SUCCESS;
 }
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+static VkResult
+pvr_android_layout_init(struct pvr_device *device,
+                        struct pvr_image *image,
+                        const VkNativeBufferANDROID *anb,
+                        struct AHardwareBuffer *ahb)
+{
+   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+   VkSubresourceLayout layouts[PVR_MAX_PLANE_COUNT];
+   VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = anb,
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+      .format = image->vk.format,
+      .extent = image->vk.extent,
+   };
+
+   if (!ahb && (!anb || !anb->handle || anb->handle->numFds <= 0))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   VkResult result = ahb ? vk_android_get_ahb_layout(ahb, &mod_info, layouts,
+                                                     ARRAY_SIZE(layouts))
+                         : vk_android_get_anb_layout(&info, &mod_info, layouts,
+                                                     ARRAY_SIZE(layouts));
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The single mip's size and pitch must fit in pvr_mip_level. */
+   if (layouts[0].rowPitch > UINT32_MAX / info.extent.height)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   info.pNext = &mod_info;
+   image->vk.tiling = info.tiling;
+   return pvr_image_init(device, &info, image);
+}
+
+#if ANDROID_API_LEVEL >= 26
+VkResult
+pvr_GetAndroidHardwareBufferPropertiesANDROID(
+   VkDevice _device,
+   const struct AHardwareBuffer *buffer,
+   VkAndroidHardwareBufferPropertiesANDROID *pProperties)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
+   if (!handle || handle->numFds <= 0 || handle->data[0] < 0)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   AHardwareBuffer_Desc desc;
+   AHardwareBuffer_describe(buffer, &desc);
+   if (desc.format == AHARDWAREBUFFER_FORMAT_BLOB)
+      return vk_common_GetAndroidHardwareBufferPropertiesANDROID(_device, buffer,
+                                                                pProperties);
+
+   VkAndroidHardwareBufferFormatProperties2ANDROID local_format = {
+      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID,
+      .pNext = pProperties->pNext,
+   };
+   VkAndroidHardwareBufferPropertiesANDROID props = {
+      .sType = pProperties->sType,
+      .pNext = pProperties->pNext,
+   };
+   VkAndroidHardwareBufferFormatProperties2ANDROID *format2 =
+      vk_find_struct(props.pNext, ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID);
+   if (!format2)
+      props.pNext = format2 = &local_format;
+
+   VkResult result =
+      vk_common_GetAndroidHardwareBufferPropertiesANDROID(_device, buffer, &props);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The common query resolves external formats but cannot test PVR's
+    * modifier, stride or size limits. Don't claim unusable buffers import.
+    */
+   struct pvr_image image = {
+      .vk = {
+         .format = format2->externalFormat,
+         .extent = { desc.width, desc.height, 1 },
+         .image_type = VK_IMAGE_TYPE_2D,
+         .mip_levels = 1,
+         .array_layers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+      },
+   };
+   if (!(format2->formatFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) ||
+       !props.allocationSize || props.allocationSize == UINT64_MAX ||
+       pvr_android_layout_init(device, &image, NULL,
+                               (struct AHardwareBuffer *)buffer) != VK_SUCCESS ||
+       image.total_size > props.allocationSize)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   pProperties->allocationSize = props.allocationSize;
+   pProperties->memoryTypeBits = props.memoryTypeBits;
+   return VK_SUCCESS;
+}
+#endif
+
+static VkResult
+pvr_android_create_image(struct pvr_device *device,
+                         const VkImageCreateInfo *info,
+                         const VkAllocationCallbacks *alloc,
+                         struct pvr_image *image)
+{
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 || image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       vk_format_get_plane_count(image->vk.format) != 1 ||
+       vk_format_is_block_compressed(image->vk.format))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   if (vk_image_is_android_hardware_buffer(&image->vk)) {
+      if ((image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+          (image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+      return vk_android_init_deferred_image(&device->vk, &image->vk, info, alloc);
+   }
+
+   if (vk_image_is_android_native_buffer_alias(&image->vk))
+      return VK_SUCCESS;
+
+   const VkNativeBufferANDROID *anb =
+      vk_find_struct_const(info->pNext, NATIVE_BUFFER_ANDROID);
+   VkResult result = pvr_android_layout_init(device, image, anb, NULL);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return vk_android_import_anb(&device->vk, info, alloc, &image->vk);
+}
+#endif
+
 VkResult pvr_CreateImage(VkDevice _device,
                          const VkImageCreateInfo *pCreateInfo,
                          const VkAllocationCallbacks *pAllocator,
@@ -288,8 +425,16 @@ VkResult pvr_CreateImage(VkDevice _device,
    if (!image)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result = pvr_image_init(device, pCreateInfo, image);
+   VkResult result;
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (image->vk.android_buffer_type != ANDROID_BUFFER_NONE)
+      result = pvr_android_create_image(device, pCreateInfo, pAllocator, image);
+   else
+#endif
+      result = pvr_image_init(device, pCreateInfo, image);
    if (result != VK_SUCCESS) {
+      pvr_image_fini(device, image);
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
       return vk_error(device, result);
    }
@@ -375,7 +520,17 @@ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
                                  VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
 
       pvr_unbind_memory(device, image->vma);
+      image->vma = NULL;
    }
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   /* Bind-time ANB imports use the device allocator, not the image's. */
+   if (vk_image_is_android_native_buffer_alias(&image->vk) &&
+       image->vk.anb_memory) {
+      pvr_FreeMemory(pvr_device_to_handle(device), image->vk.anb_memory, NULL);
+      image->vk.anb_memory = VK_NULL_HANDLE;
+   }
+#endif
 }
 
 /* clang-format off */
@@ -415,15 +570,40 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                               const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   VkResult result = VK_SUCCESS;
    uint32_t i;
 
    for (i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
       VkDeviceSize offset = pBindInfos[i].memoryOffset;
-      VkResult result;
 
-#if defined(PVR_USE_WSI_PLATFORM)
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+         const VkNativeBufferANDROID *anb =
+            vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
+         result = pvr_android_layout_init(device, image, anb, NULL);
+         if (result != VK_SUCCESS)
+            break;
+
+         result = vk_android_import_anb_memory(&device->vk, &image->vk, anb, NULL);
+         if (result != VK_SUCCESS)
+            break;
+
+         mem = pvr_device_memory_from_handle(image->vk.anb_memory);
+         offset = 0;
+      } else if (vk_image_is_android_hardware_buffer(&image->vk)) {
+         if (!mem || !mem->vk.ahardware_buffer) {
+            result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+            break;
+         }
+
+         result = pvr_android_layout_init(device, image, NULL,
+                                          mem->vk.ahardware_buffer);
+         if (result != VK_SUCCESS)
+            break;
+      }
+#elif defined(PVR_USE_WSI_PLATFORM)
       const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
          vk_find_struct_const(pBindInfos[i].pNext,
                               BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
@@ -447,20 +627,8 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                &image->vma,
                                &image->dev_addr);
       if (result != VK_SUCCESS) {
-         while (i--) {
-            VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
-
-            pvr_address_binding_report(
-               device,
-               &image->vk.base,
-               image->vma->dev_addr.addr,
-               image->vma->size,
-               VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
-
-            pvr_unbind_memory(device, image->vma);
-         }
-
-         return result;
+         pvr_image_fini(device, image);
+         break;
       }
       pvr_address_binding_report(device,
                                  &image->vk.base,
@@ -469,7 +637,13 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                  VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
    }
 
-   return VK_SUCCESS;
+   if (result != VK_SUCCESS) {
+      while (i > 0) {
+         VK_FROM_HANDLE(pvr_image, image, pBindInfos[--i].image);
+         pvr_image_fini(device, image);
+      }
+   }
+   return result;
 }
 
 void pvr_get_image_subresource_layout(const struct pvr_image *image,

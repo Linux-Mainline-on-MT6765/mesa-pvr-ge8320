@@ -20,6 +20,7 @@
 #include "util/ralloc.h"
 #include "util/os_misc.h"
 
+#include "vk_android.h"
 #include "vk_util.h"
 #include "vk_log.h"
 #include "vk_memory.h"
@@ -253,6 +254,14 @@ static void pvr_physical_device_get_supported_extensions(
 #endif
       .IMG_filter_linear_2d = true,
    };
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (vk_android_get_ugralloc()) {
+      extensions->ANDROID_native_buffer = true;
+#if ANDROID_API_LEVEL >= 26
+      extensions->ANDROID_external_memory_android_hardware_buffer = true;
+#endif
+   }
+#endif
 }
 
 static void pvr_physical_device_get_supported_features(
@@ -1061,6 +1070,10 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_UNIFORM_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = PVR_MAX_DYNAMIC_BUFFERS,
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      /* VK_ANDROID_native_buffer */
+      .sharedImage = !!vk_android_get_front_buffer_usage(),
+#endif
    };
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {

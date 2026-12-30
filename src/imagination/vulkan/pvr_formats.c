@@ -48,11 +48,16 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+#include "vk_android.h"
 #include "vk_enum_defines.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_util.h"
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 29
+#include <vndk/hardware_buffer.h>
+#endif
 
 uint32_t pvr_get_pbe_accum_format_size_in_bytes(VkFormat vk_format)
 {
@@ -865,52 +870,47 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
    const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
    VkImageFormatProperties2 *pImageFormatProperties)
 {
-   const VkPhysicalDeviceExternalImageFormatInfo *external_info = NULL;
    VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
-   VkExternalImageFormatProperties *external_props = NULL;
-   VkResult result = pvr_get_image_format_properties(
-      pdevice,
-      pImageFormatInfo,
-      &pImageFormatProperties->imageFormatProperties);
+   const VkPhysicalDeviceExternalImageFormatInfo *external_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+   const VkPhysicalDeviceImageFormatInfo2 *layout_info = pImageFormatInfo;
+   VkResult result;
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   VkPhysicalDeviceImageFormatInfo2 linear_info;
+   if (external_info &&
+       external_info->handleType ==
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+      if (!pdevice->vk.supported_extensions.ANDROID_external_memory_android_hardware_buffer ||
+          pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
+          vk_format_get_plane_count(pImageFormatInfo->format) != 1 ||
+          (pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+          (pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) {
+         result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         goto unsupported;
+      }
+
+      /* Gralloc images bind as one linear plane. Keep explicit modifier
+       * queries on the existing modifier validation path.
+       */
+      if (pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL) {
+         linear_info = *pImageFormatInfo;
+         linear_info.tiling = VK_IMAGE_TILING_LINEAR;
+         layout_info = &linear_info;
+      }
+   }
+#endif
+
+   result = pvr_get_image_format_properties(
+      pdevice, layout_info, &pImageFormatProperties->imageFormatProperties);
    if (result != VK_SUCCESS)
       return result;
 
-   /* Extract input structs */
-   vk_foreach_struct_const (sType, ext, pImageFormatInfo->pNext) {
-      switch (sType) {
-      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO:
-         external_info = ext;
-         break;
-      case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO:
-         break;
-      case VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO:
-      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT:
-         /* Nothing to do here, it's handled in
-          * pvr_get_image_format_properties)
-          */
-         break;
-      default:
-         vk_debug_ignored_stype(sType);
-         break;
-      }
-   }
-
-   /* Extract output structs */
-   vk_foreach_struct (sType, ext, pImageFormatProperties->pNext) {
-      switch (sType) {
-      case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES:
-         external_props = ext;
-         break;
-      case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
-         VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = ext;
-         ycbcr_props->combinedImageSamplerDescriptorCount = 1;
-         break;
-      }
-      default:
-         vk_debug_ignored_stype(sType);
-         break;
-      }
-   }
+   VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props =
+      vk_find_struct(pImageFormatProperties->pNext,
+                     SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES);
+   if (ycbcr_props)
+      ycbcr_props->combinedImageSamplerDescriptorCount = 1;
 
    /* From the Vulkan 1.0.42 spec:
     *
@@ -921,7 +921,9 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
    if (external_info && external_info->handleType != 0) {
       switch (external_info->handleType) {
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
-      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT: {
+         VkExternalImageFormatProperties *external_props =
+            vk_find_struct(pImageFormatProperties->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
          if (!external_props)
             break;
 
@@ -935,12 +937,27 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
          break;
+      }
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
+         result = vk_android_get_ahb_image_properties(physicalDevice,
+                                                     pImageFormatInfo,
+                                                     pImageFormatProperties);
+         if (result != VK_SUCCESS)
+            goto unsupported;
+         break;
+#endif
       default:
-         return vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         goto unsupported;
       }
    }
 
    return VK_SUCCESS;
+
+unsupported:
+   pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){ 0 };
+   return result;
 }
 
 void pvr_GetPhysicalDeviceSparseImageFormatProperties(
@@ -999,6 +1016,33 @@ void pvr_GetPhysicalDeviceExternalBufferProperties(
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
       /* clang-format on */
       return;
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID: {
+      VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+      if (!pdevice->vk.supported_extensions.ANDROID_external_memory_android_hardware_buffer)
+         break;
+#if ANDROID_API_LEVEL >= 29
+      /* Some grallocs (including Waydroid GBM) support images but not the
+       * BLOB format used by vk_alloc_ahardware_buffer() for VkBuffer.
+       */
+      const AHardwareBuffer_Desc blob = {
+         .width = pdevice->ws->page_size,
+         .height = 1,
+         .layers = 1,
+         .format = AHARDWAREBUFFER_FORMAT_BLOB,
+         .usage = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
+                  AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                  AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+      };
+      if (!AHardwareBuffer_isSupported(&blob))
+         break;
+#endif
+      vk_android_get_ahb_buffer_properties(physicalDevice,
+                                          pExternalBufferInfo,
+                                          pExternalBufferProperties);
+      return;
+   }
+#endif
    default:
       break;
    }
