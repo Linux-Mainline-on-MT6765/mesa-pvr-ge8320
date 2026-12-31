@@ -480,7 +480,8 @@ O_SHUFFLE = hw_op('shuffle', OM_ALU, 1, 2)
 O_LOGICAL = hw_op('logical', OM_ALU + [OM_LOGIOP], 1, 4)
 O_SHIFT = hw_op('shift', OM_ALU + [OM_SHIFTOP], 1, 3)
 
-O_COPYSIGN = hw_op('copysign', OM_ALU, 1, 2)
+# Select bits from src0 inside [offset, offset + width), src1 outside.
+O_BITSEL = hw_op('bitsel', OM_ALU, 1, 4)
 
 O_IBFE = hw_op('ibfe', OM_ALU, 1, 3)
 O_UBFE = hw_op('ubfe', OM_ALU, 1, 3)

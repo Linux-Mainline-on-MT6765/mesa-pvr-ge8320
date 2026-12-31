@@ -1834,6 +1834,7 @@ static_assert(sizeof(pco_smp_flags) == sizeof(uint16_t),
 
 /* PCO IR passes. */
 bool pco_const_imms(pco_shader *shader);
+bool pco_const_mask(unsigned mask, pco_ref *offset, pco_ref *width);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);

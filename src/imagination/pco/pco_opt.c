@@ -1209,7 +1209,7 @@ instr_allows_ditr_window(const pco_instr *instr)
    case PCO_OP_FTB:
    case PCO_OP_REV:
    case PCO_OP_SHUFFLE:
-   case PCO_OP_COPYSIGN:
+   case PCO_OP_BITSEL:
    case PCO_OP_MSK_BBYP0S1:
    case PCO_OP_BBYP0BM:
    case PCO_OP_BBYP0BM_IMM32:
@@ -1219,6 +1219,7 @@ instr_allows_ditr_window(const pco_instr *instr)
    case PCO_OP_PCK_PROG:
    case PCO_OP_UNPCK:
    case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
    case PCO_OP_BCMP:
    case PCO_OP_SCMP:
    case PCO_OP_TSTZ:

@@ -306,6 +306,110 @@ check_trans_conv_f2f16(pco_ctx *ctx, nir_op op, bool expect_rtz)
 }
 
 static void
+check_zero_select(pco_ctx *ctx, bool equal)
+{
+   test_case = equal ? "select if zero" : "select if nonzero";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(), "%s", test_case);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *a = nir_load_preamble(&b, 1, 32, .base = 1);
+   nir_def *c = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *cond = equal ? nir_ieq_imm(&b, x, 0) : nir_ine_imm(&b, x, 0);
+   nir_frag_store_pco(&b, nir_bcsel(&b, cond, a, c), .base = 0);
+
+   pco_data data = { 0 };
+   data.common.preamble.count = 3;
+   CHECK(pco_postprocess_nir(ctx, b.shader, &data));
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   CHECK(shader);
+   unsigned selects = 0;
+   pco_foreach_instr_in_func (instr, pco_entrypoint(shader)) {
+      CHECK(instr->op != PCO_OP_BCMP);
+      if (instr->op != PCO_OP_CSEL)
+         continue;
+      CHECK(pco_instr_get_tst_op_main(instr) == PCO_TST_OP_MAIN_ZERO);
+      CHECK(pco_instr_get_tst_type_main(instr) == PCO_TST_TYPE_MAIN_S32);
+      CHECK(instr->src[0].val == x->index);
+      CHECK(instr->src[1].val == (equal ? a : c)->index);
+      CHECK(instr->src[2].val == (equal ? c : a)->index);
+      selects++;
+   }
+   CHECK(selects == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+check_bit_select(pco_ctx *ctx)
+{
+   test_case = "contiguous AND masks and copysign";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(), "%s", test_case);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *y = nir_load_preamble(&b, 1, 32, .base = 1);
+   nir_def *low = nir_iand_imm(&b, x, 0x3fff);
+   nir_def *high = nir_iand(&b, nir_imm_int(&b, 0xf0000000), y);
+   nir_frag_store_pco(&b, nir_fcopysign_pco(&b, low, high), .base = 0);
+   nir_index_ssa_defs(nir_shader_get_entrypoint(b.shader));
+   pco_data data = { 0 };
+   data.common.preamble.count = 2;
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   CHECK(shader);
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+
+   const unsigned offsets[] = { 0, 28, 0 }, widths[] = { 14, 4, 31 };
+   unsigned masks = 0;
+   pco_foreach_igrp_in_func (group, pco_entrypoint(shader)) {
+      const pco_instr *instr = group->instrs[PCO_OP_PHASE_0];
+      if (!instr)
+         continue;
+      CHECK(instr->op != PCO_OP_BBYP0BM_IMM32);
+      if (instr->op != PCO_OP_MSK_BBYP0S1)
+         continue;
+      CHECK(masks < ARRAY_SIZE(widths));
+      const pco_ref *s = group->srcs.s;
+      CHECK(s[0].reg_class == PCO_REG_CLASS_CONST && s[0].val == widths[masks]);
+      CHECK(s[1].reg_class == PCO_REG_CLASS_CONST && s[1].val == offsets[masks]);
+      CHECK(pco_refs_are_equal(s[3], pco_zero, true) == (masks != 2));
+      masks++;
+   }
+   CHECK(masks == ARRAY_SIZE(widths));
+   pco_ref offset, width;
+   CHECK(!pco_const_mask(0x500, &offset, &width));
+   CHECK(!pco_const_mask(0x7f, &offset, &width));
+   CHECK(!pco_const_mask(~0u, &offset, &width));
+   ralloc_free(b.shader);
+}
+
+static void
+check_bitfield_width(pco_ctx *ctx, int bits)
+{
+   test_case = "bitfield width guard";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(), "%s", test_case);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *width = bits < 0 ? nir_load_preamble(&b, 1, 32, .base = 1)
+                             : nir_imm_int(&b, bits);
+   nir_def *offset = nir_imm_int(&b, 0);
+   nir_def *i = nir_ibitfield_extract(&b, x, offset, width);
+   nir_def *u = nir_ubitfield_extract(&b, x, offset, width);
+   nir_frag_store_pco(&b, nir_bitfield_insert(&b, i, u, offset, width), .base = 0);
+
+   nir_index_ssa_defs(nir_shader_get_entrypoint(b.shader));
+   pco_data data = { 0 };
+   data.common.preamble.count = 2;
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   CHECK(shader);
+   unsigned guards = 0;
+   pco_foreach_instr_in_func (instr, pco_entrypoint(shader))
+      guards += instr->op == PCO_OP_BCSEL;
+   CHECK(guards == (bits > 0 ? 0 : 3));
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   ralloc_free(b.shader);
+}
+
+static void
 check_lower_vec_load_preamble(unsigned bit_size)
 {
    test_case = bit_size == 1 ? "lower_vec_load_preamble_1b"
@@ -630,6 +734,13 @@ main(void)
    check_trans_conv_f2f16(ctx, nir_op_f2f16_rtne, false);
    check_trans_conv_f2f16(ctx, nir_op_f2f16_rtz, true);
    check_trans_conv_f2f16(ctx, nir_op_f2f16, true);
+   check_zero_select(ctx, true);
+   check_zero_select(ctx, false);
+   check_bit_select(ctx);
+   check_bitfield_width(ctx, -1); /* dynamic */
+   check_bitfield_width(ctx, 0);
+   check_bitfield_width(ctx, 1);
+   check_bitfield_width(ctx, 32);
    check_lower_vec_load_preamble(1);
    check_lower_vec_load_preamble(16);
    check_back_prop_bool_preamble(ctx);

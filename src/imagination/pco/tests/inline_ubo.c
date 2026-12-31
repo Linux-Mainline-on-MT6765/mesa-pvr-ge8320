@@ -95,6 +95,82 @@ check_masked_cb0(pco_ctx *ctx, unsigned mask, bool inl, bool dynamic)
    ralloc_free(b.shader);
 }
 
+/* Matrix lanes used once each and a broadcast scalar can feed ALU
+ * directly. Keep a repeated vector read or a competing SH operand in a temp.
+ */
+static void
+check_uniform_alu(pco_ctx *ctx, unsigned chans, unsigned lane, bool push,
+                  bool conflict)
+{
+   const mesa_shader_stage stage = push ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
+   nir_builder b = nir_builder_init_simple_shader(stage, pco_nir_options(),
+                                                  "uniform_alu");
+   b.shader->info.internal = false;
+   pco_binding_data binding = {
+      .used = true, .is_inline_ubo = true, .range = { .start = 16, .count = 4 },
+   };
+   pco_data data = { 0 };
+   data.common.shareds = 20;
+   data.common.preamble.count = 1;
+   if (push)
+      data.common.push_consts.range = binding.range;
+   else
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .used = true, .binding_count = 1, .bindings = &binding,
+      };
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *v = push
+      ? nir_load_push_constant(&b, chans, 32, zero, .range = 16)
+      : nir_load_ubo(&b, chans, 32, nir_imm_ivec2(&b, pco_pack_desc(0, 0), 0),
+                     zero, .align_mul = 16, .range = 16);
+   nir_def *x = conflict ? nir_load_preamble(&b, 1, 32, .base = 0)
+                         : nir_imm_float(&b, 2.0f);
+   nir_def *a = nir_fmul(&b, x, nir_channel(&b, v, 0));
+   nir_def *c = nir_fadd(&b, nir_channel(&b, v, lane), a);
+   if (stage == MESA_SHADER_VERTEX) {
+      data.vs.varyings[VARYING_SLOT_POS].count = 1;
+      nir_store_output(&b, c, zero, .src_type = nir_type_float32,
+                       .io_semantics = { .location = VARYING_SLOT_POS, .num_slots = 1 });
+   } else {
+      nir_frag_store_pco(&b, c, .base = 0);
+   }
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_index_ssa_defs(nir_shader_get_entrypoint(b.shader));
+
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   CHECK(shader);
+   const bool forward = !conflict && (chans == 1 || lane != 0);
+   unsigned loads = 0;
+   pco_foreach_instr_in_func (instr, pco_entrypoint(shader)) {
+      if (instr->num_srcs && pco_ref_is_reg(instr->src[0]) &&
+          pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_SHARED &&
+          pco_ref_get_reg_index(instr->src[0]) == 16) {
+         CHECK(instr->op == (forward ? PCO_OP_MOV : PCO_OP_MBYP));
+         loads++;
+      }
+   }
+   CHECK(loads == 1);
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   CHECK(pco_shader_binary_size(shader));
+   if (forward) {
+      unsigned seen = 0;
+      pco_foreach_igrp_in_func (group, pco_entrypoint(shader)) {
+         for (unsigned i = 0; i < ARRAY_SIZE(group->srcs.s); i++) {
+            pco_ref r = group->srcs.s[i];
+            if (pco_ref_is_reg(r) && pco_ref_get_reg_class(r) == PCO_REG_CLASS_SHARED) {
+               CHECK(pco_ref_get_reg_index(r) - 16 < chans);
+               seen |= BITFIELD_BIT(pco_ref_get_reg_index(r) - 16);
+            }
+         }
+      }
+      CHECK(seen == BITFIELD_MASK(chans));
+   }
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -107,6 +183,11 @@ main(void)
    check_masked_cb0(ctx, 0xf, true, false);
    check_masked_cb0(ctx, 0x4, false, false);
    check_masked_cb0(ctx, 0x2, true, true);
+   check_uniform_alu(ctx, 2, 1, false, false);
+   check_uniform_alu(ctx, 2, 0, false, false);
+   check_uniform_alu(ctx, 1, 0, false, false);
+   check_uniform_alu(ctx, 2, 1, true, false);
+   check_uniform_alu(ctx, 2, 1, true, true);
    ralloc_free(ctx);
    glsl_type_singleton_decref();
    return EXIT_SUCCESS;

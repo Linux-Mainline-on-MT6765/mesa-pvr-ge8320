@@ -47,6 +47,7 @@ static const nir_shader_compiler_options nir_options = {
 
    .has_f2i32_rtne = true,
    .has_fused_comp_and_csel = true,
+   .has_icsel_eqz32 = true,
 
    .instance_id_includes_base_index = true,
 
@@ -454,28 +455,13 @@ static bool gather_data(nir_shader *nir, pco_data *data)
    UNREACHABLE("");
 }
 
-static inline bool is_inline_ubo(unsigned desc_set,
-                                 unsigned binding,
-                                 const pco_common_data *common)
+static inline const pco_binding_data *
+get_binding(const pco_common_data *common, unsigned desc_set, unsigned binding)
 {
    assert(desc_set < ARRAY_SIZE(common->desc_sets));
-   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
-   assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
-
-   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
-   return binding_data->is_inline_ubo;
-}
-
-static inline bool ubo_range_checked(unsigned desc_set,
-                                     unsigned binding,
-                                     const pco_common_data *common)
-{
-   assert(desc_set < ARRAY_SIZE(common->desc_sets));
-   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
-   assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
-
-   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
-   return binding_data->ubo_range_checked;
+   const pco_descriptor_set_data *set = &common->desc_sets[desc_set];
+   assert(set->bindings && binding < set->binding_count);
+   return &set->bindings[binding];
 }
 
 static bool should_vectorize_mem_cb(unsigned align_mul,
@@ -524,14 +510,10 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
       if (!nir_scalar_is_const(scalar))
          return false;
 
-      uint32_t packed_desc = nir_scalar_as_uint(scalar);
-
-      pco_unpack_desc(packed_desc, &desc_set, &binding);
-      /* Inline UBOs live in shared registers, and address-mode CB0 loads are
-       * already at their checked lane width: widening either would bypass the
-       * bound. */
-      return !is_inline_ubo(desc_set, binding, common) &&
-             !ubo_range_checked(desc_set, binding, common);
+      pco_unpack_desc(nir_scalar_as_uint(scalar), &desc_set, &binding);
+      const pco_binding_data *ubo = get_binding(common, desc_set, binding);
+      /* Widening would bypass inline-bank or per-load bounds. */
+      return !ubo->is_inline_ubo && !ubo->ubo_range_checked;
    }
 
    return true;
@@ -955,7 +937,7 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
       unsigned desc_set = nir_intrinsic_desc_set(res_idx);
       unsigned binding = nir_intrinsic_binding(res_idx);
 
-      return !is_inline_ubo(desc_set, binding, common);
+      return !get_binding(common, desc_set, binding)->is_inline_ubo;
    }
 
    default:

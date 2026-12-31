@@ -379,6 +379,36 @@ test_fuse_scalar_and_direct_vec_use(pco_ctx *ctx)
    ralloc_free(shader);
 }
 
+/* Folding BCMP + BCSEL must not turn a zero select into a fusion barrier. */
+static void
+test_csel_window(pco_ctx *ctx)
+{
+   for (unsigned dependent = 0; dependent < 2; ++dependent) {
+      test_case = dependent ? "dependent_csel" : "independent_csel";
+      pco_builder b = test_builder(ctx, &test_fs_nir);
+      pco_func *func = b.func;
+      pco_shader *shader = func->parent_shader;
+      pco_ref x = pco_ref_new_ssa32(func);
+      pco_ref y = pco_ref_new_ssa32(func);
+      pco_ref sel = pco_ref_new_ssa32(func);
+      pco_ref cond = dependent ? x : pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      emit_ditrp(&b, x, PCO_DRC_0, 4, 0, 1, PCO_ITR_MODE_PIXEL, PCO_SCHED_WDF,
+                 PCO_EXEC_CND_E1_ZX, false, false);
+      pco_csel(&b, sel, cond, pco_fone, pco_zero,
+               .tst_op_main = PCO_TST_OP_MAIN_ZERO,
+               .tst_type_main = PCO_TST_TYPE_MAIN_S32);
+      emit_ditrp(&b, y, PCO_DRC_0, 8, 0, 1, PCO_ITR_MODE_PIXEL, PCO_SCHED_WDF,
+                 PCO_EXEC_CND_E1_ZX, false, false);
+      pco_fmad(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), x, y, sel);
+
+      CHECK(pco_fuse_ditr(shader) == !dependent);
+      CHECK(count_ops(func, PCO_OP_DITRP) == 1 + dependent);
+      CHECK(count_ops(func, PCO_OP_CSEL) == 1);
+      pco_validate_shader(shader, "after csel window");
+      ralloc_free(shader);
+   }
+}
+
 /* DITR (noperspective) fuses with DITR, but NEVER with DITRP. */
 static void
 test_fuse_ditr_vs_ditrp(pco_ctx *ctx)
@@ -552,6 +582,7 @@ main(void)
    test_fuse_max16_and_encode(ctx);
    test_fuse_cap_overflow(ctx);
    test_fuse_scalar_and_direct_vec_use(ctx);
+   test_csel_window(ctx);
    test_fuse_ditr_vs_ditrp(ctx);
    test_negative_cases(ctx);
    test_option_gating(ctx);

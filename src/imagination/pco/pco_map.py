@@ -3731,7 +3731,7 @@ group_map(O_SHIFT,
    dests=[('w[0]', ('2', DEST(0)), 'ft5')]
 )
 
-group_map(O_COPYSIGN,
+group_map(O_BITSEL,
    hdr=(I_IGRP_HDR_BITWISE, [
       ('opcnt', ['p0', 'p1']),
       ('olchk', OM_OLCHK),
@@ -3743,7 +3743,7 @@ group_map(O_COPYSIGN,
       ('rpt', OM_RPT)
    ]),
    enc_ops=[
-      ('0', O_MSK_BBYP0S1, ['ft0', 'ft1', 'ft2'], ['pco_31', 'pco_zero', SRC(0)]),
+      ('0', O_MSK_BBYP0S1, ['ft0', 'ft1', 'ft2'], [SRC(3), SRC(2), SRC(0)]),
       ('1', O_LOGICAL, [DEST(0)], ['ft1', 'ft2', 'ft1_invert', SRC(1)], [(OM_LOGIOP, 'or')])
    ],
    srcs=[

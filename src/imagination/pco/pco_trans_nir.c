@@ -1005,12 +1005,24 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
                  .mcu_cache_mode_ld = get_ld_cache_mode(intr));
 }
 
-static bool inline_ubo_can_forward(const nir_intrinsic_instr *intr)
+static bool may_use_shared_port(nir_def *def)
 {
-   if (!list_is_singular(&intr->def.uses))
+   if (!nir_def_is_intrinsic(def))
       return false;
 
-   nir_foreach_use (use, &intr->def) {
+   nir_intrinsic_op op = nir_def_as_intrinsic(def)->intrinsic;
+   return op == nir_intrinsic_load_ubo || op == nir_intrinsic_load_push_constant ||
+          op == nir_intrinsic_load_preamble;
+}
+
+static bool uniform_can_forward(const nir_intrinsic_instr *intr)
+{
+   nir_component_mask_t used = 0;
+
+   nir_foreach_use_including_if (use, &intr->def) {
+      if (nir_src_is_if(use))
+         return false;
+
       nir_instr *instr = nir_src_use_instr(use);
       if (instr->block != intr->instr.block || instr->type != nir_instr_type_alu)
          return false;
@@ -1019,19 +1031,34 @@ static bool inline_ubo_can_forward(const nir_intrinsic_instr *intr)
       if (alu->def.num_components != 1 || alu->def.bit_size != 32)
          return false;
 
+      /* A repeated vector copy is one group. Don't trade it for repeated
+       * reads of the same lane through a restricted shared register port.
+       */
+      if (intr->def.num_components > 1) {
+         nir_component_mask_t mask = nir_src_components_read(use);
+         if (used & mask)
+            return false;
+         used |= mask;
+      }
+
       switch (alu->op) {
       case nir_op_fadd:
       case nir_op_fmul:
+      case nir_op_ffma:
+         /* The legalizer can swap inputs to keep SH out of S1, unless
+          * both addends or multiplicands are shared registers.
+          */
+         if (use == &alu->src[1].src && may_use_shared_port(alu->src[0].src.ssa))
+            return false;
+         break;
       case nir_op_frcp:
       case nir_op_frsq:
-         return use == &alu->src[0].src;
-      case nir_op_ffma:
-         return use == &alu->src[0].src || use == &alu->src[2].src;
+         break;
       default:
          return false;
       }
    }
-   return false;
+   return true;
 }
 
 static pco_instr *trans_load_common_store(trans_ctx *tctx,
@@ -1064,12 +1091,17 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
       assert(offset < range->count);
 
       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
-      /* Inline UBO SH is immutable throughout the shader. Let the usual
-       * MOV propagation consume it directly when the ALU port admits SH. */
-      if (tctx->stage == MESA_SHADER_FRAGMENT && !tctx->shader->is_internal &&
-          intr->intrinsic == nir_intrinsic_load_ubo && chans == 1 &&
-          src.val <= ROGUE_MAX_REG_OFFSET && inline_ubo_can_forward(intr))
-         return pco_mov(&tctx->b, dest, src);
+      /* Inline uniforms and push constants are immutable. Let MOV and COMP
+       * propagation feed their shared registers directly to scalar ALU.
+       */
+      if (!tctx->shader->is_internal &&
+          (tctx->stage == MESA_SHADER_FRAGMENT ||
+           tctx->stage == MESA_SHADER_VERTEX) &&
+          (intr->intrinsic == nir_intrinsic_load_ubo ||
+           intr->intrinsic == nir_intrinsic_load_push_constant) &&
+          src.val + chans - 1 <= ROGUE_MAX_REG_OFFSET &&
+          uniform_can_forward(intr))
+         return pco_mov(&tctx->b, dest, src, .rpt = chans);
 
       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
    }
@@ -4121,7 +4153,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_fcopysign_pco:
-      instr = pco_copysign(&tctx->b, dest, src[0], src[1]);
+      instr = pco_bitsel(&tctx->b, dest, src[0], src[1], pco_zero, pco_31);
       break;
 
    case nir_op_ineg:
@@ -4306,6 +4338,17 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_iand:
+      if (alu->def.bit_size == 32) {
+         const unsigned m = nir_src_is_const(alu->src[1].src) ? 1 : 0;
+         pco_ref offset, width;
+         if (nir_src_is_const(alu->src[m].src) &&
+             pco_const_mask(nir_alu_src_as_uint(alu->src[m]), &offset, &width)) {
+            instr = pco_bitsel(&tctx->b, dest, src[1 - m], pco_zero,
+                               offset, width);
+            break;
+         }
+      }
+      FALLTHROUGH;
    case nir_op_ior:
    case nir_op_ixor:
    case nir_op_inot:
@@ -4326,24 +4369,28 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_ftb(&tctx->b, dest, src[0]);
       break;
 
-   case nir_op_ibitfield_extract: {
-      pco_ref bfe = pco_ref_new_ssa32(tctx->func);
-      pco_ibfe(&tctx->b, bfe, src[0], src[1], src[2]);
-      instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
-      break;
-   }
-
-   case nir_op_ubitfield_extract: {
-      pco_ref bfe = pco_ref_new_ssa32(tctx->func);
-      pco_ubfe(&tctx->b, bfe, src[0], src[1], src[2]);
-      instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
-      break;
-   }
-
+   case nir_op_ibitfield_extract:
+   case nir_op_ubitfield_extract:
    case nir_op_bitfield_insert: {
-      pco_ref bfi = pco_ref_new_ssa32(tctx->func);
-      pco_bfi(&tctx->b, bfi, src[0], src[1], src[2], src[3]);
-      instr = pco_bcsel(&tctx->b, dest, src[3], bfi, src[0]);
+      /* Only a zero width needs the fallback. Most descriptor fields have
+       * a constant width, so write the result directly in that case.
+       */
+      const bool insert = alu->op == nir_op_bitfield_insert;
+      const unsigned bits = num_srcs - 1;
+      const bool guard = !nir_src_is_const(alu->src[bits].src) ||
+                         !nir_alu_src_as_uint(alu->src[bits]);
+      pco_ref field = guard ? pco_ref_new_ssa32(tctx->func) : dest;
+
+      if (insert)
+         instr = pco_bfi(&tctx->b, field, src[0], src[1], src[2], src[3]);
+      else if (alu->op == nir_op_ibitfield_extract)
+         instr = pco_ibfe(&tctx->b, field, src[0], src[1], src[2]);
+      else
+         instr = pco_ubfe(&tctx->b, field, src[0], src[1], src[2]);
+
+      if (guard)
+         instr = pco_bcsel(&tctx->b, dest, src[bits], field,
+                           insert ? src[0] : pco_zero);
       break;
    }
 
