@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -29,6 +30,8 @@
 #include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
+#include "util/u_atomic.h"
+#include "c11/threads.h"
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_iface.h"
@@ -72,6 +75,25 @@
 #include "powervr_screen.h"
 #include "powervr_shader.h"
 #include "powervr_vdm.h"
+
+static bool tbpass_diag;
+static once_flag tbpass_diag_once = ONCE_FLAG_INIT;
+uint32_t tbpass_next_ctx_id;
+uint32_t tbpass_next_dataset_id;
+
+static void
+tbpass_diag_init(void)
+{
+   tbpass_diag = debug_parse_bool_option(
+      debug_get_option_cached("PVR_TB_DIAG", NULL), false);
+}
+
+bool
+powervr_tb_diag_enabled(void)
+{
+   call_once(&tbpass_diag_once, tbpass_diag_init);
+   return tbpass_diag;
+}
 
 struct powervr_usc_info {
    struct powervr_pool_alloc code;
@@ -556,6 +578,7 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
       return NULL;
 
    batch->ctx = ctx;
+   batch->diag.enabled = ctx->diag_enabled;
    batch->vis_slot = UINT32_MAX;
    batch->fb = ctx->fb;
    powervr_framebuffer_state_ref(batch->fb);
@@ -623,6 +646,7 @@ void powervr_batch_destroy(struct powervr_batch *batch)
    util_dynarray_foreach (&batch->variants, struct powervr_variant *, variant)
       powervr_variant_unref(batch->ctx, *variant);
    util_dynarray_fini(&batch->variants);
+   util_dynarray_fini(&batch->diag.bins);
 
    util_dynarray_fini(&batch->vdm);
    util_dynarray_fini(&batch->scissor_rows);
@@ -1688,6 +1712,8 @@ powervr_submit_batch(struct powervr_context *ctx,
       if (uncertain)
          powervr_context_quarantine(ctx, batch);
       simple_mtx_unlock(&screen->writer_lock);
+      if (render && !uncertain)
+         powervr_tb_invalidate(ctx);
       mesa_loge("powervr: %s submit failed (%d), unproven=%d",
                 render ? "render" : "compute", ret, uncertain);
       return uncertain ? POWERVR_SUBMIT_UNCERTAIN : POWERVR_SUBMIT_REJECTED;
@@ -1763,6 +1789,133 @@ powervr_batch_pbe(struct powervr_batch *batch,
 
    *pixel_width = MAX2(fb->color_dwords, 2);
    return powervr_batch_setup_eot(batch, states, emit, &frag->eot_pds_data_offset);
+}
+
+static uint32_t
+tbpass_assign_id(uint32_t *slot, uint32_t *next)
+{
+   uint32_t id = p_atomic_read(slot);
+   if (id)
+      return id;
+   uint32_t last = p_atomic_read(next);
+   while (last != UINT32_MAX) {
+      const uint32_t fresh = last + 1;
+      const uint32_t old = p_atomic_cmpxchg(next, last, fresh);
+      if (old == last) {
+         id = p_atomic_cmpxchg(slot, 0, fresh);
+         return id ? id : fresh;
+      }
+      last = old;
+   }
+   return 0;
+}
+
+void
+powervr_tb_note_fs(struct powervr_batch *batch, unsigned role,
+                   const uint8_t id[BLAKE3_OUT_LEN], uint32_t bytes,
+                   uint32_t entry)
+{
+   struct powervr_batch_diag *diag = &batch->diag;
+
+   if (!diag->enabled || diag->bad)
+      return;
+   if (!id || !bytes) {
+      diag->bad = true;
+      return;
+   }
+
+   util_dynarray_foreach (&diag->bins, struct powervr_tb_bin, bin) {
+      if (bin->role == role && bin->bytes == bytes && bin->entry == entry &&
+          !memcmp(bin->id, id, BLAKE3_OUT_LEN)) {
+         if (!powervr_tb_inc32(&bin->draws))
+            diag->bad = true;
+         return;
+      }
+   }
+   struct powervr_tb_bin *bin = NULL;
+   if (util_dynarray_num_elements(&diag->bins, struct powervr_tb_bin) < 128)
+      bin = util_dynarray_grow_zero(&diag->bins, struct powervr_tb_bin, 1);
+   if (!bin) {
+      diag->bad = true;
+      return;
+   }
+   bin->role = role;
+   bin->bytes = bytes;
+   bin->entry = entry;
+   memcpy(bin->id, id, BLAKE3_OUT_LEN);
+   bin->draws = 1;
+}
+
+void
+powervr_tb_invalidate(struct powervr_context *ctx)
+{
+   if (!ctx->diag_enabled)
+      return;
+   mesa_loge("tbpass v=2 kind=error pid=%d ctx=%u",
+             (int)getpid(), p_atomic_read(&ctx->diag_id));
+}
+
+void
+powervr_tb_end_frame(struct powervr_context *ctx)
+{
+   if (!ctx->diag_enabled)
+      return;
+
+   const uint32_t ctx_id = tbpass_assign_id(&ctx->diag_id,
+                                            &tbpass_next_ctx_id);
+   const uint64_t frame = ctx->diag_frame ? ctx->diag_frame : 1;
+   if (!ctx_id || frame == UINT64_MAX) {
+      powervr_tb_invalidate(ctx);
+      return;
+   }
+   mesa_logi("tbpass v=2 kind=end pid=%d ctx=%u frame=%" PRIu64
+             " last=%" PRIu64 " ns=%" PRIu64,
+             (int)getpid(), ctx_id, frame, ctx->diag_seq, os_time_get_nano());
+   ctx->diag_frame = frame + 1;
+}
+
+void
+powervr_tb_log_job(struct powervr_batch *batch)
+{
+   if (!batch->diag.enabled)
+      return;
+
+   struct powervr_context *ctx = batch->ctx;
+   struct powervr_framebuffer_state *fb = batch->fb;
+   struct powervr_batch_diag *diag = &batch->diag;
+   const uint32_t ctx_id = tbpass_assign_id(&ctx->diag_id, &tbpass_next_ctx_id);
+   const uint32_t ds_id = tbpass_assign_id(&batch->rt->diag_id,
+                                           &tbpass_next_dataset_id);
+   const uint64_t frame = ctx->diag_frame ? ctx->diag_frame : 1;
+   const bool seq_ok = ctx->diag_seq < UINT64_MAX;
+   ctx->diag_seq += seq_ok;
+   if (!ctx_id || !ds_id || !seq_ok || frame == UINT64_MAX)
+      diag->bad = true;
+   const uint64_t seq = ctx->diag_seq;
+   const int pid = (int)getpid();
+   const unsigned bins = util_dynarray_num_elements(&diag->bins,
+                                                    struct powervr_tb_bin);
+
+   mesa_logi("tbpass v=2 kind=job pid=%d ctx=%u seq=%" PRIu64
+             " frame=%" PRIu64 " ns=%" PRIu64 " ds=%u slot=%u"
+             " extent=%ux%u samples=%u present=0x%x bg_clear=%u pred=%u"
+             " app=%u internal=%u clears=%u nofs=%u empty=%u bins=%u bad=%u",
+             pid, ctx_id, seq, frame, os_time_get_nano(), ds_id,
+             batch->rt_data_index, fb->base.width, fb->base.height,
+             MAX2(fb->base.samples, 1), fb->color_mask, batch->has_clear,
+             batch->was_predicated, diag->app_draws, diag->internal_draws,
+             diag->clear_draws, diag->nofs_draws, diag->empty_draws, bins,
+             diag->bad);
+
+   util_dynarray_foreach (&diag->bins, struct powervr_tb_bin, bin) {
+      char hex[BLAKE3_HEX_LEN];
+      _mesa_blake3_format(hex, bin->id);
+      const char *role = bin->role == POWERVR_TB_APP ? "app" :
+                         bin->role == POWERVR_TB_INTERNAL ? "internal" : "clear";
+      mesa_logi("tbpass v=2 kind=fs pid=%d ctx=%u seq=%" PRIu64
+                " role=%s id=%s:%u:%u draws=%u",
+                pid, ctx_id, seq, role, hex, bin->bytes, bin->entry, bin->draws);
+   }
 }
 
 bool
@@ -2088,6 +2241,8 @@ powervr_batch_submit(struct powervr_batch *batch)
    if (powervr_submit_batch(ctx, batch, &payload) !=
        POWERVR_SUBMIT_ACCEPTED)
       return false;
+
+   powervr_tb_log_job(batch);
 
    batch->rt->rt_data_index = (batch->rt_data_index + 1) % 2;
 

@@ -47,6 +47,7 @@ struct powervr_dataset {
     * fragment job.
     */
    uint32_t rt_data_index;
+   uint32_t diag_id;
 };
 
 struct powervr_attachment {

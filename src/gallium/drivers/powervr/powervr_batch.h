@@ -14,6 +14,7 @@
 #include "compiler/shader_enums.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
+#include "util/mesa-blake3.h"
 
 #include "pvr_types.h"
 #include "winsys/pvr_drm.h"
@@ -124,9 +125,32 @@ struct powervr_private_memory {
    uint32_t stride;
 };
 
+enum powervr_tb_role {
+   POWERVR_TB_APP,
+   POWERVR_TB_INTERNAL,
+   POWERVR_TB_CLEAR,
+};
+
+struct powervr_tb_bin {
+   uint8_t role;
+   uint32_t bytes;
+   uint32_t entry;
+   blake3_hash id;
+   uint32_t draws;
+};
+
+struct powervr_batch_diag {
+   bool enabled;
+   bool bad;
+   uint32_t internal_draws, app_draws;
+   uint32_t clear_draws, nofs_draws, empty_draws;
+   struct util_dynarray bins;
+};
+
 struct powervr_batch {
    struct powervr_prepared_draw prepared;
    struct powervr_context *ctx;
+   struct powervr_batch_diag diag;
 
    struct powervr_framebuffer_state *fb;
    struct powervr_dataset *rt;
@@ -209,6 +233,23 @@ struct powervr_batch {
    uint32_t vis_slot;
    struct powervr_query *vis_query;
 };
+
+bool powervr_tb_diag_enabled(void);
+void powervr_tb_note_fs(struct powervr_batch *batch, unsigned role,
+                        const uint8_t id[BLAKE3_OUT_LEN], uint32_t bytes,
+                        uint32_t entry);
+void powervr_tb_log_job(struct powervr_batch *batch);
+void powervr_tb_end_frame(struct powervr_context *ctx);
+void powervr_tb_invalidate(struct powervr_context *ctx);
+
+static inline bool
+powervr_tb_inc32(uint32_t *value)
+{
+   if (*value == UINT32_MAX)
+      return false;
+   (*value)++;
+   return true;
+}
 
 static inline void
 powervr_batch_cancel_discard(struct powervr_batch *batch)

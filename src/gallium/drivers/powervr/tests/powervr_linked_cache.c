@@ -125,6 +125,13 @@ __wrap_powervr_install_artifact(struct powervr_screen *s,
    if (!v)
       return NULL;
    installs++;
+   if (a->code[1]) {
+      blake3_hash id;
+      _mesa_blake3_compute(a->code[1], a->bytes[1], id);
+      CHECK(v->fs_bytes && v->fs_bytes == a->bytes[1] &&
+            v->fs_entry == a->data[1].common.entry_offset &&
+            !memcmp(v->fs_id, id, BLAKE3_OUT_LEN));
+   }
    struct powervr_pool_alloc *uploads[] = { &v->vs_usc, &v->fs_usc, &v->cs_usc };
    for (unsigned i = 0; i < 3; i++) {
       if (!a->bytes[i])
@@ -330,6 +337,7 @@ check_instance_id(struct powervr_screen *s)
 
 int main(int argc, char **argv)
 {
+   setenv("PVR_TB_DIAG", "1", 1);
    const char *mode = argc > 1 ? argv[1] : "off";
    const bool scratch = !strncmp(mode, "scratch", 7);
    const bool disabled = !strcmp(mode, "scratch") || !strcmp(mode, "off");

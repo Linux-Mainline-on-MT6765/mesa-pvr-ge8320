@@ -18,6 +18,8 @@
 
 #include "powervr_pool.h"
 
+#include "util/mesa-blake3.h"
+
 struct powervr_context;
 struct powervr_screen;
 
@@ -122,6 +124,9 @@ struct powervr_variant {
    uint32_t vs_entry;
    uint32_t fs_entry;
    uint32_t cs_entry;
+
+   blake3_hash fs_id;
+   uint32_t fs_bytes;
 };
 
 bool powervr_cb0_key_changed(const struct pipe_constant_buffer *a,

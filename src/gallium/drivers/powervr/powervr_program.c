@@ -24,6 +24,7 @@
 #include "hwdef/rogue_hw_defs.h"
 #include "hwdef/rogue_hw_utils.h"
 
+#include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_disk_cache.h"
 #include "powervr_format.h"
@@ -969,6 +970,10 @@ powervr_install_artifact(struct powervr_screen *screen,
          return NULL;
       }
       *entry[i] = a->data[i].common.entry_offset;
+   }
+   if (a->code[1] && a->bytes[1] && powervr_tb_diag_enabled()) {
+      _mesa_blake3_compute(a->code[1], a->bytes[1], v->fs_id);
+      v->fs_bytes = a->bytes[1];
    }
    v->vs_data = a->data[0];
    v->fs_data = a->data[1];

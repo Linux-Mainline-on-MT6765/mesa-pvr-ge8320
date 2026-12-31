@@ -17,6 +17,7 @@
 #include "util/bitscan.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 #include "util/shader_stats.h"
 #include "util/u_hexdump.h"
 
@@ -1293,6 +1294,16 @@ void pco_print_shader_stats(pco_shader *shader, FILE *fp)
    };
 
    _pco_print_shader_info(&state, shader);
+
+   if (shader->stage == MESA_SHADER_FRAGMENT) {
+      const unsigned bytes = pco_shader_binary_size(shader);
+      char hex[BLAKE3_HEX_LEN];
+      blake3_hash id;
+      _mesa_blake3_compute(pco_shader_binary_data(shader), bytes, id);
+      _mesa_blake3_format(hex, id);
+      fprintf(fp, "tbfs v=1 id=%s:%u:%u\n", hex, bytes,
+              shader->data.common.entry_offset);
+   }
 
    struct pvr_stats stats = pco_get_pvr_stats(shader);
    pvr_stats_fprintf(fp,

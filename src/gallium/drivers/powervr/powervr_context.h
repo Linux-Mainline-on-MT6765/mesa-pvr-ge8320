@@ -160,6 +160,11 @@ struct powervr_context {
    bool internal_draw;
    uint32_t draw_dirty;
 
+   bool diag_enabled;
+   uint32_t diag_id;
+   uint64_t diag_seq;
+   uint64_t diag_frame;
+
    /* A synchronization or publication step failed irrecoverably. Latched
     * until context destruction so later work is not reported as successful.
     */

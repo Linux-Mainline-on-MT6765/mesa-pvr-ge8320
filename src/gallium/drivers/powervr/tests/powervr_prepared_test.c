@@ -17,6 +17,7 @@
 #include "drm-uapi/dma-buf.h"
 #include "frontend/winsys_handle.h"
 #include "renderonly/renderonly.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "common/pvr_device_info.h"
@@ -31,6 +32,7 @@
 #include "pdsc/programs/pdsc_vertex.h"
 #include "pds/pvr_pds.h"
 #include "powervr_batch.h"
+#include "powervr_clear.h"
 #include "powervr_context.h"
 #include "powervr_draw.h"
 #include "powervr_fence.h"
@@ -54,6 +56,36 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); abort(); } } while (0)
 #define WRAP(name) extern __typeof__(name) __wrap_##name
+
+#define DIAG_BINS(b) ((const struct powervr_tb_bin *)(b).diag.bins.data)
+#define DIAG_NBINS(b) ((b).diag.bins.size / sizeof(struct powervr_tb_bin))
+static unsigned invalid_logs;
+extern void __real_mesa_log(enum mesa_log_level level, const char *tag,
+                            const char *format, ...);
+void __wrap_mesa_log(enum mesa_log_level level, const char *tag,
+                     const char *format, ...);
+void __wrap_mesa_log(enum mesa_log_level level, const char *tag,
+                     const char *format, ...)
+{
+   char buf[1024];
+   va_list ap;
+   va_start(ap, format);
+   vsnprintf(buf, sizeof(buf), format, ap);
+   va_end(ap);
+   if (strstr(buf, "tbpass v=2 kind=error"))
+      invalid_logs++;
+   __real_mesa_log(level, tag, "%s", buf);
+}
+static unsigned
+diag_draws(const struct powervr_batch *batch, unsigned role,
+           const uint8_t id[BLAKE3_OUT_LEN])
+{
+   const struct powervr_tb_bin *b = DIAG_BINS(*batch);
+   for (unsigned i = 0; i < DIAG_NBINS(*batch); i++)
+      if (b[i].role == role && !memcmp(b[i].id, id, BLAKE3_OUT_LEN))
+         return b[i].draws;
+   return 0;
+}
 
 static struct pvr_device_info dev;
 static struct powervr_variant shader;
@@ -582,10 +614,14 @@ test_sync_regression(struct powervr_screen *screen, const char *which)
    } else if (!strcmp(which, "submit-reject")) {
       expect_wait = true;
       mock_submit_ret = -ENOMEM;
+      ctx.diag_enabled = true;
       unsigned prev_handles = live_handles;
+      const unsigned logs = invalid_logs;
       CHECK(powervr_submit_batch(&ctx, batch, &payload) == POWERVR_SUBMIT_REJECTED);
+      CHECK(invalid_logs == logs + 1 && !ctx.diag_seq && !ctx.diag_id);
       CHECK(imported_handle && submits == 1 && live_handles == prev_handles);
       CHECK(!imports && !fence_exports && !ctx.unproven && !batch->access_tracked);
+      ctx.diag_enabled = false;
    } else {
       CHECK(false);
    }
@@ -647,9 +683,13 @@ test_submit_ownership(struct powervr_screen *screen)
    powervr_batch_refs_init(recording);
    ctx.recording = recording;
    mock_submit_ok = false;
+   ctx.diag_enabled = true;
+   const unsigned logs = invalid_logs;
    unsigned destroys = batch_destroys;
    CHECK(!powervr_context_flush_recording(&ctx));
-   CHECK(batch_destroys == destroys + 1);
+   CHECK(batch_destroys == destroys + 1 && invalid_logs == logs + 1 &&
+         !ctx.diag_seq && !ctx.diag_id);
+   ctx.diag_enabled = false;
 
    /* A quarantined batch is retained, not destroyed by the caller. */
    recording = CALLOC_STRUCT(powervr_batch);
@@ -930,9 +970,11 @@ test_late_clear(struct powervr_context *ctx, struct powervr_batch *batch)
          uploads == before_uploads && batch->prepared.ppp.addr == before_ppp);
    const unsigned vertex_offset = align(cursor, 4);
 
+   const unsigned nofs = batch->diag.nofs_draws;
    ctx->base.clear(&ctx->base, PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL,
                    0, 0x7f, &b, NULL, 0.5, 0x3c);
    CHECK(ctx->recording == batch && batch->vdm.size > start);
+   CHECK(batch->diag.nofs_draws == nofs + 1);
    CHECK(batch->scissor_rows.size == rows && ctx->draw_dirty == POWERVR_DIRTY_ALL);
    const float vertices[4][3] = {
       {16, 32, 0.5}, {16, 48, 0.5}, {24, 32, 0.5}, {24, 48, 0.5},
@@ -1008,6 +1050,37 @@ test_color_resume(struct powervr_screen *screen)
    mock_submit_uncertain = false;
    list_inithead(&ctx.submitted);
 
+   /* A scissored color clear is an FS clear, distinct from depth clears. */
+   fb.base.cbufs[1].texture = &res[0].base;
+   fb.att[1] = (struct powervr_attachment){
+      .format = res[0].base.format, .addr = res[0].dev_addr,
+      .pitch = 256, .width = 64, .height = 64,
+      .phys_width = 64, .phys_height = 64, .twiddled = true,
+   };
+   powervr_fb_add_color_slot(&fb, 1, &dev);
+   fb.nr_present = 1;
+   {
+      struct powervr_batch cb = { .ctx = &ctx, .fb = &fb, .rt = &rt,
+                                  .vis_slot = UINT32_MAX };
+      cb.diag.enabled = true;
+      ctx.fb = &fb;
+      ctx.recording = &cb;
+      powervr_draw_init(&ctx.base);
+      powervr_batch_refs_init(&cb);
+      const union pipe_color_union color = { .f = { 0.25, 0.5, 0.75, 1 } };
+      const struct pipe_scissor_state sc = { .maxx = 32, .maxy = 32 };
+      ctx.base.clear(&ctx.base, PIPE_CLEAR_COLOR1, 0xf, 0, &sc, &color, 0, 0);
+      CHECK(cb.diag.clear_draws == 1 && DIAG_NBINS(cb) == 1 &&
+            DIAG_BINS(cb)[0].role == POWERVR_TB_CLEAR);
+      CHECK(DIAG_BINS(cb)[0].bytes > 0 && DIAG_BINS(cb)[0].entry == 0);
+      CHECK(!cb.diag.bad);
+      ctx.recording = NULL;
+      util_dynarray_fini(&cb.vdm);
+      util_dynarray_fini(&cb.diag.bins);
+      powervr_batch_refs_fini(&cb);
+      powervr_clear_cache_fini(&ctx.clear_cache);
+   }
+
    /* Sparse singleton clear, clear + draws, mixed-load MRT, then the same
     * MRT with the first output dropped from the final store only.
     */
@@ -1025,6 +1098,7 @@ test_color_resume(struct powervr_screen *screen)
       }
       struct powervr_batch batch = { .ctx = &ctx, .fb = &fb, .rt = &rt,
                                      .vis_slot = UINT32_MAX };
+      batch.diag.enabled = true;
       powervr_batch_refs_init(&batch);
       const union pipe_color_union color = { .f = { 0.25, 0.5, 0.75, 1 } };
       if (c >= 2) {
@@ -1043,6 +1117,7 @@ test_color_resume(struct powervr_screen *screen)
       memset(arena + cursor, 0, sizeof(arena) - cursor);
       extern bool __real_powervr_batch_submit(struct powervr_batch *);
       CHECK(!__real_powervr_batch_submit(&batch) && !captured_color);
+      CHECK(!ctx.diag_seq && !ctx.diag_id && !rt.diag_id);
       CHECK(mock_distinct_final == (c == 3));
       /* Independent KMD layout: PBE at 56, normal/PR tags at 256/280. */
       CHECK((memcmp(frag[0] + 256, frag[0] + 280, 24) != 0) == batch.has_draws);
@@ -1792,6 +1867,7 @@ int main(void)
       .rt = &rt, .base = { .width = 64, .height = 64 },
    };
    struct powervr_batch batch = { .ctx = &ctx, .fb = &fb, .vis_slot = UINT32_MAX };
+   batch.diag.enabled = true;
    struct powervr_resource res = { .dev_addr = PVR_DEV_ADDR(0x12fffffff0ull) };
    res.bo = (void *)&res;
    pipe_reference_init(&res.base.reference, 1);
@@ -1840,13 +1916,17 @@ int main(void)
    shader.vs_data.vs.vtxouts = 4;
    shader.fs_data.fs.uses.z = true;
    shader.fs_data.common.coeffs = 4;
+   shader.fs_bytes = 4;
+   shader.fs_entry = 8;
+   memset(shader.fs_id, 0x11, sizeof(shader.fs_id));
    cursor = 64;
    powervr_draw_init(&ctx.base);
    powervr_state_init(&ctx.base);
    powervr_batch_refs_init(&batch);
    ctx.base.set_vertex_buffers(&ctx.base, 1, &vb);
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
-   CHECK(batch.has_raster);
+   CHECK(batch.has_raster && batch.diag.app_draws == 1);
+   CHECK(DIAG_NBINS(batch) == 1 && diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 1);
    const unsigned packet = batch.vdm.size;
    const unsigned cold = uploads;
    const struct powervr_prepared_draw *p = &batch.prepared;
@@ -1856,14 +1936,24 @@ int main(void)
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 100);
    CHECK(!batch.rt_discard_mask && !batch.discard_zs);
    CHECK(batch.vdm.size == packet * 101 && probes == 1 && uploads == cold);
+   CHECK(batch.diag.app_draws == 101);
+   CHECK(DIAG_NBINS(batch) == 1 && diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 101);
    for (unsigned i = 1; i <= 100; i++)
       CHECK(!memcmp(batch.vdm.data, (uint8_t *)batch.vdm.data + i * packet, packet));
 
    const struct powervr_prepared_draw old = *p;
+   /* Second binary for the same variant serial is a distinct ID. */
+   blake3_hash first_id;
+   memcpy(first_id, shader.fs_id, sizeof(first_id));
+   memset(shader.fs_id, 0x22, sizeof(shader.fs_id));
    vb.buffer_offset = 64;
    ctx.base.set_vertex_buffers(&ctx.base, 1, &vb);
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(probes == 1 && uploads == cold + 1);
+   CHECK(batch.diag.app_draws == 102);
+   CHECK(DIAG_NBINS(batch) == 2 &&
+         diag_draws(&batch, POWERVR_TB_APP, first_id) == 101 &&
+         diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 1);
    CHECK(p->bases[0].addr == 0x1300000030ull && p->vs.data_offset != old.vs.data_offset);
    CHECK(!memcmp(&p->fs, &old.fs, sizeof(p->fs)) && p->ppp.addr == old.ppp.addr);
    CHECK(batch.vdm.size == packet * 102);
@@ -1877,8 +1967,14 @@ int main(void)
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(batch.vdm.size == packet * 102 && batch.scissor_rows.size == rows);
    CHECK(!p->valid && ctx.draw_dirty == POWERVR_DIRTY_ALL);
+   CHECK(batch.diag.app_draws == 102);
+   CHECK(DIAG_NBINS(batch) == 2 &&
+         diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 1);
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(probes == 2 && !ctx.draw_dirty && batch.scissor_rows.size == rows + 8);
+   CHECK(batch.diag.app_draws == 103);
+   CHECK(DIAG_NBINS(batch) == 2 &&
+         diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 2);
    ctx.base.set_vertex_buffers(&ctx.base, 0, NULL);
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(batch.vdm.size == packet * 103 && !p->valid);
@@ -1894,6 +1990,30 @@ int main(void)
    CHECK(batch.vdm.size > packet * 103 && !batch.has_raster);
    nir.info.writes_memory = false;
    ctx.base.bind_rasterizer_state(&ctx.base, NULL);
+
+   batch.diag.enabled = false;
+   const unsigned diag_draws_before = batch.diag.app_draws;
+   const unsigned diag_bins_before = DIAG_NBINS(batch);
+   const unsigned diag_vdm = batch.vdm.size;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size > diag_vdm && batch.diag.app_draws == diag_draws_before);
+   CHECK(DIAG_NBINS(batch) == diag_bins_before);
+   batch.diag.enabled = true;
+   /* Internal draws get their own role even with the same binary. */
+   ctx.internal_draw = true;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   ctx.internal_draw = false;
+   CHECK(batch.diag.internal_draws == 1);
+   CHECK(DIAG_NBINS(batch) == diag_bins_before + 1 &&
+         diag_draws(&batch, POWERVR_TB_INTERNAL, shader.fs_id) == 1 &&
+         diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 2);
+   /* Near-limit role totals invalidate instead of wrapping. */
+   const unsigned saved_app_draws = batch.diag.app_draws;
+   batch.diag.app_draws = UINT32_MAX;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.diag.bad && batch.diag.app_draws == UINT32_MAX);
+   batch.diag.app_draws = saved_app_draws;
+   batch.diag.bad = false;
 
    /* A temporary wait error can be retried without losing a GL context.
     * An opportunistic poll error must not release the older frame's pins;
@@ -1943,10 +2063,104 @@ int main(void)
    test_late_clear(&ctx, &batch);
    test_xfb_packets(&ctx, &batch, &res);
    test_shader_private(&batch);
+
+   /* Overflow and missing IDs invalidate only the measurement. */
+   {
+      struct powervr_batch b = { .ctx = &ctx, .fb = &fb, .vis_slot = UINT32_MAX };
+      b.diag.enabled = true;
+      for (unsigned i = 0; i < 128; i++) {
+         uint8_t id[BLAKE3_OUT_LEN];
+         memset(id, 0, sizeof(id));
+         id[0] = i;
+         powervr_tb_note_fs(&b, POWERVR_TB_APP, id, 8, 0);
+      }
+      CHECK(DIAG_NBINS(b) == 128 && !b.diag.bad);
+      uint8_t id[BLAKE3_OUT_LEN];
+      memset(id, 0xff, sizeof(id));
+      powervr_tb_note_fs(&b, POWERVR_TB_APP, id, 8, 0);
+      CHECK(DIAG_NBINS(b) == 128 && b.diag.bad);
+      util_dynarray_fini(&b.diag.bins);
+      struct powervr_batch full = { .ctx = &ctx, .fb = &fb };
+      full.diag.enabled = true;
+      uint8_t single[BLAKE3_OUT_LEN] = { 0 };
+      powervr_tb_note_fs(&full, POWERVR_TB_APP, single, 8, 0);
+      util_dynarray_element(&full.diag.bins, struct powervr_tb_bin, 0)->draws = UINT32_MAX;
+      powervr_tb_note_fs(&full, POWERVR_TB_APP, single, 8, 0);
+      CHECK(full.diag.bad && DIAG_NBINS(full) == 1 &&
+            DIAG_BINS(full)[0].draws == UINT32_MAX);
+      util_dynarray_fini(&full.diag.bins);
+      struct powervr_batch missing = { .ctx = &ctx, .fb = &fb };
+      missing.diag.enabled = true;
+      powervr_tb_note_fs(&missing, POWERVR_TB_APP, NULL, 8, 0);
+      CHECK(missing.diag.bad);
+   }
+
+   /* Only END_OF_FRAME marks a frame; ordinary flush does not. */
+   {
+      struct powervr_batch *saved = ctx.recording;
+      ctx.recording = NULL;
+      ctx.diag_enabled = true;
+      ctx.diag_frame = 1;
+      ctx.diag_seq = 7;
+      ctx.diag_id = 0;
+      CHECK(powervr_context_flush(&ctx, NULL, 0));
+      CHECK(ctx.diag_frame == 1 && ctx.diag_seq == 7);
+      CHECK(powervr_context_flush(&ctx, NULL, PIPE_FLUSH_END_OF_FRAME));
+      CHECK(ctx.diag_frame == 2 && ctx.diag_id != 0 && ctx.diag_seq == 7);
+      CHECK(powervr_context_flush(&ctx, NULL, PIPE_FLUSH_END_OF_FRAME));
+      CHECK(ctx.diag_frame == 3);
+      ctx.recording = saved;
+   }
+
+   /* Near-limit IDs, sequence and frame invalidate instead of wrapping. */
+   {
+      extern uint32_t tbpass_next_ctx_id, tbpass_next_dataset_id;
+      const uint32_t saved_ctx_next = tbpass_next_ctx_id;
+      const uint32_t saved_ds_next = tbpass_next_dataset_id;
+      struct powervr_framebuffer_state wfb = { .base = { .width = 64, .height = 64 } };
+      struct powervr_context wctx = { .diag_enabled = true, .diag_frame = 1 };
+      struct powervr_dataset wrt = { 0 };
+      struct powervr_batch wb = { .ctx = &wctx, .fb = &wfb, .rt = &wrt,
+                                  .vis_slot = UINT32_MAX };
+      wb.diag.enabled = true;
+      tbpass_next_ctx_id = UINT32_MAX - 1;
+      tbpass_next_dataset_id = UINT32_MAX - 1;
+      powervr_tb_log_job(&wb);
+      CHECK(wctx.diag_id == UINT32_MAX && wrt.diag_id == UINT32_MAX &&
+            !wb.diag.bad && wctx.diag_seq == 1);
+      struct powervr_dataset wrt2 = { 0 };
+      wb.rt = &wrt2;
+      powervr_tb_log_job(&wb);
+      CHECK(wb.diag.bad && !wrt2.diag_id && wctx.diag_seq == 2);
+      struct powervr_context wctx2 = { .diag_enabled = true, .diag_frame = 1 };
+      struct powervr_batch wb2 = { .ctx = &wctx2, .fb = &wfb, .rt = &wrt,
+                                   .vis_slot = UINT32_MAX };
+      wb2.diag.enabled = true;
+      tbpass_next_ctx_id = UINT32_MAX;
+      powervr_tb_log_job(&wb2);
+      CHECK(wb2.diag.bad && !wctx2.diag_id && wctx2.diag_seq == 1);
+      struct powervr_context sctx = { .diag_enabled = true, .diag_frame = 1,
+                                      .diag_seq = UINT64_MAX };
+      struct powervr_batch sb = { .ctx = &sctx, .fb = &wfb, .rt = &wrt,
+                                  .vis_slot = UINT32_MAX };
+      sb.diag.enabled = true;
+      powervr_tb_log_job(&sb);
+      CHECK(sb.diag.bad && sctx.diag_seq == UINT64_MAX);
+      struct powervr_context fctx = { .diag_enabled = true,
+                                      .diag_frame = UINT64_MAX };
+      const unsigned logs = invalid_logs;
+      tbpass_next_ctx_id = 0;
+      powervr_tb_end_frame(&fctx);
+      CHECK(invalid_logs == logs + 1 && fctx.diag_frame == UINT64_MAX &&
+            fctx.diag_id == 1);
+      tbpass_next_ctx_id = saved_ctx_next;
+      tbpass_next_dataset_id = saved_ds_next;
+   }
    powervr_batch_refs_fini(&batch);
    CHECK(!bo_refs && res.base.reference.count == 1 && shader.refcount == 2);
    powervr_variant_unref(&ctx, &shader);
    util_dynarray_fini(&batch.variants);
+   util_dynarray_fini(&batch.diag.bins);
    util_dynarray_fini(&batch.vdm);
    util_dynarray_fini(&batch.scissor_rows);
    powervr_vs_pds_cache_fini(&ctx.vs_pds_cache);

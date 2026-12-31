@@ -47,6 +47,7 @@ powervr_prepared_test = executable(
     '-Wl,--wrap=pvr_drm_fd,--wrap=drmGetCap,--wrap=drmSyncobjCreate',
     '-Wl,--wrap=drmSyncobjDestroy,--wrap=ioctl',
     '-Wl,--wrap=pvr_drm_bo_export,--wrap=drmIoctl,--wrap=drmSyncobjImportSyncFile,--wrap=poll',
+    '-Wl,--wrap=mesa_log',
   ],
 )
 test('powervr_prepared', powervr_prepared_test, suite : ['powervr'])

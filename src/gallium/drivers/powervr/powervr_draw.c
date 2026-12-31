@@ -2034,10 +2034,29 @@ powervr_record_draw(struct powervr_batch *batch,
    batch->was_predicated |= ctx->query.render_cond_query != NULL;
    batch->has_draws = true;
    if (!empty) {
+      if (batch->diag.enabled) {
+         struct powervr_batch_diag *diag = &batch->diag;
+         const unsigned role = ctx->internal_draw ? POWERVR_TB_INTERNAL :
+                                                     POWERVR_TB_APP;
+         if (ctx->internal_draw) {
+            if (!powervr_tb_inc32(&diag->internal_draws))
+               diag->bad = true;
+         } else if (!powervr_tb_inc32(&diag->app_draws)) {
+            diag->bad = true;
+         }
+         if (!variant->fs_bytes)
+            diag->bad = true;
+         else
+            powervr_tb_note_fs(batch, role, variant->fs_id,
+                               variant->fs_bytes, variant->fs_entry);
+      }
       batch->has_raster = true;
       const uint32_t present = batch->fb->color_mask;
       batch->has_color_writes |= present != 0;
       powervr_batch_note_color(batch, variant->fs_rt_mask & present, 0);
+   } else if (batch->diag.enabled) {
+      if (!powervr_tb_inc32(&batch->diag.empty_draws))
+         batch->diag.bad = true;
    }
    if (!cls->reuse)
       powervr_xfb_commit_draw(ctx, &plan);
@@ -2519,7 +2538,8 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          uint32_t color_mask,
                          uint32_t rt_mask,
-                         struct powervr_ppp_params *params)
+                         struct powervr_ppp_params *params,
+                         const struct powervr_clear_shader **shader_out)
 {
    struct powervr_context *ctx = batch->ctx;
    struct powervr_screen *screen = ctx->screen;
@@ -2543,6 +2563,7 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
       };
    }
 
+   *shader_out = NULL;
    if (!rt_count)
       return true;
 
@@ -2552,6 +2573,7 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
        !powervr_batch_upload_usc(batch, shader->code, shader->code_size,
                                  &code_alloc))
       return false;
+   *shader_out = shader;
 
    clear_variant.fs_data = shader->data;
    /* Ordinary variants reserve the FS meta register in setup_fs_data. */
@@ -2703,9 +2725,10 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       },
       .tagwrite_disable = !has_color,
    };
+   const struct powervr_clear_shader *clear_shader = NULL;
    if (has_color &&
        !powervr_clear_prepare_fs(batch, color, color_mask, color_rt_mask,
-                                  &params))
+                                  &params, &clear_shader))
       return false;
 
    /* PPP pointer, VS state without cut index, non-indexed single draw. */
@@ -2750,6 +2773,19 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
 
       batch->has_color_writes = true;
       powervr_batch_note_color(batch, stores, 0);
+   }
+   if (batch->diag.enabled) {
+      if (clear_shader) {
+         blake3_hash id;
+         _mesa_blake3_compute(clear_shader->code, clear_shader->code_size, id);
+         if (!powervr_tb_inc32(&batch->diag.clear_draws))
+            batch->diag.bad = true;
+         powervr_tb_note_fs(batch, POWERVR_TB_CLEAR, id,
+                            clear_shader->code_size,
+                            clear_shader->entry_offset);
+      } else if (!powervr_tb_inc32(&batch->diag.nofs_draws)) {
+         batch->diag.bad = true;
+      }
    }
 
    return true;

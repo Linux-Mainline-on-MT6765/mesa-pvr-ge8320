@@ -168,6 +168,7 @@ powervr_context_flush_recording(struct powervr_context *ctx)
    }
 
    if (!powervr_batch_submit(batch)) {
+      powervr_tb_invalidate(ctx);
       if (ctx->unproven != batch)
          powervr_batch_destroy(batch);
       return false;
@@ -197,6 +198,9 @@ bool powervr_context_flush(struct powervr_context *ctx,
       }
       pscreen->fence_reference(pscreen, fence, ok ? ctx->last_submit : NULL);
    }
+
+   if (ok && (flags & PIPE_FLUSH_END_OF_FRAME))
+      powervr_tb_end_frame(ctx);
 
    return ok;
 }
@@ -303,6 +307,7 @@ powervr_context_quarantine(struct powervr_context *ctx, struct powervr_batch *ba
    p_atomic_set(&ctx->screen->submit_unproven, 1);
    p_atomic_set(&ctx->screen->retain_on_teardown, 1);
    powervr_context_mark_sync_failed(ctx);
+   powervr_tb_invalidate(ctx);
 }
 
 bool
@@ -650,6 +655,8 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->screen = screen;
    list_inithead(&ctx->idle_datasets);
    list_inithead(&ctx->submitted);
+   ctx->diag_enabled = powervr_tb_diag_enabled();
+   ctx->diag_frame = 1;
 
    ctx->sample_mask = ~0u;
    ctx->sample_coverage = 1.0f;
