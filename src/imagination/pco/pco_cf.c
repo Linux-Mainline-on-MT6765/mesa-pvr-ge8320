@@ -21,6 +21,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 pco_ref pco_emc_ref(pco_func *func, pco_builder *b)
 {
@@ -126,9 +127,44 @@ static inline void set_body_exec_cnd(struct list_head *body,
    }
 }
 
-static bool ssa_used_outside_if(pco_func *func, pco_ref ref, pco_if *self_pif)
+struct cf_ssa_uses {
+   const uint8_t *count;
+   size_t num_ssas;
+};
+
+static struct cf_ssa_uses
+count_cf_ssa_uses(pco_func *func, void *mem_ctx)
+{
+   size_t num_ssas = func->next_ssa;
+   /* Keep the walk for trivial functions rather than allocating scratch. */
+   if (num_ssas < 2 || num_ssas > PTRDIFF_MAX || !pco_func_first_if(func))
+      return (struct cf_ssa_uses){ 0 };
+
+   uint8_t *count = rzalloc_size(mem_ctx, num_ssas);
+   if (!count)
+      return (struct cf_ssa_uses){ 0 };
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (src, instr) {
+         if (src->val < num_ssas && count[src->val] < 2)
+            ++count[src->val];
+      }
+   }
+
+   pco_foreach_ssa_if_in_func (pif, func) {
+      if (pif->cond.val < num_ssas && count[pif->cond.val] < 2)
+         ++count[pif->cond.val];
+   }
+
+   return (struct cf_ssa_uses){ .count = count, .num_ssas = num_ssas };
+}
+
+static bool ssa_used_outside_if(pco_func *func, pco_ref ref, pco_if *self_pif,
+                               const struct cf_ssa_uses *uses)
 {
    assert(pco_ref_is_ssa(ref));
+   if (uses->count && ref.val < uses->num_ssas)
+      return uses->count[ref.val] != 1;
 
    pco_foreach_instr_in_func (instr, func) {
       pco_foreach_instr_src (psrc, instr) {
@@ -213,10 +249,11 @@ static bool is_bool_producer_in_prev_block(pco_if *pif, pco_ref ref)
 }
 
 static pco_instr *try_fold_if_cond_to_pcmp(pco_if *pif, pco_func *func,
-                                           bool *invert_cond)
+                                           bool *invert_cond,
+                                           const struct cf_ssa_uses *uses)
 {
    /* First unwrap xnor(bool, 0) (nir_op_inot on a boolean condition). */
-   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif)) {
+   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif, uses)) {
       pco_instr *def = find_cond_def_in_prev_block(pif, pif->cond, false);
       if (def && def->op == PCO_OP_LOGICAL &&
           pco_instr_get_logiop(def) == PCO_LOGIOP_XNOR &&
@@ -233,7 +270,7 @@ static pco_instr *try_fold_if_cond_to_pcmp(pco_if *pif, pco_func *func,
    }
 
    /* Then check if the final condition is a single-use bcmp in prev_block. */
-   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif)) {
+   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif, uses)) {
       pco_instr *def = find_cond_def_in_prev_block(pif, pif->cond, true);
       if (def && def->op == PCO_OP_BCMP &&
           pco_instr_get_exec_cnd(def) == PCO_EXEC_CND_E1_ZX &&
@@ -358,7 +395,8 @@ lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
               .exec_cnd = PCO_EXEC_CND_EX_ZX);
 }
 
-static inline void lower_if(pco_if *pif, pco_func *func)
+static inline void lower_if(pco_if *pif, pco_func *func,
+                            const struct cf_ssa_uses *uses)
 {
    assert(!pco_ref_is_null(pif->cond));
    assert(list_is_empty(&pif->prologue));
@@ -384,7 +422,7 @@ static inline void lower_if(pco_if *pif, pco_func *func)
 
    assert(has_then);
 
-   pco_instr *bcmp_def = try_fold_if_cond_to_pcmp(pif, func, &invert_cond);
+   pco_instr *bcmp_def = try_fold_if_cond_to_pcmp(pif, func, &invert_cond, uses);
 
    if (pif->pred_exec)
       lower_if_pred_exec(pif, func, has_else, invert_cond, bcmp_def);
@@ -519,6 +557,13 @@ static inline bool pco_lower_cf(pco_func *func)
    bool progress = false;
 
    void *mem_ctx = ralloc_context(NULL);
+   /* The walk preserves use counts for original SSA IDs still queryable as
+    * conditions. TSTZ trades a condition use for an instruction use. Unwrapping
+    * a sole-use XNOR trades the boolean operand use for the new condition use.
+    * PCMP keeps the BCMP inputs and only removes a proven sole-use result.
+    * Break/continue lowering introduces fresh IDs, outside this snapshot.
+    */
+   const struct cf_ssa_uses uses = count_cf_ssa_uses(func, mem_ctx);
    unsigned loop_nestings = 0;
    struct util_dynarray loop_nestings_stack;
    struct util_dynarray pif_stack;
@@ -570,7 +615,7 @@ static inline bool pco_lower_cf(pco_func *func)
          if (!pif->pred_exec)
             ++loop_nestings;
 
-         lower_if(pif, func);
+         lower_if(pif, func, &uses);
          progress = true;
 
          break;

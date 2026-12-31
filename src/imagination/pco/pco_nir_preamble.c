@@ -59,7 +59,7 @@ static float rewrite_cost(UNUSED nir_def *def, UNUSED const void *data)
    return 0.0f;
 }
 
-static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
+static bool avoid_intr(const nir_intrinsic_instr *intr)
 {
    switch (intr->intrinsic) {
    /* These just copy from coeff/shared regs anyway, no point copying to shareds. */
@@ -72,13 +72,11 @@ static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
       return true;
 
    default:
-      break;
+      return false;
    }
-
-   return false;
 }
 
-static bool avoid_instr(const nir_instr *instr, const void *data)
+static bool avoid_instr(const nir_instr *instr, UNUSED const void *data)
 {
    switch (instr->type) {
    case nir_instr_type_alu:
@@ -90,13 +88,11 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
       return nir_op_is_vec_or_mov(nir_instr_as_alu(instr)->op);
 
    case nir_instr_type_intrinsic:
-      return avoid_intr(nir_instr_as_intrinsic(instr), data);
+      return avoid_intr(nir_instr_as_intrinsic(instr));
 
    default:
-      break;
+      return false;
    }
-
-   return false;
 }
 
 static bool
@@ -130,13 +126,10 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
       .def_size = def_size,
       .preamble_storage_size = {
          [nir_preamble_class_general] = MAX_PREAMBLE_REGS,
-         [nir_preamble_class_image] = 0u,
-         [nir_preamble_class_sampler] = 0u,
       },
       .instr_cost_cb = instr_cost,
       .rewrite_cost_cb = rewrite_cost,
       .avoid_instr_cb = avoid_instr,
-      .cb_data = data,
    };
 
    unsigned size[nir_preamble_num_classes] = { 0u };

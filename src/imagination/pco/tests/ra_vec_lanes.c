@@ -192,6 +192,60 @@ test_spill_operands(pco_ctx *ctx)
  * their sources and destinations, not just the raw SSA indices (B1).
  */
 static void
+test_comp_uses(pco_ctx *ctx)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+   pco_ref base = pco_ref_new_ssa(func, 32, 4);
+   pco_instr *write_base =
+      pco_mbyp(&b, base, pco_ref_hwreg(0, PCO_REG_CLASS_CONST));
+   pco_ref lane = pco_ref_new_ssa32(func);
+   pco_ref direct = pco_ref_new_ssa32(func);
+   pco_comp(&b, lane, base, pco_ref_val16(1));
+   pco_comp(&b, direct, base, pco_ref_val16(2));
+   /* Exercise empty use lists and exceed the index setup threshold. */
+   for (unsigned i = 0; i < 64; ++i)
+      pco_comp(&b, pco_ref_new_ssa32(func), base, pco_ref_val16(3));
+
+   b = add_block(func);
+   pco_ref member = pco_ref_new_ssa32(func);
+   pco_instr *write_member = pco_fadd(&b, member, lane, lane);
+   pco_ref pieces[] = { pco_ref_new_ssa32(func), member };
+   pco_mbyp(&b, pieces[0], pco_one);
+   pco_ref vec = pco_ref_new_ssa(func, 32, ARRAY_SIZE(pieces));
+   pco_vec(&b, vec, ARRAY_SIZE(pieces), pieces);
+
+   pco_ref pad[4];
+   pco_instr *writes[ARRAY_SIZE(pad)];
+   for (unsigned i = 0; i < ARRAY_SIZE(pad); ++i) {
+      pad[i] = pco_ref_new_ssa32(func);
+      writes[i] = pco_mbyp(&b, pad[i], pco_zero);
+   }
+   pco_ref read = pco_ref_new_ssa32(func);
+   pco_comp(&b, read, vec, pco_ref_val16(1));
+   pco_ref pix = pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT);
+   pco_instr *out = pco_mbyp(&b, pix, read);
+   pco_instr *out_direct = pco_mbyp(&b, pix, direct);
+   for (unsigned i = 0; i < ARRAY_SIZE(pad); ++i)
+      pco_mbyp(&b, pix, pad[i]);
+
+   CHECK(pco_ra(shader) && !shader->ra_failed && !shader->data.common.spilled_temps);
+   CHECK(pco_ref_is_temp(write_base->dest[0]));
+   CHECK(pco_refs_are_equal(write_member->src[0], temp(write_base->dest[0].val + 1), true));
+   CHECK(pco_refs_are_equal(write_member->src[1], write_member->src[0], true));
+   CHECK(pco_refs_are_equal(out_direct->src[0], temp(write_base->dest[0].val + 2), true));
+   CHECK(pco_ref_is_temp(write_member->dest[0]));
+   CHECK(pco_refs_are_equal(out->src[0], write_member->dest[0], true));
+   for (unsigned i = 0; i < ARRAY_SIZE(pad); ++i) {
+      CHECK(!pco_refs_are_equal(writes[i]->dest[0], out->src[0], true));
+      CHECK(!pco_refs_are_equal(writes[i]->dest[0], out_direct->src[0], true));
+   }
+
+   ralloc_free(shader);
+}
+
+static void
 test_rpt_override_interference(pco_ctx *ctx)
 {
    pco_builder b = test_builder(ctx, &nir);
@@ -259,6 +313,8 @@ main(void)
    test_spill_operands(ctx);
    test_case = "repeat override interference (B1)";
    test_rpt_override_interference(ctx);
+   test_case = "component use order";
+   test_comp_uses(ctx);
 
    ralloc_free(ctx);
    return EXIT_SUCCESS;

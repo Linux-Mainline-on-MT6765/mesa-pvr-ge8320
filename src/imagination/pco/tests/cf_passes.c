@@ -166,10 +166,133 @@ test_modifier_use_order(void)
    ralloc_free(shader);
 }
 
+enum cond_case {
+   COND_SOLE,
+   COND_SIBLING,
+   COND_OPERAND,
+   COND_P0,
+   COND_XNOR,
+   COND_XNOR_SHARED,
+   COND_ELSE,
+   COND_NESTED,
+};
+
+static pco_instr *
+add_cond_body(pco_func *func, pco_if *pif, bool else_only)
+{
+   struct list_head *body = else_only ? &pif->else_body : &pif->then_body;
+   pco_block *block = test_block(func, &pif->cf_node, body);
+   block->cf_node.flag = else_only ? PCO_CF_NODE_FLAG_IF_ELSE : PCO_CF_NODE_FLAG_IF_THEN;
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+   return pco_mbyp(&b, pco_ref_new_vreg(func), pco_one);
+}
+
+static void
+check_cond_test(pco_if *pif, bool folded, pco_ref input)
+{
+   CHECK(pco_ref_is_null(pif->cond));
+   pco_block *prologue = pco_cf_node_as_block(pco_cf_node_head(&pif->prologue));
+   unsigned pcmp = 0, tstz = 0, guards = 0;
+   pco_foreach_instr_in_block (instr, prologue) {
+      if (instr->op == PCO_OP_PCMP) {
+         ++pcmp;
+         CHECK(pco_refs_are_equal(instr->dest[0], pco_ref_pred(PCO_PRED_P0), true));
+         CHECK(pco_refs_are_equal(instr->src[0], input, true));
+         CHECK(pco_refs_are_equal(instr->src[1], pco_zero, true));
+         CHECK(pco_instr_get_tst_op_main(instr) == PCO_TST_OP_MAIN_EQUAL);
+      } else if (instr->op == PCO_OP_TSTZ) {
+         ++tstz;
+         CHECK(pco_refs_are_equal(instr->dest[1], pco_ref_pred(PCO_PRED_P0), true));
+         CHECK(pco_refs_are_equal(instr->src[0], input, true));
+      } else if (instr->op == PCO_OP_CNDST &&
+                 pco_instr_get_cnd(instr) != PCO_CND_ALWAYS) {
+         ++guards;
+         CHECK(pco_instr_get_cnd(instr) == PCO_CND_P0_FALSE);
+      }
+   }
+   CHECK(pcmp == folded && tstz == !folded);
+   CHECK(guards == !pif->pred_exec);
+}
+
+static void
+test_lower_if_uses(enum cond_case kind)
+{
+   pco_builder b = test_builder(NULL, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+
+   /* Unlike compare(), this BCMP can be hoisted to an if prologue. */
+   pco_ref input = pco_ref_new_ssa32(func);
+   pco_mbyp(&b, input, pco_one);
+   pco_ref cmp = pco_ref_new_ssa(func, 1, 1);
+   pco_bcmp(&b, cmp, input, pco_zero, .tst_op_main = PCO_TST_OP_MAIN_EQUAL,
+            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   pco_instr *extra = NULL;
+   if (kind == COND_OPERAND || kind == COND_XNOR_SHARED)
+      extra = pco_mov(&b, pco_ref_new_ssa(func, 1, 1), cmp);
+   if (kind == COND_P0) {
+      pco_ref emc = pco_ref_new_vreg(func);
+      pco_cndlt(&b, pco_ref_pred(PCO_PRED_PE), emc, pco_ref_pred(PCO_PRED_P0),
+                emc, pco_ref_imm8(1), .exec_cnd = PCO_EXEC_CND_EX_ZX,
+                .cnd = PCO_CND_ALWAYS);
+   }
+
+   bool wrapped = kind == COND_XNOR || kind == COND_XNOR_SHARED;
+   pco_ref cond = cmp;
+   if (wrapped) {
+      cond = pco_ref_new_ssa(func, 1, 1);
+      pco_logical(&b, cond, pco_ref_null(), cmp, pco_ref_null(), pco_zero,
+                  .logiop = PCO_LOGIOP_XNOR);
+   }
+
+   pco_if *pif = append_if(func, cond);
+   pco_instr *body = add_cond_body(func, pif, kind == COND_ELSE);
+   pco_if *other = NULL;
+   pco_instr *other_body = NULL;
+   if (kind == COND_SIBLING) {
+      add_block(func);
+      other = append_if(func, cmp);
+   } else if (kind == COND_NESTED) {
+      other = pco_if_create(func);
+      other->cond = cmp;
+      other->cf_node.parent = &pif->cf_node;
+      other->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&other->cf_node.link, &pif->then_body);
+      pco_block *tail = test_block(func, &pif->cf_node, &pif->then_body);
+      tail->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+   }
+   if (other)
+      other_body = add_cond_body(func, other, false);
+   add_block(func);
+
+   CHECK(pco_cf(shader));
+   bool folded = kind == COND_SOLE || kind == COND_XNOR || kind == COND_ELSE;
+   CHECK(ssa_defined(func, input) && ssa_defined(func, cmp) == !folded);
+   if (wrapped)
+      CHECK(!ssa_defined(func, cond));
+   if (extra)
+      CHECK(pco_refs_are_equal(extra->src[0], cmp, true));
+
+   CHECK(pif->pred_exec == (kind != COND_NESTED));
+   check_cond_test(pif, folded, folded ? input : cmp);
+   CHECK(pco_instr_get_exec_cnd(body) ==
+         (kind == COND_SOLE || kind == COND_XNOR_SHARED ? PCO_EXEC_CND_E1_Z1 :
+          kind == COND_NESTED ? PCO_EXEC_CND_E1_ZX : PCO_EXEC_CND_E1_Z0));
+   if (other) {
+      CHECK(other->pred_exec);
+      check_cond_test(other, false, cmp);
+      CHECK(pco_instr_get_exec_cnd(other_body) == PCO_EXEC_CND_E1_Z0);
+   }
+
+   ralloc_free(shader);
+}
+
 int
 main(void)
 {
    test_if_uses();
+   for (enum cond_case kind = COND_SOLE; kind <= COND_NESTED; ++kind)
+      test_lower_if_uses(kind);
    test_else_only(true);
    test_else_only(false);
    test_modifier_use_order();

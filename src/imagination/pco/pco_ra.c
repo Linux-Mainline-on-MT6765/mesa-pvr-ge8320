@@ -37,6 +37,57 @@ struct live_range {
    unsigned end;
 };
 
+static void
+add_live_range_interferences(struct ra_graph *graph,
+                             const struct live_range *ranges, unsigned count)
+{
+   enum { BATCH = 32 };
+   struct live_range *bounds = NULL;
+   if (count >= 4 * BATCH)
+      bounds = ralloc_array(graph, struct live_range, 1 + (count - 1) / BATCH);
+
+   if (bounds) {
+      for (unsigned v = 0; v < count; ++v) {
+         struct live_range *bound = &bounds[v / BATCH];
+         if (v % BATCH == 0)
+            *bound = (struct live_range){ .start = ~0U };
+         if (ranges[v].start != ~0U && ranges[v].end != ~0U) {
+            bound->start = MIN2(bound->start, ranges[v].start);
+            bound->end = MAX2(bound->end, ranges[v].end);
+         }
+      }
+   }
+
+   /* Skip disjoint batches without changing edge insertion order. Register
+    * selection and spill scoring visit neighbors in that order. */
+   for (unsigned a = 0; a < count; ++a) {
+      const struct live_range first = ranges[a];
+      if (first.start == ~0U)
+         continue;
+
+      for (unsigned b = a + 1; b < count;) {
+         unsigned end = count;
+         if (bounds) {
+            const struct live_range bound = bounds[b / BATCH];
+            end = b + MIN2(BATCH - b % BATCH, count - b);
+            if (first.start >= bound.end || bound.start >= first.end) {
+               b = end;
+               continue;
+            }
+         }
+
+         for (; b < end; ++b) {
+            const struct live_range second = ranges[b];
+            if (second.end != ~0U && first.start < second.end &&
+                second.start < first.end)
+               ra_add_node_interference(graph, a, b);
+         }
+      }
+   }
+
+   ralloc_free(bounds);
+}
+
 /** Vector override information. */
 struct vec_override {
    pco_ref ref;
@@ -96,6 +147,129 @@ static bool vec_has_repeated_ssas(pco_instr *vec)
    return false;
 }
 
+struct comp_uses {
+   size_t *offsets;
+   pco_instr **instrs;
+};
+
+enum { MIN_INDEXED_COMPS = 48 };
+
+static struct comp_uses
+index_comp_uses(pco_func *func, const struct vec_override *overrides, void *mem_ctx)
+{
+   size_t num_ssas = func->next_ssa;
+   if (num_ssas >= PTRDIFF_MAX / sizeof(size_t))
+      return (struct comp_uses){ 0 };
+
+   BITSET_WORD *eligible =
+      rzalloc_array_size(mem_ctx, sizeof(*eligible), BITSET_WORDS(num_ssas));
+   if (!eligible)
+      return (struct comp_uses){ 0 };
+
+   /* Unlike the coalescing bits, this set excludes repeated VEC inputs and
+    * COMP destinations whose source vector already has a final override.
+    */
+   unsigned num_eligible = 0;
+   size_t *offsets = NULL;
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->dest[0]) &&
+          !get_vec_override(overrides, instr->src[0].val)) {
+         BITSET_SET(eligible, instr->dest[0].val);
+         ++num_eligible;
+      }
+   }
+   if (num_eligible < MIN_INDEXED_COMPS)
+      goto fail;
+
+   offsets = rzalloc_size(mem_ctx, (num_ssas + 1) * sizeof(*offsets));
+   if (!offsets)
+      goto fail;
+
+   size_t count = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (!BITSET_TEST(eligible, psrc->val))
+            continue;
+
+         if (count == PTRDIFF_MAX / sizeof(pco_instr *))
+            goto fail;
+         ++offsets[psrc->val];
+         ++count;
+      }
+   }
+
+   pco_instr **instrs = NULL;
+   if (count) {
+      instrs = ralloc_size(mem_ctx, count * sizeof(*instrs));
+      if (!instrs)
+         goto fail;
+
+      /* Use the prefix ends as cursors. Reverse fill leaves both instructions
+       * in forward order and the cursors at each SSA's start offset.
+       */
+      size_t end = 0;
+      for (size_t s = 0; s < num_ssas; ++s) {
+         end += offsets[s];
+         offsets[s] = end;
+      }
+      offsets[num_ssas] = count;
+
+      pco_foreach_instr_in_func_rev (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (BITSET_TEST(eligible, psrc->val))
+               instrs[--offsets[psrc->val]] = instr;
+         }
+      }
+   }
+
+   ralloc_free(eligible);
+   return (struct comp_uses){ offsets, instrs };
+
+fail:
+   ralloc_free(eligible);
+   ralloc_free(offsets);
+   return (struct comp_uses){ 0 };
+}
+
+static inline void
+pco_extend_live_range_at(pco_ref origin,
+                         pco_instr *instr,
+                         const struct vec_override *overrides,
+                         struct live_range *live_ranges)
+{
+   pco_foreach_instr_dest_ssa (pdest, instr) {
+      const struct vec_override *override =
+         get_vec_override(overrides, pdest->val);
+      if (override) {
+         live_ranges[origin.val].end = MAX2(live_ranges[origin.val].end,
+                                           live_ranges[override->ref.val].end);
+         break;
+      }
+
+      live_ranges[origin.val].end = MAX2(live_ranges[origin.val].end, instr->index);
+   }
+}
+
+static void
+pco_extend_live_range_indexed(pco_ref origin,
+                              unsigned ssa,
+                              pco_instr *current_instr,
+                              const struct vec_override *overrides,
+                              struct live_range *live_ranges,
+                              const struct comp_uses *uses)
+{
+   pco_instr *prev = current_instr;
+   for (size_t i = uses->offsets[ssa]; i < uses->offsets[ssa + 1]; ++i) {
+      pco_instr *instr = uses->instrs[i];
+      /* Multiple operands of one instruction form a single use here. */
+      if (instr == prev || instr->index <= current_instr->index)
+         continue;
+
+      pco_extend_live_range_at(origin, instr, overrides, live_ranges);
+      prev = instr;
+   }
+}
+
 static void pco_extend_live_range(pco_ref origin,
                                   pco_ref current_ref,
                                   pco_instr *current_instr,
@@ -107,21 +281,7 @@ static void pco_extend_live_range(pco_ref origin,
          if (current_ref.val != psrc->val)
             continue;
 
-         pco_foreach_instr_dest_ssa (pdest, instr) {
-            const struct vec_override *override =
-               get_vec_override(overrides, pdest->val);
-
-            if (override) {
-               live_ranges[origin.val].end =
-                  MAX2(live_ranges[origin.val].end,
-                       live_ranges[override->ref.val].end);
-               break;
-            }
-
-            live_ranges[origin.val].end =
-               MAX2(live_ranges[origin.val].end, instr->index);
-         }
-
+         pco_extend_live_range_at(origin, instr, overrides, live_ranges);
          break;
       }
    }
@@ -753,6 +913,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    /* Overrides for vector component uses. */
+   unsigned num_comps = 0;
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_COMP)
          continue;
@@ -765,6 +926,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
 
       BITSET_SET(comps, dest.val);
+      ++num_comps;
 
       assert(pco_ref_is_ssa(src));
       assert(pco_ref_is_ssa(dest));
@@ -962,7 +1124,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   /* Extend lifetimes of non-overriden vecs that have comp instructions. */
+   /* Extend lifetimes of non-overridden vecs that have comp instructions. */
+   struct comp_uses uses = { 0 };
+   /* Keep the walk for small shaders, where scratch setup can cost more. */
+   if (num_comps >= MIN_INDEXED_COMPS)
+      uses = index_comp_uses(func, overrides, ra_regs);
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_COMP)
          continue;
@@ -983,8 +1149,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
       }
 
-      pco_extend_live_range(src_vec, dest, instr, overrides, live_ranges);
+      if (uses.offsets)
+         pco_extend_live_range_indexed(src_vec, dest.val, instr, overrides, live_ranges, &uses);
+      else
+         pco_extend_live_range(src_vec, dest, instr, overrides, live_ranges);
    }
+   ralloc_free(uses.instrs);
+   ralloc_free(uses.offsets);
 
    /* Extend lifetimes of vars in loops. */
    pco_foreach_loop_in_func (loop, func) {
@@ -1030,17 +1201,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       return false;
    }
 
-   /* Build interference graph from overlapping live ranges. */
-   for (unsigned var0 = 0; var0 < num_vars; ++var0) {
-      for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
-         /* If the live ranges overlap, the register nodes interfere. */
-         if ((live_ranges[var0].start != ~0U && live_ranges[var1].end != ~0U) &&
-             !(live_ranges[var0].start >= live_ranges[var1].end ||
-               live_ranges[var1].start >= live_ranges[var0].end)) {
-            ra_add_node_interference(ra_graph, var0, var1);
-         }
-      }
-   }
+   add_live_range_interferences(ra_graph, live_ranges, num_vars);
 
    pco_foreach_instr_in_func_rev (vec, func) {
       if (vec->op != PCO_OP_VEC)

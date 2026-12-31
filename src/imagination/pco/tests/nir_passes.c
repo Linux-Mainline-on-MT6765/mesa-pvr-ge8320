@@ -2,6 +2,7 @@
 
 #include "nir_builder.h"
 #include "pco_test_helpers.h"
+#include "util/shader_stats.h"
 
 static unsigned
 count_nir_ifs(nir_function_impl *impl)
@@ -77,35 +78,42 @@ check_discard_exit_deriv(void)
 {
    pco_fs_data fs = { 0 };
 
-   {
-      test_case = "discard_exit_deriv_in_region";
-      nir_shader *nir = build_discard_exit_deriv_shader(true, false, true, false);
-      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
-      ralloc_free(nir);
-   }
-
-   {
-      test_case = "discard_exit_deriv_after_feedback_region";
-      nir_shader *nir = build_discard_exit_deriv_shader(false, true, true, false);
-      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
-      ralloc_free(nir);
-   }
-
-   {
-      test_case = "discard_exit_deriv_after_feedback_outside";
-      nir_shader *nir = build_discard_exit_deriv_shader(false, true, false, false);
-      CHECK(pco_nir_opt_discard_exit(nir, &fs));
-      nir_validate_shader(nir, "after deriv_after_feedback_outside");
-      ralloc_free(nir);
-   }
-
-   {
-      test_case = "discard_exit_deriv_after_feedback_transitive";
-      nir_shader *nir = build_discard_exit_deriv_shader(false, true, true, true);
-      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
+   static const struct {
+      const char *name;
+      bool inside, after, dependent, transitive, progress;
+   } cases[] = {
+      { "discard_exit_deriv_in_region", true, false, true, false, false },
+      { "discard_exit_deriv_after_feedback_region", false, true, true, false, false },
+      { "discard_exit_deriv_after_feedback_outside", false, true, false, false, true },
+      { "discard_exit_deriv_after_feedback_transitive", false, true, true, true, false },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      test_case = cases[i].name;
+      nir_shader *nir = build_discard_exit_deriv_shader(
+         cases[i].inside, cases[i].after, cases[i].dependent, cases[i].transitive);
+      CHECK(pco_nir_opt_discard_exit(nir, &fs) == cases[i].progress);
+      if (cases[i].progress)
+         nir_validate_shader(nir, test_case);
       ralloc_free(nir);
    }
    test_case = NULL;
+}
+
+static pco_shader *
+compile_discard_exit(pco_ctx *ctx, nir_shader *nir)
+{
+   pco_data data = { 0 };
+   data.fs.uses.demote = true;
+   data.fs.uses.discard = true;
+   data.common.preamble.count = 2;
+
+   CHECK(pco_postprocess_nir(ctx, nir, &data));
+   nir_validate_shader(nir, test_case);
+   pco_shader *shader = pco_trans_nir(ctx, nir, &data, nir);
+   CHECK(shader);
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   return shader;
 }
 
 /* P6: pco_nir_opt_discard_exit positive (>=16 ALU) and negative guards. */
@@ -157,30 +165,21 @@ check_discard_exit(void)
       ralloc_free(nir);
    }
 
-   /* Negative 1: 15 ALU (< DISCARD_EXIT_MIN_ALU). */
-   {
-      test_case = "discard_exit_15_alu";
-      nir_shader *nir = build_discard_exit_shader(15, false, false);
+   static const struct {
+      const char *name;
+      unsigned alu;
+      bool depth, trailing_if;
+   } rejected[] = {
+      { "discard_exit_15_alu", 15, false, false },
+      { "discard_exit_depth_defined", 16, true, false },
+      { "discard_exit_feedback_not_last_block", 16, false, true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(rejected); i++) {
+      test_case = rejected[i].name;
+      nir_shader *nir = build_discard_exit_shader(
+         rejected[i].alu, rejected[i].depth, rejected[i].trailing_if);
       CHECK(!pco_nir_opt_discard_exit(nir, &fs));
-      CHECK(count_nir_ifs(nir_shader_get_entrypoint(nir)) == 0);
-      ralloc_free(nir);
-   }
-
-   /* Negative 2: src[1] (depth feedback) is defined. */
-   {
-      test_case = "discard_exit_depth_defined";
-      nir_shader *nir = build_discard_exit_shader(16, true, false);
-      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
-      CHECK(count_nir_ifs(nir_shader_get_entrypoint(nir)) == 0);
-      ralloc_free(nir);
-   }
-
-   /* Negative 3: isp_feedback_pco is not in the last block. */
-   {
-      test_case = "discard_exit_feedback_not_last_block";
-      nir_shader *nir = build_discard_exit_shader(16, false, true);
-      CHECK(!pco_nir_opt_discard_exit(nir, &fs));
-      CHECK(count_nir_ifs(nir_shader_get_entrypoint(nir)) == 1);
+      CHECK(count_nir_ifs(nir_shader_get_entrypoint(nir)) == rejected[i].trailing_if);
       ralloc_free(nir);
    }
 
@@ -192,18 +191,7 @@ check_discard_exit(void)
       struct pvr_device_info dev;
       pco_ctx *ctx = test_context("ge8320", &dev);
       nir_shader *nir = build_discard_exit_shader(16, false, false);
-      pco_data data = { 0 };
-      data.fs.uses.demote = true;
-      data.fs.uses.discard = true;
-      data.common.preamble.count = 2;
-
-      CHECK(pco_postprocess_nir(ctx, nir, &data));
-      nir_validate_shader(nir, "after discard_exit_e2e postprocess");
-
-      pco_shader *shader = pco_trans_nir(ctx, nir, &data, nir);
-      CHECK(shader);
-      pco_process_ir(ctx, shader);
-      pco_encode_ir(ctx, shader);
+      pco_shader *shader = compile_discard_exit(ctx, nir);
 
       unsigned cndefs = 0, alphafs = 0, pixout_writes = 0;
       pco_foreach_igrp_in_func (igrp, pco_entrypoint(shader)) {
