@@ -394,13 +394,25 @@ powervr_variant_lookup(struct powervr_context *ctx,
       free(blob);
    }
    if (!v) {
-      struct powervr_artifact *a = powervr_compile_artifact(screen, &link);
-      if (!a)
-         goto done;
-      v = powervr_install_artifact(screen, key, a);
-      if (v && stripe)
-         powervr_disk_store(screen, &link, id, a);
-      ralloc_free(a);
+      bool disable_preamble = false;
+      for (unsigned attempt = 0; attempt < 2; attempt++) {
+         struct powervr_artifact *a = NULL;
+         const enum powervr_compile_status status =
+            powervr_compile_artifact(screen, &link, disable_preamble, &a);
+         bool retry = false;
+         if (status == POWERVR_COMPILE_OK) {
+            v = powervr_install_artifact(screen, key, a);
+            if (v && stripe)
+               powervr_disk_store(screen, &link, id, a);
+            retry = !v && !powervr_preamble_supported(a);
+         } else if (status == POWERVR_COMPILE_PREAMBLE_FAILED) {
+            retry = true;
+         }
+         ralloc_free(a);
+         if (!retry)
+            break;
+         disable_preamble = true;
+      }
    }
    if (v && screen->programs) {
       struct powervr_variant *winner = powervr_l1(screen, key, v);

@@ -943,7 +943,33 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    return true;
 }
 
-/* Descriptor DMA program for the vertex stage (UBO0).
+static bool
+powervr_desc_preamble(struct powervr_screen *screen,
+                       const pco_common_data *common,
+                       pvr_dev_addr_t usc,
+                       unsigned buffer,
+                       struct pdsc_descriptor_arguments *args)
+{
+   if (!common->uses.preamble)
+      return true;
+
+   struct pvr_drm_heap *heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_USC_CODE);
+   const uint64_t base = pvr_drm_heap_base_addr(heap).addr;
+   const unsigned offset = common->preamble_offset;
+   if (buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS || usc.addr > UINT64_MAX - offset)
+      return false;
+
+   const uint64_t addr = usc.addr + offset;
+   if (!addr || addr < base || addr - base >= pvr_drm_heap_size(heap) ||
+       (addr >> 32) != (base >> 32) || (addr & 3))
+      return false;
+
+   args->sec_shader_addr = addr;
+   args->sec_shader_temps = common->preamble_temps;
+   return true;
+}
+
+/* Descriptor DMA and optional preamble kick for the vertex stage.
  *
  * Returns false only on failure. *emitted_out distinguishes "the vertex
  * shader needs no descriptor program", which is a successful no-op, from
@@ -974,7 +1000,7 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
    if (!xfb_active && !has_desc0 && !vs_data->common.desc_sets[2].used &&
        !vs_data->common.desc_sets[1].used &&
        !vs_data->common.desc_sets[3].used &&
-       !vs_data->common.uses.point_sampler &&
+       !vs_data->common.uses.point_sampler && !vs_data->common.uses.preamble &&
        !vs_data->common.scratch_info.count && !vs_data->common.spill_info.count)
       return true;
 
@@ -983,10 +1009,11 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
       return false;
 
    if (!powervr_emit_stage_banks(batch, vs_data, MESA_SHADER_VERTEX,
-                                 variant->key.vs_ubo_inline, &args, &buffer))
+                                 variant->key.vs_ubo_inline, &args, &buffer) ||
+       !powervr_desc_preamble(batch->ctx->screen, &vs_data->common,
+                              variant->vs_usc.dev_addr, buffer, &args))
       return false;
 
-   args.sec_shader_addr = 0;
    pdsc_patch_descriptor(p, &args, descriptor.map);
 
    shared_regs = vs_data->common.shareds;
@@ -1282,7 +1309,9 @@ powervr_emit_fs_descriptors(struct powervr_batch *batch,
           !powervr_upload_desc_data(batch, face, &ff_op, 1, &args, &buffer))
          return false;
 
-      args.sec_shader_addr = 0;
+      if (!powervr_desc_preamble(screen, &fs_data->common, variant->fs_usc.dev_addr,
+                                 buffer, &args))
+         return false;
       pdsc_patch_descriptor(p, &args, descriptor.map);
       desc_temps = pdsc_program_temps_used(p);
    }

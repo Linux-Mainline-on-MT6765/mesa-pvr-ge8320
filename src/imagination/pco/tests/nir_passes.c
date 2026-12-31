@@ -498,6 +498,96 @@ check_draw_parameters_stay_in_main(void)
 }
 
 static void
+check_gallium_preamble_cost(void)
+{
+   test_case = "gallium_preamble_cost";
+   for (unsigned i = 0; i < 3; i++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      pco_nir_options(),
+                                                      "preamble_cost");
+      pco_binding_data binding = { .is_inline_ubo = i != 2 };
+      pco_data data = { 0 };
+      data.common.desc_sets[0].bindings = &binding;
+      data.common.desc_sets[0].binding_count = 1;
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *ubo = nir_load_ubo(&b, 1, 32, nir_imm_ivec2(&b, 0, 0), zero,
+                                  .align_mul = 4, .range = 4);
+      nir_def *value = i == 1 ? nir_imul_imm(&b, ubo, 7) : ubo;
+      nir_frag_store_pco(&b, value, .base = 0);
+
+      /* Don't schedule a kick just to copy a shared register. Arithmetic
+       * using that register and real memory loads are still eligible.
+       */
+      CHECK(pco_nir_opt_gallium_preamble(b.shader, &data) == (i != 0));
+      CHECK(data.common.uses.preamble == (i != 0));
+      ralloc_free(b.shader);
+   }
+   test_case = NULL;
+}
+
+static void
+check_gallium_vertex_preamble_bounds(bool inline_cb0)
+{
+   test_case = inline_cb0 ? "gallium_vertex_inline_preamble_bounds" :
+                            "gallium_vertex_explicit_preamble_bounds";
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                   pco_nir_options(),
+                                                   "preamble_ubo_bounds");
+   pco_binding_data bindings[2] = {
+      { .is_inline_ubo = inline_cb0, .ubo_range_checked = !inline_cb0 },
+      { 0 },
+   };
+   pco_data data = { 0 };
+   data.common.desc_sets[0].bindings = bindings;
+   data.common.desc_sets[0].binding_count = ARRAY_SIZE(bindings);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *cb0_desc = nir_imm_ivec2(&b, 0, 0);
+   nir_def *cb0 = nir_load_ubo(&b, 1, 32, cb0_desc, zero, .align_mul = 4, .range = 4);
+   nir_def *desc = inline_cb0 ? cb0_desc :
+      nir_vec2(&b, nir_imm_int(&b, pco_pack_desc(0, 1)), nir_iand_imm(&b, cb0, 1));
+   nir_def *ubo = nir_load_ubo(&b, 1, 32, desc, nir_ishl_imm(&b, cb0, 2),
+                               .align_mul = 4);
+   nir_def *safe = nir_imul_imm(&b, cb0, 3);
+   nir_store_output(&b, nir_iadd(&b, nir_imul_imm(&b, ubo, 7), safe), zero,
+                    .src_type = nir_type_uint32,
+                    .io_semantics = { .location = VARYING_SLOT_VAR0,
+                                      .num_slots = 1 });
+
+   /* Even as a dependency of uniform arithmetic, an unguarded explicit
+    * read or an indirect inline read belongs in main.
+    */
+   CHECK(pco_nir_opt_gallium_preamble(b.shader, &data));
+   nir_opt_dce(b.shader);
+   nir_function_impl *main = nir_shader_get_entrypoint(b.shader);
+   unsigned pre_loads = 0, unchecked_loads = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+            nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, 0);
+            CHECK(nir_scalar_is_const(s));
+            if (nir_scalar_as_uint(s) == pco_pack_desc(0, 1) ||
+                !nir_src_is_const(intr->src[1])) {
+               CHECK(impl == main);
+               unchecked_loads++;
+            }
+            if (impl == main->preamble->impl)
+               pre_loads++;
+         }
+      }
+   }
+   CHECK(pre_loads == 1 && unchecked_loads == 1);
+   ralloc_free(b.shader);
+   test_case = NULL;
+}
+
+static void
 check_descriptor_vec_stays_const(void)
 {
    test_case = "descriptor_vec_stays_const";
@@ -545,6 +635,9 @@ main(void)
    check_back_prop_bool_preamble(ctx);
    check_pco_divergence();
    check_draw_parameters_stay_in_main();
+   check_gallium_preamble_cost();
+   check_gallium_vertex_preamble_bounds(false);
+   check_gallium_vertex_preamble_bounds(true);
    check_descriptor_vec_stays_const();
 
    ralloc_free(ctx);

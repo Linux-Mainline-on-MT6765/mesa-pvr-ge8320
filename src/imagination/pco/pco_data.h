@@ -208,10 +208,10 @@ typedef struct _pco_binding_data {
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
 
-   /** Whether UBO loads must stay at their checked lane width (Gallium
-    * address-mode CB0, whose descriptor range is not a hardware guard).
+   /** Whether the ABI range-checked each UBO load (Gallium address-mode CB0).
+    * These loads must stay at the checked width.
     */
-   bool no_ubo_vectorize;
+   bool ubo_range_checked;
 
    /* Codegen-only fact: every address record already has its dynamic
     * byte offset folded into the base VA. */

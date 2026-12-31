@@ -1631,6 +1631,72 @@ arena_contains_words(unsigned begin, unsigned end, const uint32_t *words,
 }
 
 static void
+check_secondary(unsigned data_offset, pvr_dev_addr_t usc,
+                const pco_common_data *common)
+{
+   pdsc_program *ref = pdsc_precomp_descriptor_variant(NULL, 0);
+   const uint8_t index = pdsc_get_const_index(ref, 0);
+   const uint32_t *data = (const uint32_t *)(arena + data_offset);
+   const uint64_t packed = data[index] | (uint64_t)data[index + 1] << 32;
+   if (!common->uses.preamble) {
+      CHECK(!packed);
+   } else {
+      const struct pdsc_doutu_src0 expected = {
+         .exe_off = (uint32_t)(usc.addr + common->preamble_offset),
+         .temps = common->preamble_temps,
+         .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+      };
+      CHECK(packed == pdsc_doutu_src0_pack(ref, &expected));
+      struct pdsc_doutu_src0 actual;
+      pdsc_doutu_src0_unpack(ref, &actual, packed);
+      CHECK(actual.exe_off == expected.exe_off);
+      CHECK(actual.temps ==
+            align(common->preamble_temps, PDSC_DOUTU_TEMP_GRANULARITY));
+      CHECK(actual.sample_rate == expected.sample_rate && !actual.dual_phase);
+   }
+   ralloc_free(ref);
+}
+
+static void
+check_fs_secondary(const struct powervr_batch *batch,
+                   const pco_common_data *common)
+{
+   check_secondary(batch->prepared.fs.desc_data, shader.fs_usc.dev_addr, common);
+}
+
+static void
+check_vs_secondary(struct powervr_context *ctx, struct powervr_batch *batch,
+                   const struct pipe_draw_info *info,
+                   const struct pipe_draw_start_count_bias *draw)
+{
+   pco_common_data *common = &shader.vs_data.common;
+   CHECK(!batch->prepared.has_vs_desc && !common->uses.preamble);
+   const unsigned old_shareds = common->shareds;
+
+   /* Even without descriptor DMAs, emit the vertex preamble before fetch. */
+   common->uses.preamble = true;
+   common->shareds = 12;
+   common->preamble_offset = 0x40;
+   common->preamble_temps = 8;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC);
+   for (unsigned i = 0; i < 2; i++) {
+      const unsigned start = batch->vdm.size;
+      ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
+      CHECK(batch->vdm.size > start && batch->prepared.has_vs_desc);
+      const uint32_t *words = (const uint32_t *)((uint8_t *)batch->vdm.data + start);
+      CHECK(!memcmp(words, batch->prepared.vs_desc, sizeof(batch->prepared.vs_desc)));
+      struct ROGUE_VDMCTRL_PDS_STATE1 data;
+      ROGUE_VDMCTRL_PDS_STATE1_unpack(words + 1, &data);
+      check_secondary(data.pds_data_addr.addr, shader.vs_usc.dev_addr, common);
+   }
+   common->uses.preamble = false;
+   common->shareds = old_shareds;
+   common->preamble_offset = 0;
+   common->preamble_temps = 0;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC);
+}
+
+static void
 check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
                       const struct pipe_draw_info *info,
                       const struct pipe_draw_start_count_bias *draw)
@@ -1640,6 +1706,12 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    const unsigned old_shareds = common->shareds;
    const pco_range old_meta = shader.fs_data.fs.meta;
    const bool old_inline = shader.key.fs_ubo_inline;
+   const bool old_preamble = common->uses.preamble;
+   const unsigned old_offset = common->preamble_offset;
+   const unsigned old_temps = common->preamble_temps;
+   common->uses.preamble = true;
+   common->preamble_offset = 0;
+   common->preamble_temps = 12;
    uint32_t user[] = { 0xabcdef01, 0x12345678, 0xabcdef23, 0x23456789 };
    const uint32_t first = user[0];
    pco_binding_data bindings[2] = { { .range.count = ARRAY_SIZE(user) } };
@@ -1665,6 +1737,7 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
    const unsigned first_end = cursor;
    const struct powervr_fs_pds old = batch->prepared.fs;
+   check_fs_secondary(batch, common);
    CHECK(arena_contains_words(begin, first_end, user, sizeof(user)));
 
    /* No intervening bind: snapshot the new payload while retaining the
@@ -1673,6 +1746,7 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    user[0] ^= 0x11111111;
    ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
    const struct powervr_fs_pds *now = &batch->prepared.fs;
+   check_fs_secondary(batch, common);
    CHECK(now->kick_data == old.kick_data && now->coeff_data == old.coeff_data);
    CHECK(now->desc_data != old.desc_data && now->sizeinfo1 == old.sizeinfo1);
    CHECK(arena_contains_words(first_end, cursor, user, sizeof(user)));
@@ -1682,6 +1756,7 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    struct powervr_rasterizer_state rast = { .base.flatshade_first = true };
    ctx->base.bind_rasterizer_state(&ctx->base, &rast);
    ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
+   check_fs_secondary(batch, common);
    CHECK(now->kick_data != old.kick_data && now->coeff_data != old.coeff_data);
    ctx->base.bind_rasterizer_state(&ctx->base, NULL);
    ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_FRAGMENT, 0, NULL);
@@ -1690,6 +1765,14 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    common->shareds = old_shareds;
    shader.fs_data.fs.meta = old_meta;
    shader.key.fs_ubo_inline = old_inline;
+   common->preamble_offset = 0x40;
+   common->preamble_temps = 8;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+   ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
+   check_fs_secondary(batch, common);
+   common->uses.preamble = old_preamble;
+   common->preamble_offset = old_offset;
+   common->preamble_temps = old_temps;
    powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 }
 
@@ -1929,6 +2012,7 @@ int main(void)
    CHECK(DIAG_NBINS(batch) == 1 && diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 1);
    const unsigned packet = batch.vdm.size;
    const unsigned cold = uploads;
+   check_fs_secondary(&batch, &shader.fs_data.common);
    const struct powervr_prepared_draw *p = &batch.prepared;
    CHECK(packet && p->valid == PVR_DRAW_ALL && cold >= 5);
    batch.rt_discard_mask = 1;
@@ -2057,6 +2141,7 @@ int main(void)
    powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
 
    check_fs_static_reuse(&ctx, &batch, &info, draws);
+   check_vs_secondary(&ctx, &batch, &info, draws);
    test_base_instance(&ctx, &batch, &res);
    test_stencil_facing(&ctx, &batch);
    test_point_line_scissor(&ctx, &batch);

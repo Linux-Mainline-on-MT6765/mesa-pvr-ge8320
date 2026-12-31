@@ -727,8 +727,8 @@ powervr_init_bindings(void *storage, pco_data *data, bool inline_ubo)
    }
    pco_binding_data *cb = data->common.desc_sets[0].bindings;
    cb->is_inline_ubo = inline_ubo;
-   /* PCO must not vectorize the guarded scalar address-mode CB0 loads. */
-   cb->no_ubo_vectorize = !inline_ubo;
+   /* powervr_guard_cb0_load checks address-mode CB0 at the load width. */
+   cb->ubo_range_checked = !inline_ubo;
    /* powervr_pack_cb_address_record folds the buffer offset into the VA
     * for address-mode CB0 and every explicit UBO array element. */
    cb[0].ubo_dynamic_offset_is_zero = !inline_ubo;
@@ -815,14 +815,18 @@ powervr_uses_scratch(nir_shader *nir)
    return false;
 }
 
-struct powervr_artifact *
+enum powervr_compile_status
 powervr_compile_artifact(struct powervr_screen *screen,
-                         const struct powervr_link *link)
+                         const struct powervr_link *link,
+                         bool disable_preamble,
+                         struct powervr_artifact **out)
 {
+   *out = NULL;
+   unsigned fail_stage = 3;
    const struct powervr_variant_key *key = link->key;
    struct powervr_artifact *a = rzalloc(NULL, struct powervr_artifact);
    if (!a)
-      return NULL;
+      return POWERVR_COMPILE_FAILED;
    a->storage = ralloc_context(a);
    if (!a->storage)
       goto fail;
@@ -872,15 +876,18 @@ powervr_compile_artifact(struct powervr_screen *screen,
       const struct pco_lower_nir_opts opts = {
          .is_vulkan = false,
          .fs_1x_no_a2c = i == 1 && key->fs_1x_no_a2c,
+         .disable_preamble = disable_preamble,
          .lower_resources = powervr_lower_nir_resources,
          .resource_data = &lower[i],
          .skip_fixup = i == 1 && key->fs_skip_filtered ? powervr_skip_filtered : NULL,
          .fixup_data = link->stages[i],
       };
+      fail_stage = i;
       if (nir[i] && !pco_lower_nir_with_abi(screen->pco, nir[i], &a->data[i], &opts))
          goto fail;
    }
    for (unsigned i = 0; i < 3; i++) {
+      fail_stage = i;
       if (nir[i] && !pco_postprocess_nir(screen->pco, nir[i], &a->data[i]))
          goto fail;
       if (i == 0 && a->data[0].vs.xfb_info)
@@ -899,8 +906,9 @@ powervr_compile_artifact(struct powervr_screen *screen,
    for (unsigned i = 0; i < 3; i++) {
       if (!nir[i])
          continue;
+      fail_stage = i;
       pco_common_data *common = &a->data[i].common;
-      /* The optional PCO preamble is not kicked by the native descriptor ABI. */
+      /* Preambles use the descriptor ABI's separate secondary range. */
       const unsigned limit = common->uses.preamble ? 0 :
          powervr_private_shared_limit(screen, nir[i]->info.stage, common);
       if (common->scratch && !powervr_uses_scratch(nir[i]))
@@ -942,11 +950,51 @@ powervr_compile_artifact(struct powervr_screen *screen,
       }
    }
 
-   return a;
+   *out = a;
+   return POWERVR_COMPILE_OK;
 
-fail:
+fail: {
+   const enum powervr_compile_status status =
+      !disable_preamble && fail_stage < 2 &&
+      a->data[fail_stage].common.uses.preamble
+         ? POWERVR_COMPILE_PREAMBLE_FAILED : POWERVR_COMPILE_FAILED;
    ralloc_free(a);
-   return NULL;
+   return status;
+}
+}
+
+bool
+powervr_preamble_supported(const struct powervr_artifact *a)
+{
+   if (a->data[2].common.uses.preamble)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      const pco_common_data *c = &a->data[i].common;
+      if (!c->uses.preamble)
+         continue;
+
+      const unsigned limit = i ? ROGUE_MAX_PIXEL_SHARED_REGISTERS :
+                                 ROGUE_MAX_VERTEX_SHARED_REGISTERS;
+      const unsigned bytes = a->bytes[i];
+      if (!a->code[i] || c->scratch || c->scratch_info.count ||
+          c->spilled_temps || c->spill_info.count || c->shareds > limit ||
+          !c->preamble.count || c->preamble.start > c->shareds ||
+          c->preamble.count > c->shareds - c->preamble.start ||
+          c->entry_offset >= bytes || c->preamble_offset >= bytes ||
+          c->entry_offset == c->preamble_offset ||
+          ((c->entry_offset | c->preamble_offset) & 3))
+         return false;
+
+      if (i == 1) {
+         const pco_fs_data *f = &a->data[i].fs;
+         const unsigned meta_count = 1 + f->sample_locations.count;
+         if (c->preamble.start < f->meta.start + meta_count &&
+             f->meta.start < c->preamble.start + c->preamble.count)
+            return false;
+      }
+   }
+   return true;
 }
 
 struct powervr_variant *
@@ -954,6 +1002,8 @@ powervr_install_artifact(struct powervr_screen *screen,
                          const struct powervr_variant_key *key,
                          struct powervr_artifact *a)
 {
+   if (!powervr_preamble_supported(a))
+      return NULL;
    struct powervr_variant *v = rzalloc(NULL, struct powervr_variant);
    if (!v)
       return NULL;

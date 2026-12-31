@@ -466,16 +466,16 @@ static inline bool is_inline_ubo(unsigned desc_set,
    return binding_data->is_inline_ubo;
 }
 
-static inline bool no_ubo_vectorize(unsigned desc_set,
-                                    unsigned binding,
-                                    const pco_common_data *common)
+static inline bool ubo_range_checked(unsigned desc_set,
+                                     unsigned binding,
+                                     const pco_common_data *common)
 {
    assert(desc_set < ARRAY_SIZE(common->desc_sets));
    const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
    assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
 
    const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
-   return binding_data->no_ubo_vectorize;
+   return binding_data->ubo_range_checked;
 }
 
 static bool should_vectorize_mem_cb(unsigned align_mul,
@@ -531,7 +531,7 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
        * already at their checked lane width: widening either would bypass the
        * bound. */
       return !is_inline_ubo(desc_set, binding, common) &&
-             !no_ubo_vectorize(desc_set, binding, common);
+             !ubo_range_checked(desc_set, binding, common);
    }
 
    return true;
@@ -1348,13 +1348,14 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
    }
 
-   /* Only Vulkan kicks the preamble shader (Gallium keeps sec_shader_addr = 0
-    * and rejects preamble artifacts in its linked disk cache).
+   /* The early reassociating preamble path is Vulkan-only; Gallium enables
+    * its graphics preambles later, after resource lowering, and rejects
+    * preamble artifacts in its linked disk cache.
     */
    const bool preamble_on =
       PCO_DEBUG(PREAMBLE) ||
       (opts->is_vulkan && (pco_ctx_perf_options(ctx) & PCO_PERF_PREAMBLE));
-   if (!nir->info.internal && preamble_on) {
+   if (!nir->info.internal && preamble_on && !gallium) {
       NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_scalar_math |
                                             nir_reassociate_cse_heuristic);
 
@@ -1404,6 +1405,21 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
 
    pco_nir_opt(ctx, nir, data, true, resources_ok);
+
+   /* Graphics descriptor kicks precede vertex fetch and raster coverage.
+    * Draw parameters, sample inputs and coverage stay in the entrypoint.
+    */
+   if (gallium && !opts->disable_preamble && !nir->info.internal &&
+       (nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_FRAGMENT) && resources_ok &&
+       nir->info.num_ubos &&
+       !nir->info.num_ssbos && !nir->info.num_abos &&
+       !nir->info.num_images && !nir->info.writes_memory &&
+       !nir->scratch_size && !data->common.scratch &&
+       !data->common.native_image_mask) {
+      NIR_PASS(_, nir, pco_nir_opt_gallium_preamble, data);
+      NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
+   }
 
    /* Allow holes for FS inputs so a dropped middle component (e.g. after
     * folding a ZERO blend factor) does not split one DITRP span into two

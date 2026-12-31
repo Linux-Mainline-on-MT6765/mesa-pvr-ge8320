@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "common/pvr_device_info.h"
+#include "hwdef/rogue_hw_defs.h"
 #include "nir/nir_builder.h"
 #include "glapi/glapi/gen/api_exec_decl.h"
 #include "main/context.h"
@@ -31,6 +32,9 @@ static struct pvr_device_info dev;
 static struct pvr_device_runtime_info runtime = { .cdm_max_local_mem_size_regs = 4096 };
 static unsigned backend, hits, compiles, installs, processes, branches;
 static unsigned fail_upload;
+static unsigned install_rejects, ra_failures, oversized_edits;
+static unsigned limits[8];
+static bool inject_ra_failure, oversized_layout;
 static uint64_t base;
 static struct mesa_blake3 witness;
 static cache_key ids[2];
@@ -55,15 +59,31 @@ WRAP(pco_process_ir_checked);
 bool __wrap_pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader, unsigned limit)
 {
    processes++;
+   if (processes <= ARRAY_SIZE(limits))
+      limits[processes - 1] = limit;
+   if (inject_ra_failure && !limit) {
+      ra_failures++;
+      return false;
+   }
    return __real_pco_process_ir_checked(ctx, shader, limit);
 }
 
 WRAP(powervr_compile_artifact);
-struct powervr_artifact *
-__wrap_powervr_compile_artifact(struct powervr_screen *s, const struct powervr_link *link)
+enum powervr_compile_status
+__wrap_powervr_compile_artifact(struct powervr_screen *s,
+                                const struct powervr_link *link,
+                                bool disable_preamble,
+                                struct powervr_artifact **out)
 {
    compiles++;
-   return __real_powervr_compile_artifact(s, link);
+   const enum powervr_compile_status status =
+      __real_powervr_compile_artifact(s, link, disable_preamble, out);
+   if (oversized_layout && status == POWERVR_COMPILE_OK &&
+       (*out)->data[1].common.uses.preamble && !oversized_edits) {
+      (*out)->data[1].common.shareds = ROGUE_MAX_PIXEL_SHARED_REGISTERS + 1;
+      oversized_edits++;
+   }
+   return status;
 }
 
 #ifdef ENABLE_SHADER_CACHE
@@ -122,8 +142,10 @@ __wrap_powervr_install_artifact(struct powervr_screen *s,
                                 struct powervr_artifact *a)
 {
    struct powervr_variant *v = __real_powervr_install_artifact(s, key, a);
-   if (!v)
+   if (!v) {
+      install_rejects++;
       return NULL;
+   }
    installs++;
    if (a->code[1]) {
       blake3_hash id;
@@ -162,7 +184,8 @@ scratch_roundtrip(nir_builder *b, nir_def *value)
 
 static nir_shader *
 make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned seed,
-            bool depth, bool direct_tex, bool scratch)
+            bool depth, bool direct_tex, bool scratch, unsigned num_ubos,
+            bool sample_pos)
 {
    nir_builder b = nir_builder_init_simple_shader(stage, screen->base.nir_options[stage],
                                                   "fixture %u", seed);
@@ -175,6 +198,11 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
          .io_semantics = { .location = VERT_ATTRIB_GENERIC0, .num_slots = 1 });
       if (scratch)
          attr = nir_fadd(&b, attr, scratch_roundtrip(&b, nir_channel(&b, attr, 0)));
+      if (num_ubos) {
+         nir_def *uniform = nir_load_ubo(&b, 4, 32, zero, zero, .align_mul = 16, .range = 16);
+         attr = nir_fadd(&b, attr, nir_fmul(&b, uniform, uniform));
+         nir->info.num_ubos = num_ubos;
+      }
       nir_store_output(&b, attr, zero, .src_type = nir_type_float32,
          .io_semantics = { .location = VARYING_SLOT_POS, .num_slots = 1 });
       if (direct_tex) {
@@ -212,9 +240,12 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
       nir_def *uniform = nir_load_ubo(&b, 4, 32, zero, zero, .align_mul = 16, .range = 16);
-      nir_def *block = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 16368),
-                                   .align_mul = 16, .range_base = 16368, .range = 16);
+      nir_def *block = num_ubos == 1 ? uniform :
+         nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 16368),
+                      .align_mul = 16, .range_base = 16368, .range = 16);
       nir_def *color = nir_fadd(&b, &tex->def, nir_fmul(&b, block, uniform));
+      if (sample_pos)
+         color = nir_fadd(&b, color, nir_channel(&b, nir_load_sample_pos(&b), 0));
       if (scratch)
          color = nir_fadd(&b, color, scratch_roundtrip(&b, nir_channel(&b, val, 0)));
       nir_store_output(&b, color, zero, .src_type = nir_type_float32,
@@ -222,6 +253,7 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
       if (depth)
          nir_store_output(&b, nir_channel(&b, val, 0), zero, .src_type = nir_type_float32,
             .io_semantics = { .location = FRAG_RESULT_DEPTH, .num_slots = 1 });
+      nir->info.num_ubos = num_ubos;
       nir->info.io_lowered = true;
    } else {
       nir->info.workgroup_size[0] = 8;
@@ -340,7 +372,17 @@ int main(int argc, char **argv)
    setenv("PVR_TB_DIAG", "1", 1);
    const char *mode = argc > 1 ? argv[1] : "off";
    const bool scratch = !strncmp(mode, "scratch", 7);
-   const bool disabled = !strcmp(mode, "scratch") || !strcmp(mode, "off");
+   const bool preamble_vs = !strcmp(mode, "preamble-vs");
+   const bool preamble_msaa = !strcmp(mode, "preamble-msaa");
+   const bool preamble_cb0 = !strcmp(mode, "preamble-cb0") || preamble_msaa;
+   const bool preamble = !strcmp(mode, "preamble") || preamble_cb0;
+   const bool preamble_fallback_ra = !strcmp(mode, "preamble-fallback-ra");
+   const bool preamble_fallback_layout =
+      !strcmp(mode, "preamble-fallback-layout");
+   const bool preamble_fallback = preamble_fallback_ra ||
+                                 preamble_fallback_layout;
+   const bool disabled = !strcmp(mode, "scratch") || !strcmp(mode, "off") ||
+                         preamble || preamble_vs || preamble_fallback;
    const bool changed = !strcmp(mode, "changed");
    const bool new_format = !strcmp(mode, "format");
    const bool address = !strcmp(mode, "address");
@@ -387,11 +429,13 @@ int main(int argc, char **argv)
    };
    list_addtail(&block.link, &s->usc_pool.blocks);
    struct powervr_framebuffer_state fb = { .nr_atts = 1 };
+   fb.base.samples = preamble_msaa ? 4 : 0;
    fb.att[0].format = new_format ? PIPE_FORMAT_B8G8R8A8_UNORM :
                       !strcmp(mode, "alias") ? PIPE_FORMAT_R8G8B8X8_UNORM :
                                               PIPE_FORMAT_R8G8B8A8_UNORM;
    powervr_fb_add_color_slot(&fb, 0, &dev);
    struct powervr_blend_state blend = { 0 };
+   blend.base.alpha_to_coverage = preamble_msaa;
    blend.base.rt[0].colormask = changed ? 3 : 7;
    if (disabled_ops) {
       blend.base.rt[0].rgb_func = PIPE_BLEND_REVERSE_SUBTRACT;
@@ -410,6 +454,8 @@ int main(int argc, char **argv)
       .user_buffer = address ? NULL : cb0,
       .buffer = address ? &resource : NULL,
    };
+   if (preamble_vs)
+      ctx.stage[MESA_SHADER_VERTEX].const_bufs[0] = ctx.stage[MESA_SHADER_FRAGMENT].const_bufs[0];
    struct pipe_context *p = &ctx.base;
    powervr_shader_context_init(p);
    if (!strncmp(mode, "gl-", 3)) {
@@ -423,11 +469,14 @@ int main(int argc, char **argv)
       return 0;
    }
    struct pipe_shader_state state = { .type = PIPE_SHADER_IR_NIR };
-   state.ir.nir = make_shader(s, MESA_SHADER_VERTEX, seed, depth, tex_vs, scratch);
+   state.ir.nir = make_shader(s, MESA_SHADER_VERTEX, seed, depth, tex_vs, scratch,
+                             preamble_vs ? 1 : 0, false);
    ctx.vs = p->create_vs_state(p, &state);
-   state.ir.nir = make_shader(s, MESA_SHADER_FRAGMENT, seed, depth, tex, scratch);
+   state.ir.nir = make_shader(s, MESA_SHADER_FRAGMENT, seed, depth, tex, scratch,
+                             preamble_cb0 ? 1 : (preamble || preamble_fallback) ? 2 : 0,
+                             preamble_msaa);
    ctx.fs = p->create_fs_state(p, &state);
-   struct pipe_compute_state cs = { .prog = make_shader(s, MESA_SHADER_COMPUTE, seed, depth, tex, scratch) };
+   struct pipe_compute_state cs = { .prog = make_shader(s, MESA_SHADER_COMPUTE, seed, depth, tex, scratch, 0, false) };
    ctx.cs = p->create_compute_state(p, &cs);
    CHECK(ctx.vs && ctx.fs && ctx.cs);
    ctx.vs->serial += seed;
@@ -458,14 +507,44 @@ int main(int argc, char **argv)
    }
    if (retry)
       fail_upload = 2;
+   inject_ra_failure = preamble_fallback_ra;
+   oversized_layout = preamble_fallback_layout;
    struct powervr_variant *gfx = powervr_variant_get(&ctx, ctx.vs, ctx.fs, true);
    CHECK(gfx && gfx->fs_data.fs.uses.depth_feedback == depth && gfx->fs_data.fs.uses.fbfetch);
+   if (preamble) {
+      CHECK(gfx->fs_data.common.uses.preamble &&
+            !gfx->vs_data.common.uses.preamble &&
+            !gfx->cs_data.common.uses.preamble);
+      CHECK(gfx->fs_data.common.preamble.count &&
+            (preamble_cb0 || gfx->fs_data.common.preamble_temps) &&
+            gfx->fs_data.common.entry_offset != gfx->fs_data.common.preamble_offset);
+      CHECK(!gfx->fs_data.common.scratch && !gfx->fs_data.common.spilled_temps);
+      if (preamble_msaa) {
+         CHECK(!gfx->key.fs_1x_no_a2c);
+         CHECK(gfx->fs_data.fs.sample_locations.count == 2);
+      }
+   } else if (preamble_fallback) {
+      CHECK(!gfx->fs_data.common.uses.preamble);
+      CHECK(ra_failures == (preamble_fallback_ra ? 1 : 0));
+      CHECK(oversized_edits == (preamble_fallback_layout ? 1 : 0));
+      CHECK(install_rejects == (preamble_fallback_layout ? 1 : 0));
+      CHECK(limits[1] == 0);
+      CHECK(limits[3] == ROGUE_MAX_PIXEL_SHARED_REGISTERS);
+   } else {
+      CHECK(!gfx->fs_data.common.uses.preamble);
+   }
+   CHECK(gfx->vs_data.common.uses.preamble == preamble_vs);
+   if (preamble_vs) {
+      const pco_common_data *c = &gfx->vs_data.common;
+      CHECK(c->preamble.count && c->entry_offset != c->preamble_offset);
+      CHECK(!c->scratch && !c->spilled_temps);
+   }
    const bool skipped = prove && !(image_bit && sampler_bit);
    CHECK(!!gfx->key.fs_skip_filtered == skipped);
    const pco_descriptor_set_data *sets = gfx->fs_data.common.desc_sets;
-   CHECK(sets[0].used && sets[0].bindings[0].no_ubo_vectorize == address);
+   CHECK(sets[0].used && sets[0].bindings[0].ubo_range_checked == address);
    CHECK(sets[0].bindings[0].is_inline_ubo == !address);
-   CHECK(sets[0].bindings[1].used && sets[0].range.count < 128);
+   CHECK(sets[0].bindings[1].used == !preamble_cb0 && sets[0].range.count < 128);
    CHECK(sets[2].used && sets[2].bindings[2].range.count == 12 &&
          sets[2].bindings[POWERVR_MAX_TEXTURE_UNITS + (tex ? 2 : 1)].range.count == 16);
    CHECK(gfx->vs_data.vs.xfb_info && gfx->vs_data.vs.xfb_info->output_count == 1);
@@ -489,7 +568,10 @@ int main(int argc, char **argv)
    CHECK(compute->cs_data.cs.shmem.count == 8 && !compute->cs_data.cs.global_shmem);
    CHECK(powervr_compute_variant_get(&ctx, ctx.cs) == compute);
    powervr_variant_unref(&ctx, compute);
+   const unsigned settled = compiles;
    CHECK(powervr_variant_get(&ctx, ctx.vs, ctx.fs, true) == gfx);
+   if (preamble_fallback)
+      CHECK(compiles == settled);
    powervr_variant_unref(&ctx, gfx);
    CHECK(_mesa_hash_table_num_entries(s->programs) == 2);
    blake3_hash digest;
@@ -503,8 +585,10 @@ int main(int argc, char **argv)
    const bool gfx_miss = changed || new_format || address || new_size || !depth ||
                          corrupt || (tex && !warm && image_bit && sampler_bit);
    CHECK(hits == (warm || retry ? 2 : gfx_miss ? 1 : 0));
-   CHECK(compiles == (warm ? 0 : retry || gfx_miss ? 1 : 2));
-   CHECK(processes == (warm ? 0 : retry || gfx_miss ? 2 : 3));
+   CHECK(compiles == (warm ? 0 : retry || gfx_miss ? 1 :
+                      preamble_fallback ? 3 : 2));
+   CHECK(processes == (warm ? 0 : retry || gfx_miss ? 2 :
+                       preamble_fallback ? 5 : 3));
 #ifdef ENABLE_SHADER_CACHE
    if (!strcmp(mode, "exit-cold")) {
       CHECK(cache);

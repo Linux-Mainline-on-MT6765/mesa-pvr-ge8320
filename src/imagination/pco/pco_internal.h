@@ -1893,6 +1893,7 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx,
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
+bool pco_nir_opt_gallium_preamble(nir_shader *shader, pco_data *data);
 bool pco_nir_pfo(nir_shader *shader,
                  pco_fs_data *fs,
                  bool isp_feedback,

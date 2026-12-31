@@ -25,8 +25,18 @@ struct powervr_link {
    struct powervr_shader_state *stages[3];
 };
 
-struct powervr_artifact *
-powervr_compile_artifact(struct powervr_screen *screen, const struct powervr_link *link);
+enum powervr_compile_status {
+   POWERVR_COMPILE_OK,
+   POWERVR_COMPILE_FAILED,
+   POWERVR_COMPILE_PREAMBLE_FAILED,
+};
+
+enum powervr_compile_status
+powervr_compile_artifact(struct powervr_screen *screen,
+                         const struct powervr_link *link,
+                         bool disable_preamble,
+                         struct powervr_artifact **artifact);
+bool powervr_preamble_supported(const struct powervr_artifact *artifact);
 struct powervr_variant *
 powervr_install_artifact(struct powervr_screen *screen,
                          const struct powervr_variant_key *key,

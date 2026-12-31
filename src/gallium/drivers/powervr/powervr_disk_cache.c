@@ -398,7 +398,7 @@ common_wire(struct wire *w, pco_common_data *c)
          FIELD(b->used);
          FIELD(b->is_img_smp);
          FIELD(b->is_inline_ubo);
-         FIELD(b->no_ubo_vectorize);
+         FIELD(b->ubo_range_checked);
       }
    }
    RANGE(c->push_consts.range);
@@ -631,7 +631,7 @@ bindings_valid(const pco_data *data, unsigned slot, unsigned next,
          unsigned stride = id == 2 ? (j < POWERVR_MAX_TEXTURE_UNITS ? 12 : 16)
                                    : id == 3 ? 12 : 4;
          REQUIRE(!b->is_img_smp && b->is_inline_ubo == (cb && inl) &&
-                 b->no_ubo_vectorize == (cb && !inl) &&
+                 b->ubo_range_checked == (cb && !inl) &&
                  b->range.stride == (b->used && !b->is_inline_ubo ? stride : 0));
       }
    }

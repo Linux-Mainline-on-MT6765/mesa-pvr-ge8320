@@ -86,6 +86,8 @@ struct pco_lower_nir_opts {
    bool fs_1x_no_a2c;
    /* Alpha-to-one disabled, guaranteed for every use of the shader. */
    bool fs_no_alpha_to_one;
+   /* Disable GL graphics preambles for this compile attempt. */
+   bool disable_preamble;
    /* Resource ABI lowerer. When NULL, the Vulkan lowerer is used if
     * is_vulkan is set, otherwise resources are left to the caller. */
    pco_lower_resources_cb lower_resources;

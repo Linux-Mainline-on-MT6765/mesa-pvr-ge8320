@@ -7583,6 +7583,9 @@ typedef struct nir_opt_preamble_options {
     */
    nir_instr_filter_cb avoid_instr_cb;
 
+   /* Optional backend filter for moves, including dependencies of candidates. */
+   nir_instr_filter_cb can_move_instr_cb;
+
    const void *cb_data;
 } nir_opt_preamble_options;
 

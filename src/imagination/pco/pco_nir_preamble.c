@@ -47,9 +47,77 @@ static void def_size(nir_def *def,
    *class = nir_preamble_class_general;
 }
 
-static float instr_cost(UNUSED nir_instr *instr, UNUSED const void *data)
+/* Gallium runs after lowering UBO sources to {packed descriptor, element}. */
+static const pco_binding_data *
+gallium_ubo_binding(const nir_intrinsic_instr *intr, const pco_common_data *common)
 {
-   /* TODO: add an actual cost calculation. */
+   nir_scalar desc = nir_scalar_resolved(intr->src[0].ssa, 0);
+   if (!nir_scalar_is_const(desc))
+      return NULL;
+
+   unsigned set, binding;
+   pco_unpack_desc(nir_scalar_as_uint(desc), &set, &binding);
+   if (set >= ARRAY_SIZE(common->desc_sets) ||
+       binding >= common->desc_sets[set].binding_count)
+      return NULL;
+
+   return &common->desc_sets[set].bindings[binding];
+}
+
+static bool vertex_can_move(const nir_instr *instr, const void *data)
+{
+   /* The vertex descriptor can run even on an all-restart draw. Never
+    * introduce an unchecked memory access when there are no invocations.
+    */
+   if (instr->type != nir_instr_type_intrinsic)
+      return instr->type != nir_instr_type_tex;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+
+   const pco_binding_data *binding = gallium_ubo_binding(intr, data);
+   if (!binding)
+      return false;
+
+   /* Gallium sizes the inline bank for all constant CB0 accesses, including
+    * those in the preamble. Indirect reads have no such layout proof.
+    */
+   return binding->ubo_range_checked ||
+          (binding->is_inline_ubo && nir_src_is_const(intr->src[0]) &&
+           nir_src_is_const(intr->src[1]));
+}
+
+static float instr_cost(nir_instr *instr, const void *data)
+{
+   /* Replacing a shared-register source with another shared-register source
+    * doesn't save an entry instruction. Such sources can still move as part
+    * of useful computations. Leave the Vulkan cost model unchanged.
+    */
+   const pco_common_data *common = data;
+   if (common && instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_ubo: {
+         const pco_binding_data *binding = gallium_ubo_binding(intr, common);
+         if (binding && binding->is_inline_ubo && nir_src_is_const(intr->src[1]))
+            return 0.0f;
+         break;
+      }
+      case nir_intrinsic_load_blend_const_color_rgba:
+      case nir_intrinsic_load_blend_const_color_r_float:
+      case nir_intrinsic_load_blend_const_color_g_float:
+      case nir_intrinsic_load_blend_const_color_b_float:
+      case nir_intrinsic_load_blend_const_color_a_float:
+         return 0.0f;
+      default:
+         break;
+      }
+   }
+   if (common && instr->type == nir_instr_type_alu &&
+       nir_op_is_vec_or_mov(nir_instr_as_alu(instr)->op))
+      return 0.0f;
+
    return 1.0f;
 }
 
@@ -103,7 +171,7 @@ is_load_num_workgroups(UNUSED nir_builder *b,
    return intr->intrinsic == nir_intrinsic_load_num_workgroups;
 }
 
-bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
+static bool opt_preamble(nir_shader *shader, pco_data *data, bool gallium)
 {
    /* Compute preambles run in the shared-register update kernel before
     * per-workgroup coefficients (such as num_workgroups) are populated.
@@ -130,6 +198,9 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
       .instr_cost_cb = instr_cost,
       .rewrite_cost_cb = rewrite_cost,
       .avoid_instr_cb = avoid_instr,
+      .can_move_instr_cb = gallium && shader->info.stage == MESA_SHADER_VERTEX
+                              ? vertex_can_move : NULL,
+      .cb_data = gallium ? &data->common : NULL,
    };
 
    unsigned size[nir_preamble_num_classes] = { 0u };
@@ -148,6 +219,16 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
    };
 
    return true;
+}
+
+bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
+{
+   return opt_preamble(shader, data, false);
+}
+
+bool pco_nir_opt_gallium_preamble(nir_shader *shader, pco_data *data)
+{
+   return opt_preamble(shader, data, true);
 }
 
 static bool lower_vec_load_preamble(nir_builder *b, nir_intrinsic_instr *intr)
