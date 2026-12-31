@@ -1204,29 +1204,10 @@ static void pvr_setup_pbe_state(
       position = mrt_resource->reg.output_reg;
    }
 
-   assert(position <= 3 || PVR_HAS_FEATURE(dev_info, eight_output_registers));
-
-   switch (position) {
-   case 0:
-   case 4:
-      render_params.source_start = PVR_PBE_STARTPOS_BIT0;
-      break;
-   case 1:
-   case 5:
-      render_params.source_start = PVR_PBE_STARTPOS_BIT32;
-      break;
-   case 2:
-   case 6:
-      render_params.source_start = PVR_PBE_STARTPOS_BIT64;
-      break;
-   case 3:
-   case 7:
-      render_params.source_start = PVR_PBE_STARTPOS_BIT96;
-      break;
-   default:
-      assert(!"Invalid output register");
-      break;
-   }
+   assert(position < 4 ||
+          (position < 8 && PVR_HAS_FEATURE(dev_info, eight_output_registers)));
+   /* This path addresses a dword within one 128-bit PBE source. */
+   render_params.source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + position % 4;
 
 #define PVR_DEC_IF_NOT_ZERO(_v) (((_v) > 0) ? (_v) - 1 : 0)
 
@@ -1540,7 +1521,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
 
    if (hw_render->eot_surface_count == 0) {
       emit_state->emit_count = 1;
-      pvr_arch_pbe_pack_empty_state(emit_state->pbe_cs_words[0]);
+      pvr_rogue_setup_pbe_empty_state(emit_state->pbe_cs_words[0]);
       return;
    }
 
@@ -1807,7 +1788,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
 #ifndef NDEBUG
             uint32_t words[PVR_STATE_PBE_DWORDS] = { 0 };
             const struct pvr_emit_state zero = { 0 };
-            pvr_arch_pbe_pack_empty_state(words);
+            pvr_rogue_setup_pbe_empty_state(words);
             assert(emit_state.emit_count == 1);
             assert(!memcmp(words, emit_state.pbe_cs_words[0], sizeof(words)));
             assert(emit_state.layer_size[0] == 0);

@@ -59,34 +59,17 @@ void pvr_arch_pbe_get_src_format_and_gamma(VkFormat vk_format,
 
       /* F16 source for gamma'd formats. */
       *src_format_out = ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
-   } else if (vk_format_has_depth(vk_format) &&
-              vk_format_get_component_bits(vk_format,
-                                           UTIL_FORMAT_COLORSPACE_ZS,
-                                           0) > 16) {
+   } else if ((vk_format_has_depth(vk_format) &&
+               vk_format_get_component_bits(vk_format, UTIL_FORMAT_COLORSPACE_ZS, 0) > 16) ||
+              (vk_format_has_stencil(vk_format) &&
+               vk_format_get_component_bits(vk_format, UTIL_FORMAT_COLORSPACE_ZS, 1) > 0) ||
+              chan_0_width > 16) {
       *src_format_out = ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
-   } else if (vk_format_has_stencil(vk_format) &&
-              vk_format_get_component_bits(vk_format,
-                                           UTIL_FORMAT_COLORSPACE_ZS,
-                                           1) > 0) {
-      *src_format_out = ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
-   } else if (chan_0_width > 16) {
-      *src_format_out = ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
-   } else if (chan_0_width > 8) {
-      *src_format_out = ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
-   } else if (!with_packed_usc_channel) {
+   } else if (chan_0_width > 8 || !with_packed_usc_channel) {
       *src_format_out = ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
    } else {
       *src_format_out = ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
    }
-}
-
-void pvr_arch_pbe_pack_empty_state(
-   uint32_t words[static const ROGUE_NUM_PBESTATE_STATE_WORDS])
-{
-   STATIC_ASSERT(ROGUE_NUM_PBESTATE_STATE_WORDS ==
-                 PVR_ROGUE_NUM_PBESTATE_STATE_WORDS);
-
-   pvr_rogue_setup_pbe_empty_state(words);
 }
 
 static enum pvr_rogue_memlayout
@@ -135,7 +118,7 @@ void pvr_arch_pbe_pack_state(
       .max_x_clip = render_params->max_x_clip,
       .min_y_clip = render_params->min_y_clip,
       .max_y_clip = render_params->max_y_clip,
-      .source_start = (enum pvr_rogue_pbe_source_start)render_params->source_start,
+      .source_start = render_params->source_start,
       .slice = render_params->slice,
       .mrt_index = render_params->mrt_index,
       .z_only_render = surface_params->z_only_render,
@@ -151,24 +134,4 @@ void pvr_arch_pbe_pack_state(
                             &render,
                             pbe_cs_words,
                             pbe_reg_words);
-}
-
-void pvr_arch_setup_tiles_in_flight(
-   const struct pvr_device_info *dev_info,
-   const struct pvr_device_runtime_info *dev_runtime_info,
-   uint32_t msaa_mode,
-   uint32_t pixel_width,
-   bool paired_tiles,
-   uint32_t max_tiles_in_flight,
-   uint32_t *const isp_ctl_out,
-   uint32_t *const pixel_ctl_out)
-{
-   pvr_rogue_calc_tiles_in_flight(dev_info,
-                                   dev_runtime_info,
-                                   msaa_mode,
-                                   pixel_width,
-                                   paired_tiles,
-                                   max_tiles_in_flight,
-                                   isp_ctl_out,
-                                   pixel_ctl_out);
 }

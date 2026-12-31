@@ -805,7 +805,7 @@ pvr_pbe_setup_codegen_defaults(const struct pvr_device_info *dev_info,
       state->height_in_tiles -= state->origin_y_in_tiles;
    }
 
-   render_params->source_start = PVR_PBE_STARTPOS_BIT0;
+   render_params->source_start = PVR_ROGUE_PBE_STARTPOS_BIT0;
    render_params->mrt_index = 0U;
 
    return VK_SUCCESS;

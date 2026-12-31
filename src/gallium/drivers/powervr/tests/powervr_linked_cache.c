@@ -464,8 +464,33 @@ int main(int argc, char **argv)
       elems.elements[0].src_format = PIPE_FORMAT_R32G32B32_FLOAT;
       struct powervr_variant *gfx = powervr_variant_get(&ctx, ctx.vs, ctx.fs, false);
       CHECK(gfx && gfx->vs_data.vs.attribs[VERT_ATTRIB_GENERIC0].count == 3);
-      printf("%s hits=%u compile=%u\n", mode, hits, compiles);
       CHECK(hits == gl_warm && compiles == !gl_warm);
+      powervr_variant_unref(&ctx, gfx);
+
+      /* One premultiplied blend, toggling only alpha-to-one. The two
+       * binaries must stay distinct in both the L1 and the disk cache.
+       */
+      blend.base.rt[0] = (struct pipe_rt_blend_state){
+         .colormask = PIPE_MASK_RGBA, .blend_enable = true,
+         .rgb_func = PIPE_BLEND_ADD, .alpha_func = PIPE_BLEND_ADD,
+         .rgb_src_factor = PIPE_BLENDFACTOR_ONE, .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
+         .rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+         .alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+      };
+      struct powervr_variant *off = powervr_variant_get(&ctx, ctx.vs, ctx.fs, false);
+      CHECK(off && off->key.fs_no_alpha_to_one && off->fs_data.fs.uses.fbfetch);
+      blend.base.alpha_to_one = true;
+      struct powervr_variant *on = powervr_variant_get(&ctx, ctx.vs, ctx.fs, false);
+      CHECK(on && !on->key.fs_no_alpha_to_one && on->fs_data.fs.uses.fbfetch);
+      CHECK(memcmp(off->fs_id, on->fs_id, BLAKE3_OUT_LEN));
+      blend.base.alpha_to_one = false;
+      gfx = powervr_variant_get(&ctx, ctx.vs, ctx.fs, false);
+      CHECK(gfx == off);
+      powervr_variant_unref(&ctx, gfx);
+      powervr_variant_unref(&ctx, on);
+      powervr_variant_unref(&ctx, off);
+      printf("%s hits=%u compile=%u\n", mode, hits, compiles);
+      CHECK(hits == (gl_warm ? 3 : 0) && compiles == (gl_warm ? 0 : 3));
       return 0;
    }
    struct pipe_shader_state state = { .type = PIPE_SHADER_IR_NIR };
@@ -520,7 +545,7 @@ int main(int argc, char **argv)
             gfx->fs_data.common.entry_offset != gfx->fs_data.common.preamble_offset);
       CHECK(!gfx->fs_data.common.scratch && !gfx->fs_data.common.spilled_temps);
       if (preamble_msaa) {
-         CHECK(!gfx->key.fs_1x_no_a2c);
+         CHECK(!gfx->key.fs_1x_no_a2c && !gfx->key.fs_no_alpha_to_one);
          CHECK(gfx->fs_data.fs.sample_locations.count == 2);
       }
    } else if (preamble_fallback) {

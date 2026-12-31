@@ -876,6 +876,7 @@ powervr_compile_artifact(struct powervr_screen *screen,
       const struct pco_lower_nir_opts opts = {
          .is_vulkan = false,
          .fs_1x_no_a2c = i == 1 && key->fs_1x_no_a2c,
+         .fs_no_alpha_to_one = i == 1 && key->fs_no_alpha_to_one,
          .disable_preamble = disable_preamble,
          .lower_resources = powervr_lower_nir_resources,
          .resource_data = &lower[i],

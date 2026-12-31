@@ -9,10 +9,8 @@
 #include <vulkan/vulkan_core.h>
 
 #include "hwdef/rogue_hw_utils.h"
-#include "pvr_csb.h"
 #include "pvr_bo.h"
 #include "pvr_csb.h"
-#include "pvr_csb_enum_helpers.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
@@ -250,7 +248,7 @@ static uint64_t pvr_spm_setup_pbe_state(
    const struct pvr_device_info *dev_info,
    const VkExtent2D *framebuffer_size,
    uint32_t dword_count,
-   enum pvr_pbe_source_start_pos source_start,
+   enum pvr_rogue_pbe_source_start source_start,
    uint32_t sample_count,
    pvr_dev_addr_t scratch_buffer_addr,
    uint32_t pbe_state_words_out[static const ROGUE_NUM_PBESTATE_STATE_WORDS],
@@ -296,76 +294,6 @@ static inline void pvr_set_pbe_all_valid_mask(struct usc_mrt_desc *desc)
 }
 
 /**
- * \brief Sets up PBE registers, PBE state values and MRT data per a single
- * render output requiring 8 dwords to be written.
- *
- * On a PR we want to store tile data to the scratch buffer so we need to
- * setup the Pixel Back End (PBE) to write the data to the scratch buffer, as
- * well as setup the Multiple Render Target (MRT) info so the compiler knows
- * what data needs to be stored (output regs or tile buffers) and generate the
- * appropriate EOT shader.
- *
- * This function is only available for devices with the eight_output_registers
- * feature thus requiring 8 dwords to be stored.
- *
- * \return Size of the data saved into the scratch buffer in bytes.
- */
-static uint64_t pvr_spm_setup_pbe_eight_dword_write(
-   const struct pvr_device_info *dev_info,
-   const VkExtent2D *framebuffer_size,
-   uint32_t sample_count,
-   enum usc_mrt_resource_type source_type,
-   uint32_t tile_buffer_idx,
-   pvr_dev_addr_t scratch_buffer_addr,
-   uint32_t pbe_state_word_0_out[static const ROGUE_NUM_PBESTATE_STATE_WORDS],
-   uint32_t pbe_state_word_1_out[static const ROGUE_NUM_PBESTATE_STATE_WORDS],
-   uint64_t pbe_reg_word_0_out[static const ROGUE_NUM_PBESTATE_REG_WORDS],
-   uint64_t pbe_reg_word_1_out[static const ROGUE_NUM_PBESTATE_REG_WORDS],
-   uint32_t *render_target_used_out)
-{
-   const uint32_t max_pbe_write_size_dw = 4;
-   uint32_t render_target_used = 0;
-   uint64_t mem_stored;
-
-   assert(PVR_HAS_FEATURE(dev_info, eight_output_registers));
-   assert(source_type != USC_MRT_RESOURCE_TYPE_INVALID);
-
-   /* To store 8 dwords we need to split this into two
-    * ROGUE_PBESTATE_PACKMODE_U32U32U32U32 stores with the second one using
-    * PVR_PBE_STARTPOS_BIT128 as the source offset to store the last 4 dwords.
-    */
-
-   mem_stored = pvr_spm_setup_pbe_state(dev_info,
-                                        framebuffer_size,
-                                        max_pbe_write_size_dw,
-                                        PVR_PBE_STARTPOS_BIT0,
-                                        sample_count,
-                                        scratch_buffer_addr,
-                                        pbe_state_word_0_out,
-                                        pbe_reg_word_0_out);
-
-   scratch_buffer_addr = PVR_DEV_ADDR_OFFSET(scratch_buffer_addr, mem_stored);
-
-   render_target_used++;
-
-   mem_stored += pvr_spm_setup_pbe_state(dev_info,
-                                         framebuffer_size,
-                                         max_pbe_write_size_dw,
-                                         PVR_PBE_STARTPOS_BIT128,
-                                         sample_count,
-                                         scratch_buffer_addr,
-                                         pbe_state_word_1_out,
-                                         pbe_reg_word_1_out);
-
-   scratch_buffer_addr = PVR_DEV_ADDR_OFFSET(scratch_buffer_addr, mem_stored);
-
-   render_target_used++;
-   *render_target_used_out = render_target_used;
-
-   return mem_stored;
-}
-
-/**
  * \brief Sets up the End of Tile (EOT) program for SPM.
  *
  * This sets up an EOT program to store the render pass'es on-chip and
@@ -393,102 +321,41 @@ VkResult pvr_arch_spm_init_eot_state(
 
    pvr_dev_addr_t next_scratch_buffer_addr =
       rstate->scratch_buffer->bo->vma->dev_addr;
-   uint64_t mem_stored;
+   const uint32_t output_regs = hw_render->output_regs_count;
+   const bool split = output_regs == 8;
+   const uint32_t emits_per_output = split ? 2 : 1;
+   assert(util_is_power_of_two_or_zero(output_regs) && output_regs <= 8);
+   assert(!split || PVR_HAS_FEATURE(dev_info, eight_output_registers));
 
-   /* TODO: See if instead of having a separate path for devices with 8 output
-    * regs we can instead do this in a loop and dedup some stuff.
+   /* Store output registers first, then one output per off-chip tile buffer.
+    * Eight registers require two four-dword stores, starting at bits 0 and 128.
     */
-   assert(util_is_power_of_two_or_zero(hw_render->output_regs_count) &&
-          hw_render->output_regs_count <= 8);
-   if (hw_render->output_regs_count == 8) {
-      uint32_t render_targets_used;
-
-      /* Store on-chip tile data (i.e. output regs). */
-
-      mem_stored = pvr_spm_setup_pbe_eight_dword_write(
-         dev_info,
-         &framebuffer_size,
-         hw_render->sample_count,
-         USC_MRT_RESOURCE_TYPE_OUTPUT_REG,
-         0,
-         next_scratch_buffer_addr,
-         pbe_state_words[total_render_target_used],
-         pbe_state_words[total_render_target_used + 1],
-         spm_eot_state->pbe_reg_words[total_render_target_used],
-         spm_eot_state->pbe_reg_words[total_render_target_used + 1],
-         &render_targets_used);
-
-      next_scratch_buffer_addr =
-         PVR_DEV_ADDR_OFFSET(next_scratch_buffer_addr, mem_stored);
-      total_render_target_used += render_targets_used;
-
-      /* Store off-chip tile data (i.e. tile buffers). */
-
-      for (uint32_t i = 0; i < hw_render->tile_buffers_count; i++) {
-         assert(!"Add support for tile buffers in EOT");
-         pvr_finishme("Add support for tile buffers in EOT");
-
-         /* `+ 1` since we have 2 emits per tile buffer. */
-         assert(total_render_target_used + 1 < PVR_MAX_COLOR_ATTACHMENTS);
-
-         mem_stored = pvr_spm_setup_pbe_eight_dword_write(
-            dev_info,
-            &framebuffer_size,
-            hw_render->sample_count,
-            USC_MRT_RESOURCE_TYPE_MEMORY,
-            i,
-            next_scratch_buffer_addr,
-            pbe_state_words[total_render_target_used],
-            pbe_state_words[total_render_target_used + 1],
-            spm_eot_state->pbe_reg_words[total_render_target_used],
-            spm_eot_state->pbe_reg_words[total_render_target_used + 1],
-            &render_targets_used);
-
-         next_scratch_buffer_addr =
-            PVR_DEV_ADDR_OFFSET(next_scratch_buffer_addr, mem_stored);
-         total_render_target_used += render_targets_used;
+   for (uint32_t output = 0; output <= hw_render->tile_buffers_count; output++) {
+      assert(total_render_target_used + emits_per_output <= PVR_MAX_COLOR_ATTACHMENTS);
+      if (output) {
+         if (split) {
+            assert(!"Add support for tile buffers in EOT");
+            pvr_finishme("Add support for tile buffers in EOT");
+         } else {
+            const struct pvr_device_tile_buffer_state *state = &device->tile_buffer_state;
+            const uint32_t tile = output - 1;
+            assert(tile < state->buffer_count);
+            tile_buffer_addrs[total_render_target_used] = state->buffers[tile]->vma->dev_addr.addr;
+         }
       }
-   } else {
-      /* Store on-chip tile data (i.e. output regs). */
 
-      mem_stored = pvr_spm_setup_pbe_state(
-         dev_info,
-         &framebuffer_size,
-         hw_render->output_regs_count,
-         PVR_PBE_STARTPOS_BIT0,
-         hw_render->sample_count,
-         next_scratch_buffer_addr,
-         pbe_state_words[total_render_target_used],
-         spm_eot_state->pbe_reg_words[total_render_target_used]);
-
-      next_scratch_buffer_addr =
-         PVR_DEV_ADDR_OFFSET(next_scratch_buffer_addr, mem_stored);
-
-      total_render_target_used++;
-
-      /* Store off-chip tile data (i.e. tile buffers). */
-      const struct pvr_device_tile_buffer_state *tile_buffer_state =
-         &device->tile_buffer_state;
-
-      for (uint32_t i = 0; i < hw_render->tile_buffers_count; i++) {
-         assert(total_render_target_used < PVR_MAX_COLOR_ATTACHMENTS);
-         assert(i < tile_buffer_state->buffer_count);
-
-         mem_stored = pvr_spm_setup_pbe_state(
+      for (uint32_t emit = 0; emit < emits_per_output; emit++) {
+         const uint64_t bytes = pvr_spm_setup_pbe_state(
             dev_info,
             &framebuffer_size,
-            hw_render->output_regs_count,
-            PVR_PBE_STARTPOS_BIT0,
+            split ? 4 : output_regs,
+            emit ? PVR_ROGUE_PBE_STARTPOS_BIT128 : PVR_ROGUE_PBE_STARTPOS_BIT0,
             hw_render->sample_count,
             next_scratch_buffer_addr,
             pbe_state_words[total_render_target_used],
             spm_eot_state->pbe_reg_words[total_render_target_used]);
 
-         tile_buffer_addrs[total_render_target_used] = tile_buffer_state->buffers[i]->vma->dev_addr.addr;
-
-         next_scratch_buffer_addr =
-            PVR_DEV_ADDR_OFFSET(next_scratch_buffer_addr, mem_stored);
-
+         next_scratch_buffer_addr = PVR_DEV_ADDR_OFFSET(next_scratch_buffer_addr, bytes);
          total_render_target_used++;
       }
    }

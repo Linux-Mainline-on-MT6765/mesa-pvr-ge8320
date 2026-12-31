@@ -67,8 +67,8 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     gl_env = dict(MESA_SHADER_CACHE_DIR=str(gl), MESA_GLES_VERSION_OVERRIDE='2.0')
     run('gl-cold', **gl_env)
     run('gl-warm', **gl_env, MALLOC_PERTURB_='173')
-    if len(list((gl / 'mesa_shader_cache').glob('[0-9a-f][0-9a-f]/*'))) != 2:
-        sys.exit('Expected exactly one GLSL program and one native variant')
+    if len(list((gl / 'mesa_shader_cache').glob('[0-9a-f][0-9a-f]/*'))) != 4:
+        sys.exit('Expected one GLSL program and three native variants')
 
     tex = Path(tmp) / 'tex'
     tex.mkdir()

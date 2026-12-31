@@ -714,7 +714,7 @@ static void pvr_device_init_empty_eot(struct pvr_device *device)
    uint32_t temps;
    VkResult result;
 
-   pvr_arch_pbe_pack_empty_state(words);
+   pvr_rogue_setup_pbe_empty_state(words);
    eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
    if (!eot)
       return;

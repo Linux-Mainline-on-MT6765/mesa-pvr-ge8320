@@ -196,8 +196,6 @@ enum pvr_transfer_pbe_pixel_src {
 
 struct util_format_description;
 
-const uint8_t *
-pvr_get_format_swizzle_for_tpu(const struct util_format_description *desc);
 const uint8_t *pvr_get_format_swizzle(VkFormat vk_format);
 uint32_t pvr_rogue_get_pbe_accum_format(VkFormat vk_format);
 uint32_t pvr_get_pbe_accum_format_size_in_bytes(VkFormat vk_format);

@@ -84,29 +84,6 @@ pvr_single_plane_const(const struct pvr_image *image)
    return &image->planes[0];
 }
 
-static inline struct pvr_image_plane *
-pvr_plane_from_aspect(struct pvr_image *image, VkImageAspectFlags aspect)
-{
-   switch (aspect) {
-   case VK_IMAGE_ASPECT_COLOR_BIT:
-   case VK_IMAGE_ASPECT_DEPTH_BIT:
-   case VK_IMAGE_ASPECT_STENCIL_BIT:
-   case VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT:
-      return pvr_single_plane(image);
-   case VK_IMAGE_ASPECT_PLANE_0_BIT:
-   case VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT:
-      return &image->planes[0];
-   case VK_IMAGE_ASPECT_PLANE_1_BIT:
-   case VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT:
-      return &image->planes[1];
-   case VK_IMAGE_ASPECT_PLANE_2_BIT:
-   case VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT:
-      return &image->planes[2];
-   default:
-      UNREACHABLE("invalid image aspect");
-   }
-}
-
 static inline const struct pvr_image_plane *
 pvr_plane_from_aspect_const(const struct pvr_image *image,
                             VkImageAspectFlags aspect)

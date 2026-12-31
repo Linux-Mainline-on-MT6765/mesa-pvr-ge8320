@@ -557,12 +557,8 @@ static inline bool pco_lower_cf(pco_func *func)
    bool progress = false;
 
    void *mem_ctx = ralloc_context(NULL);
-   /* The walk preserves use counts for original SSA IDs still queryable as
-    * conditions. TSTZ trades a condition use for an instruction use. Unwrapping
-    * a sole-use XNOR trades the boolean operand use for the new condition use.
-    * PCMP keeps the BCMP inputs and only removes a proven sole-use result.
-    * Break/continue lowering introduces fresh IDs, outside this snapshot.
-    */
+   /* TSTZ, sole-use XNOR unwrapping and BCMP-to-PCMP folding preserve use
+    * counts of surviving conditions. Break/continue SSA IDs are fresh. */
    const struct cf_ssa_uses uses = count_cf_ssa_uses(func, mem_ctx);
    unsigned loop_nestings = 0;
    struct util_dynarray loop_nestings_stack;

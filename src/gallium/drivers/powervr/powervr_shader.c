@@ -238,6 +238,12 @@ powervr_variant_key_init(struct powervr_context *ctx,
    key->fs_skip_filtered = fs && powervr_can_skip_filtered(ctx, fs->filtered_units);
    key->fs_1x_no_a2c = fs && ctx->fb && ctx->fb->base.samples <= 1 &&
                        (!ctx->blend || !ctx->blend->base.alpha_to_coverage);
+   /* The dynamic alpha select prevents folding the RGBA8 round trip after
+    * F16SOP. Check the actual Gallium state even at 1x, as powervr_fs_meta
+    * does. Leave MSAA and alpha-to-coverage variants on the dynamic path.
+    */
+   key->fs_no_alpha_to_one = key->fs_1x_no_a2c &&
+                             (!ctx->blend || !ctx->blend->base.alpha_to_one);
 
    /* Match the Gallium color buffer span, holes included: the variant's
     * outputs and blend state are indexed by Gallium slot.

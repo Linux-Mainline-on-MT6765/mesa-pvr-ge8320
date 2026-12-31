@@ -31,7 +31,6 @@
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_atomic.h"
-#include "c11/threads.h"
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_iface.h"
@@ -76,23 +75,15 @@
 #include "powervr_shader.h"
 #include "powervr_vdm.h"
 
-static bool tbpass_diag;
-static once_flag tbpass_diag_once = ONCE_FLAG_INIT;
+DEBUG_GET_ONCE_BOOL_OPTION(tb_diag, "PVR_TB_DIAG", false)
+
 uint32_t tbpass_next_ctx_id;
 uint32_t tbpass_next_dataset_id;
-
-static void
-tbpass_diag_init(void)
-{
-   tbpass_diag = debug_parse_bool_option(
-      debug_get_option_cached("PVR_TB_DIAG", NULL), false);
-}
 
 bool
 powervr_tb_diag_enabled(void)
 {
-   call_once(&tbpass_diag_once, tbpass_diag_init);
-   return tbpass_diag;
+   return debug_get_option_tb_diag();
 }
 
 struct powervr_usc_info {
@@ -781,10 +772,7 @@ powervr_batch_note_color(struct powervr_batch *batch,
                          uint32_t stores,
                          uint32_t overwrite)
 {
-   const uint32_t newly_stored = stores & ~batch->rt_defined_mask;
-
-   batch->rt_load_mask |= newly_stored & ~overwrite;
-   batch->rt_defined_mask |= stores;
+   batch->rt_load_mask |= stores & ~batch->rt_store_mask & ~overwrite;
    batch->rt_store_mask |= stores;
 }
 
@@ -811,35 +799,19 @@ bool powervr_batch_clear(struct powervr_batch *batch,
 /* USC output buffer packing for the PBE source. Mirrors the shared Vulkan
  * helper, based on the pipe format description.
  */
-static bool
-powervr_format_has_32bit_component(enum pipe_format format)
-{
-   const struct util_format_description *desc = util_format_description(format);
-
-   for (unsigned i = 0; i < 4; i++) {
-      if (desc->channel[i].size >= 32)
-         return true;
-   }
-
-   return false;
-}
-
 static uint32_t
 powervr_pbe_source_format(enum pipe_format format)
 {
    const struct util_format_description *desc = util_format_description(format);
    const unsigned chan_0_width = desc->channel[0].size;
 
-   if (powervr_format_has_32bit_component(format) ||
-       util_format_is_pure_integer(format))
-      return ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
-   if (util_format_is_float(format))
-      return ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
-   if (util_format_is_srgb(format))
-      return ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
-   if (chan_0_width > 16)
-      return ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
-   if (chan_0_width > 8)
+   for (unsigned i = 0; i < ARRAY_SIZE(desc->channel); i++) {
+      if (desc->channel[i].size >= 32)
+         return ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
+   }
+   if (!util_format_is_pure_integer(format) &&
+       (util_format_is_float(format) || util_format_is_srgb(format) ||
+        (chan_0_width > 8 && chan_0_width <= 16)))
       return ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL;
 
    return ROGUE_PBESTATE_SOURCE_FORMAT_8_PER_CHANNEL;
@@ -847,11 +819,12 @@ powervr_pbe_source_format(enum pipe_format format)
 
 static void
 powervr_get_pbe_surf_params(const struct powervr_attachment *att,
-                            enum pipe_format format,
-                            const struct pipe_scissor_state *bounds,
+                            const struct powervr_color_slot *color,
+                            const struct pipe_framebuffer_state *fb,
                             struct pvr_rogue_pbe_surf_params *surf,
                             struct pvr_rogue_pbe_render_params *render,
-                            unsigned mrt_index)
+                            unsigned mrt_index,
+                            bool z_only)
 {
    const struct util_format_description *desc =
       util_format_description(att->format);
@@ -869,13 +842,12 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
          desc->swizzle[2],
          att->is_x8 ? PIPE_SWIZZLE_1 : desc->swizzle[3],
       },
-      .pbe_packmode = powervr_format_pbe_packmode(format),
-      .source_format = powervr_pbe_source_format(format),
+      .pbe_packmode = powervr_format_pbe_packmode(color->format),
+      .source_format = powervr_pbe_source_format(color->format),
       .mem_layout = att->phys_depth
                        ? PVR_ROGUE_MEMLAYOUT_3DTWIDDLED
                        : att->twiddled ? PVR_ROGUE_MEMLAYOUT_TWIDDLED
                                        : PVR_ROGUE_MEMLAYOUT_LINEAR,
-      .down_scale = 0,
       .nr_components = util_format_get_nr_components(att->format),
       .is_normalized = !util_format_is_pure_integer(att->format),
       .gamma = is_srgb ? PVR_ROGUE_PBE_GAMMA_ENABLED
@@ -883,14 +855,12 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
    };
 
    *render = (struct pvr_rogue_pbe_render_params){
-      .min_x_clip = bounds->minx,
-      .max_x_clip = bounds->maxx - 1,
-      .min_y_clip = bounds->miny,
-      .max_y_clip = bounds->maxy - 1,
-      .source_start = PVR_ROGUE_PBE_STARTPOS_BIT0,
+      .max_x_clip = MAX2(fb->width, 1) - 1,
+      .max_y_clip = MAX2(fb->height, 1) - 1,
+      .source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + color->reg,
       .slice = att->phys_depth ? att->first_layer : 0,
       .mrt_index = mrt_index,
-      .z_only_render = false,
+      .z_only_render = z_only,
    };
 }
 
@@ -1224,11 +1194,7 @@ powervr_usc_cache_victim(const struct powervr_usc_cache *cache)
    return victim;
 }
 
-/* One pin per batch and slot: the batch's PDS may reference the program until
- * the batch completes, and a second draw in the same batch does not add a
- * second reason to keep it. The pin alone keeps the entry, and the screen
- * owns the cache, so the code cannot go away under a queued batch.
- */
+/* Pin each referenced slot once until the batch completes. */
 static void
 powervr_usc_cache_pin(struct powervr_batch *batch,
                       struct powervr_usc_cache_entry *entry,
@@ -1747,8 +1713,7 @@ powervr_submit_batch(struct powervr_context *ctx,
 static bool
 powervr_batch_pbe(struct powervr_batch *batch,
                   const struct pvr_device_info *dev_info,
-                  const struct pipe_scissor_state *bounds, uint32_t stores,
-                  struct powervr_frag_params *frag, unsigned *pixel_width)
+                  uint32_t stores, struct powervr_frag_params *frag)
 {
    uint32_t states[PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_STATE_WORDS];
    const unsigned max_src_regs =
@@ -1771,10 +1736,8 @@ powervr_batch_pbe(struct powervr_batch *batch,
          return false;
       }
 
-      powervr_get_pbe_surf_params(&fb->att[i], color->format, bounds,
-                                 &surf, &render, emit);
-      render.source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + color->reg;
-      render.z_only_render = !batch->has_color_writes;
+      powervr_get_pbe_surf_params(&fb->att[i], color, &fb->base,
+                                 &surf, &render, emit, !batch->has_color_writes);
       pvr_rogue_setup_pbe_state(dev_info, &surf, &render,
                                &states[emit * ROGUE_NUM_PBESTATE_STATE_WORDS],
                                frag->pbe_reg_words[emit]);
@@ -1787,7 +1750,6 @@ powervr_batch_pbe(struct powervr_batch *batch,
       emit = 1;
    }
 
-   *pixel_width = MAX2(fb->color_dwords, 2);
    return powervr_batch_setup_eot(batch, states, emit, &frag->eot_pds_data_offset);
 }
 
@@ -1827,8 +1789,7 @@ powervr_tb_note_fs(struct powervr_batch *batch, unsigned role,
    util_dynarray_foreach (&diag->bins, struct powervr_tb_bin, bin) {
       if (bin->role == role && bin->bytes == bytes && bin->entry == entry &&
           !memcmp(bin->id, id, BLAKE3_OUT_LEN)) {
-         if (!powervr_tb_inc32(&bin->draws))
-            diag->bad = true;
+         powervr_tb_count(diag, &bin->draws);
          return;
       }
    }
@@ -1929,7 +1890,6 @@ powervr_batch_submit(struct powervr_batch *batch)
    struct powervr_frag_params frag = {
       .pixel_event_data_dwords = screen->pixel_event_data_dwords,
    };
-   unsigned pbe_pixel_width = 2;
    _Alignas(uint32_t) uint8_t final_stream[POWERVR_FRAG_STREAM_SIZE];
    struct powervr_pool_alloc vdm_alloc, terminate_alloc, scissor_alloc;
    uint32_t geom_stream[48];
@@ -1941,13 +1901,9 @@ powervr_batch_submit(struct powervr_batch *batch)
 
    assert(fb && batch->rt && (batch->has_draws || batch->has_clear));
 
-   const struct pipe_scissor_state bounds = {
-      .maxx = MAX2(fb->base.width, 1), .maxy = MAX2(fb->base.height, 1),
-   };
    const bool can_skip_empty_tiles = powervr_batch_can_skip_empty_tiles(batch);
 
-   if (!powervr_batch_pbe(batch, dev_info, &bounds, batch->rt_store_mask,
-                          &frag, &pbe_pixel_width))
+   if (!powervr_batch_pbe(batch, dev_info, batch->rt_store_mask, &frag))
       return false;
 
    if (fb->has_zs) {
@@ -2072,7 +2028,7 @@ powervr_batch_submit(struct powervr_batch *batch)
                                       : frag.samples == 2
                                            ? ROGUE_CR_ISP_AA_MODE_TYPE_AA_2X
                                            : ROGUE_CR_ISP_AA_MODE_TYPE_AA_NONE,
-                                   pbe_pixel_width,
+                                   MAX2(fb->color_dwords, 2),
                                    false,
                                    0,
                                    &frag.isp_ctl_bits,
@@ -2093,9 +2049,9 @@ powervr_batch_submit(struct powervr_batch *batch)
       /* GE8320 uses 16x16 tiles. PPP bounds are inclusive tile indices;
        * PBE above uses inclusive pixels, including on a pre-terminate PR.
        */
-      count = powervr_ppp_pack_terminate_pixels(words, bounds.minx,
-                                               bounds.miny, bounds.maxx,
-                                               bounds.maxy);
+      count = powervr_ppp_pack_terminate_pixels(words, 0, 0,
+                                               MAX2(fb->base.width, 1),
+                                               MAX2(fb->base.height, 1));
       assert(count == POWERVR_PPP_TERMINATE_WORDS);
 
       powervr_vdm_emit_ppp(&batch->vdm, terminate_alloc.dev_addr, count);
@@ -2175,9 +2131,8 @@ powervr_batch_submit(struct powervr_batch *batch)
       /* Optional EOT allocation must not fail the whole render. The full
        * stream is already packed and can be reused for both jobs.
        */
-      final_discard = powervr_batch_pbe(batch, dev_info, &bounds,
-                                       batch->rt_store_mask & ~discard_color,
-                                       &frag, &pbe_pixel_width);
+      final_discard = powervr_batch_pbe(batch, dev_info,
+                                       batch->rt_store_mask & ~discard_color, &frag);
    }
    if (final_discard) {
       /* PR keeps the full store and both original BG programs. */

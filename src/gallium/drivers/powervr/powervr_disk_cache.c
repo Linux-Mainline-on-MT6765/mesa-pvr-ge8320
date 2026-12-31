@@ -20,7 +20,7 @@
 #endif
 #include "winsys/pvr_drm.h"
 
-#define KEY_SCHEMA 4u
+#define KEY_SCHEMA 5u
 #define WIRE_VERSION 1u
 #define LINK_ABI 1u
 #define MAX_BLOB (4u << 20)
@@ -312,7 +312,7 @@ key_stream(struct wire *w, struct powervr_screen *screen, const struct powervr_l
       CONST(rt->alpha_dst);
    }
    CONST(k->clip_halfz);
-   CONST(k->fs_meta);
+   CONST(k->fs_no_alpha_to_one);
    CONST(k->fs_skip_filtered);
    CONST(0); /* Former vertex proof bit; preserve the generic key. */
    CONST(k->fs_1x_no_a2c);

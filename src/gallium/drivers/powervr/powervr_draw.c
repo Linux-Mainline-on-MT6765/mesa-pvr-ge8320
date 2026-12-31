@@ -788,11 +788,11 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
                 powervr_resource(res)->dev_addr.addr > UINT64_MAX - vb->buffer_offset ||
                 !powervr_batch_add_resource(batch, res))
                return false;
-            p->bases[b] = PVR_DEV_ADDR_OFFSET(powervr_resource(res)->dev_addr,
-                                               vb->buffer_offset);
+            batch->vb_bases[b] = PVR_DEV_ADDR_OFFSET(powervr_resource(res)->dev_addr,
+                                                    vb->buffer_offset);
             p->resolved |= BITFIELD_BIT(b);
          }
-         vb_addr[b] = p->bases[b];
+         vb_addr[b] = batch->vb_bases[b];
       }
 
       dma_vb[dma_count] = b;
@@ -2065,27 +2065,18 @@ powervr_record_draw(struct powervr_batch *batch,
    if (!empty) {
       if (batch->diag.enabled) {
          struct powervr_batch_diag *diag = &batch->diag;
-         const unsigned role = ctx->internal_draw ? POWERVR_TB_INTERNAL :
-                                                     POWERVR_TB_APP;
-         if (ctx->internal_draw) {
-            if (!powervr_tb_inc32(&diag->internal_draws))
-               diag->bad = true;
-         } else if (!powervr_tb_inc32(&diag->app_draws)) {
-            diag->bad = true;
-         }
-         if (!variant->fs_bytes)
-            diag->bad = true;
-         else
-            powervr_tb_note_fs(batch, role, variant->fs_id,
-                               variant->fs_bytes, variant->fs_entry);
+         powervr_tb_count(diag, ctx->internal_draw ? &diag->internal_draws :
+                                                   &diag->app_draws);
+         powervr_tb_note_fs(batch, ctx->internal_draw ? POWERVR_TB_INTERNAL :
+                                                       POWERVR_TB_APP,
+                           variant->fs_id, variant->fs_bytes, variant->fs_entry);
       }
       batch->has_raster = true;
       const uint32_t present = batch->fb->color_mask;
       batch->has_color_writes |= present != 0;
       powervr_batch_note_color(batch, variant->fs_rt_mask & present, 0);
    } else if (batch->diag.enabled) {
-      if (!powervr_tb_inc32(&batch->diag.empty_draws))
-         batch->diag.bad = true;
+      powervr_tb_count(&batch->diag, &batch->diag.empty_draws);
    }
    if (!cls->reuse)
       powervr_xfb_commit_draw(ctx, &plan);
@@ -2807,13 +2798,12 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       if (clear_shader) {
          blake3_hash id;
          _mesa_blake3_compute(clear_shader->code, clear_shader->code_size, id);
-         if (!powervr_tb_inc32(&batch->diag.clear_draws))
-            batch->diag.bad = true;
+         powervr_tb_count(&batch->diag, &batch->diag.clear_draws);
          powervr_tb_note_fs(batch, POWERVR_TB_CLEAR, id,
                             clear_shader->code_size,
                             clear_shader->entry_offset);
-      } else if (!powervr_tb_inc32(&batch->diag.nofs_draws)) {
-         batch->diag.bad = true;
+      } else {
+         powervr_tb_count(&batch->diag, &batch->diag.nofs_draws);
       }
    }
 

@@ -83,7 +83,7 @@ struct powervr_variant_key {
    uint8_t vs_ubo_inline;
    uint8_t fs_ubo_inline;
    uint8_t cs_ubo_inline;
-   uint8_t fs_meta;
+   uint8_t fs_no_alpha_to_one;
    uint8_t fs_skip_filtered;
    uint8_t fs_1x_no_a2c;
    uint8_t logicop_enable;

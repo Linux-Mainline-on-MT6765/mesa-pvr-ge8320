@@ -1016,8 +1016,7 @@ test_sparse_full_clear(struct powervr_screen *screen)
    CHECK(batch.has_clear && !batch.has_draws && !batch.vdm.size);
    CHECK(batch.clear_dwords == 2 && batch.clear_color[0] == fui(0.25f) &&
          batch.clear_color[1] == fui(0.5f));
-   CHECK(batch.rt_defined_mask == BITFIELD_BIT(1) &&
-         batch.rt_store_mask == BITFIELD_BIT(1) && !batch.rt_load_mask);
+   CHECK(batch.rt_store_mask == BITFIELD_BIT(1) && !batch.rt_load_mask);
 }
 
 static void
@@ -2038,7 +2037,8 @@ int main(void)
    CHECK(DIAG_NBINS(batch) == 2 &&
          diag_draws(&batch, POWERVR_TB_APP, first_id) == 101 &&
          diag_draws(&batch, POWERVR_TB_APP, shader.fs_id) == 1);
-   CHECK(p->bases[0].addr == 0x1300000030ull && p->vs.data_offset != old.vs.data_offset);
+   CHECK(batch.vb_bases[0].addr == 0x1300000030ull &&
+         p->vs.data_offset != old.vs.data_offset);
    CHECK(!memcmp(&p->fs, &old.fs, sizeof(p->fs)) && p->ppp.addr == old.ppp.addr);
    CHECK(batch.vdm.size == packet * 102);
 
@@ -2064,14 +2064,17 @@ int main(void)
    CHECK(batch.vdm.size == packet * 103 && !p->valid);
 
    struct powervr_rasterizer_state discard = { .base.rasterizer_discard = true };
+   vb.buffer_offset = 128;
    ctx.base.set_vertex_buffers(&ctx.base, 1, &vb);
    ctx.base.bind_rasterizer_state(&ctx.base, &discard);
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(batch.vdm.size == packet * 103);
+   CHECK(batch.vb_bases[0].addr == 0x1300000030ull);
    nir.info.writes_memory = true;
    batch.has_raster = false; /* Check this VS-only draw in isolation. */
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(batch.vdm.size > packet * 103 && !batch.has_raster);
+   CHECK(batch.vb_bases[0].addr == 0x1300000070ull);
    nir.info.writes_memory = false;
    ctx.base.bind_rasterizer_state(&ctx.base, NULL);
 

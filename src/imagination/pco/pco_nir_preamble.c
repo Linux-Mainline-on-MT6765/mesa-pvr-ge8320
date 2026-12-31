@@ -66,9 +66,7 @@ gallium_ubo_binding(const nir_intrinsic_instr *intr, const pco_common_data *comm
 
 static bool vertex_can_move(const nir_instr *instr, const void *data)
 {
-   /* The vertex descriptor can run even on an all-restart draw. Never
-    * introduce an unchecked memory access when there are no invocations.
-    */
+   /* A descriptor kick on an all-restart draw must not add unchecked reads. */
    if (instr->type != nir_instr_type_intrinsic)
       return instr->type != nir_instr_type_tex;
 
@@ -80,9 +78,7 @@ static bool vertex_can_move(const nir_instr *instr, const void *data)
    if (!binding)
       return false;
 
-   /* Gallium sizes the inline bank for all constant CB0 accesses, including
-    * those in the preamble. Indirect reads have no such layout proof.
-    */
+   /* The inline bank covers all constant CB0 accesses, not indirect ones. */
    return binding->ubo_range_checked ||
           (binding->is_inline_ubo && nir_src_is_const(intr->src[0]) &&
            nir_src_is_const(intr->src[1]));
@@ -90,10 +86,8 @@ static bool vertex_can_move(const nir_instr *instr, const void *data)
 
 static float instr_cost(nir_instr *instr, const void *data)
 {
-   /* Replacing a shared-register source with another shared-register source
-    * doesn't save an entry instruction. Such sources can still move as part
-    * of useful computations. Leave the Vulkan cost model unchanged.
-    */
+   /* For Gallium, shared-register copies save no entry instructions on
+    * their own, but can move as part of a profitable computation. */
    const pco_common_data *common = data;
    if (common && instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -148,11 +142,7 @@ static bool avoid_instr(const nir_instr *instr, UNUSED const void *data)
 {
    switch (instr->type) {
    case nir_instr_type_alu:
-      /* Keep vec/mov out of preamble candidates so constant lanes (such as
-       * packed descriptor set/binding handles in vec2(desc, dyn_elem)) stay
-       * compile-time constants instead of becoming load_preamble. Uniform
-       * non-constant components are still hoisted individually.
-       */
+      /* Keep packed descriptor lanes constant; hoist uniform lanes separately. */
       return nir_op_is_vec_or_mov(nir_instr_as_alu(instr)->op);
 
    case nir_instr_type_intrinsic:
@@ -173,9 +163,7 @@ is_load_num_workgroups(UNUSED nir_builder *b,
 
 static bool opt_preamble(nir_shader *shader, pco_data *data, bool gallium)
 {
-   /* Compute preambles run in the shared-register update kernel before
-    * per-workgroup coefficients (such as num_workgroups) are populated.
-    */
+   /* Compute preambles run before num_workgroups is populated. */
    if (shader->info.stage == MESA_SHADER_COMPUTE &&
        nir_shader_intrinsics_pass(shader,
                                   is_load_num_workgroups,
@@ -184,10 +172,8 @@ static bool opt_preamble(nir_shader *shader, pco_data *data, bool gallium)
       return false;
 
    nir_opt_preamble_options options = {
-      /* DrawID, BaseVertex and BaseInstance are vertex inputs populated by
-       * the vertex fetch program, after the graphics preamble runs. In
-       * particular, an indirect batch can change them between draws without
-       * rerunning the preamble. */
+      /* Vertex fetch runs after the preamble; indirect draws can change
+       * DrawID, BaseVertex and BaseInstance without another preamble kick. */
       .drawid_uniform = false,
       .subgroup_size_uniform = true,
       .load_workgroup_size_allowed = true,

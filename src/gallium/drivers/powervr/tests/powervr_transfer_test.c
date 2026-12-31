@@ -155,7 +155,7 @@ check_buffer_map_cache(void)
    struct pipe_transfer *transfer;
 
    reset();
-   CHECK(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+   CHECK(powervr_resource_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
                               &transfer) == backing + box.x);
    const int idle_fd = last_export_fd;
    powervr_transfer_unmap(&ctx.base, transfer);
@@ -166,12 +166,12 @@ check_buffer_map_cache(void)
     * nonblocking request. A successful remap must enter a fresh epoch.
     */
    deny_order = true;
-   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0,
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 0,
                                PIPE_MAP_WRITE | PIPE_MAP_DONTBLOCK, &box,
                                &transfer));
    CHECK(!transfer && count_order == 2 && last_dontblock && count_dma == 2);
    deny_order = false;
-   CHECK(powervr_buffer_map(&ctx.base, &res.base, 0,
+   CHECK(powervr_resource_map(&ctx.base, &res.base, 0,
                               PIPE_MAP_WRITE | PIPE_MAP_FLUSH_EXPLICIT, &box,
                               &transfer) == backing + box.x);
    powervr_transfer_flush_region(&ctx.base, transfer, &flush);
@@ -184,7 +184,7 @@ check_buffer_map_cache(void)
 
    /* Late sharing keeps using the external BO path and its sync ioctls. */
    shared = true;
-   CHECK(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+   CHECK(powervr_resource_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
                               &transfer));
    powervr_transfer_unmap(&ctx.base, transfer);
    CHECK(count_order == 4 && count_maps == 2 && count_exports == 2 &&
@@ -197,17 +197,17 @@ check_buffer_map_cache(void)
    const struct pipe_box whole = { .width = sizeof(backing), .height = 1, .depth = 1 };
    const unsigned discard = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
    deny_order = true;
-   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE,
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE,
                                &whole, &transfer));
-   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, discard | PIPE_MAP_DONTBLOCK,
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 0, discard | PIPE_MAP_DONTBLOCK,
                                &whole, &transfer));
    CHECK(!count_orphans);
-   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, discard, &whole, &transfer));
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 0, discard, &whole, &transfer));
    CHECK(count_orphans == 1);
 
    reset();
    deny_sync = EIO;
-   CHECK(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
                                &transfer));
    CHECK(!transfer && count_dma == 1 && count_unmaps == 1 &&
           fcntl(last_export_fd, F_GETFD) == -1 && errno == EBADF);
@@ -361,7 +361,7 @@ int main(void)
    const uint64_t off = powervr_layout_element_offset(&res.layout, 1, 1, 0, 2, 1);
    struct pipe_transfer *transfer;
    reset();
-   uint8_t *map = powervr_texture_map(&ctx.base, &res.base, 1,
+   uint8_t *map = powervr_resource_map(&ctx.base, &res.base, 1,
       PIPE_MAP_WRITE | PIPE_MAP_FLUSH_EXPLICIT, &box, &transfer);
    CHECK(map && !count_order && count_maps == 1 && !count_dma);
    memset(map, 0x88, 4);
@@ -375,13 +375,13 @@ int main(void)
    CHECK(count_order == 1 && count_unmaps == 1 && !failed);
 
    reset();
-   CHECK(powervr_texture_map(&ctx.base, &res.base, 1,
+   CHECK(powervr_resource_map(&ctx.base, &res.base, 1,
       PIPE_MAP_WRITE | PIPE_MAP_FLUSH_EXPLICIT, &box, &transfer));
    powervr_transfer_unmap(&ctx.base, transfer);
    CHECK(!count_order && !count_dma && count_unmaps == 1);
 
    reset();
-   map = powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
+   map = powervr_resource_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                              &transfer);
    CHECK(map && !count_order);
    memset(map, 0x99, 4);
@@ -392,19 +392,19 @@ int main(void)
 
    reset();
    deny_map = true;
-   CHECK(!powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                                &transfer));
    CHECK(!transfer && count_maps == 1 && !count_order && !count_dma);
 
    reset();
    deny_staging = true;
-   CHECK(!powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                                &transfer));
    CHECK(!transfer && count_maps == 1 && count_unmaps == 1 && !count_order &&
           !count_dma && !failed);
 
    reset();
-   map = powervr_texture_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
+   map = powervr_resource_map(&ctx.base, &res.base, 1, PIPE_MAP_WRITE, &box,
                              &transfer);
    CHECK(map && !count_order);
    memset(map, 0x99, 4);
@@ -413,7 +413,7 @@ int main(void)
 
    reset();
    deny_order = true;
-   CHECK(!powervr_texture_map(&ctx.base, &res.base, 1,
+   CHECK(!powervr_resource_map(&ctx.base, &res.base, 1,
                                PIPE_MAP_WRITE | PIPE_MAP_DONTBLOCK, &box,
                                &transfer));
    CHECK(!transfer && count_order == 1 && last_dontblock && !count_maps);
@@ -426,7 +426,7 @@ int main(void)
       res.base.bind = i == 3 ? PIPE_BIND_SHARED : 0;
       if (i == 2)
          usage |= PIPE_MAP_READ;
-      CHECK(powervr_texture_map(&ctx.base, &res.base, 1, usage, &box,
+      CHECK(powervr_resource_map(&ctx.base, &res.base, 1, usage, &box,
                                  &transfer));
       CHECK(count_order == 1);
       powervr_transfer_unmap(&ctx.base, transfer);

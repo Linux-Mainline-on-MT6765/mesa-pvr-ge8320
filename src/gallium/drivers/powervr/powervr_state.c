@@ -40,7 +40,7 @@ powervr_bind_blend_state(struct pipe_context *pctx, void *state)
 }
 
 static void
-powervr_delete_blend_state(struct pipe_context *pctx, void *state)
+powervr_delete_plain_state(struct pipe_context *pctx, void *state)
 {
    FREE(state);
 }
@@ -66,12 +66,6 @@ powervr_bind_dsa_state(struct pipe_context *pctx, void *state)
 
    ctx->dsa = state;
    powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
-}
-
-static void
-powervr_delete_dsa_state(struct pipe_context *pctx, void *state)
-{
-   FREE(state);
 }
 
 static void *
@@ -105,12 +99,6 @@ powervr_bind_rasterizer_state(struct pipe_context *pctx, void *state)
    ctx->scissor_enabled = ctx->rasterizer && ctx->rasterizer->base.scissor;
 }
 
-static void
-powervr_delete_rasterizer_state(struct pipe_context *pctx, void *state)
-{
-   FREE(state);
-}
-
 static void *
 powervr_create_vertex_elements_state(struct pipe_context *pctx,
                                      unsigned count,
@@ -141,12 +129,6 @@ powervr_bind_vertex_elements_state(struct pipe_context *pctx, void *state)
     * PDS recipe, which is re-keyed and repatched per draw.
     */
    powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY | POWERVR_DIRTY_VSHAPE);
-}
-
-static void
-powervr_delete_vertex_elements_state(struct pipe_context *pctx, void *state)
-{
-   FREE(state);
 }
 
 static void
@@ -401,19 +383,19 @@ void powervr_state_init(struct pipe_context *pctx)
 {
    pctx->create_blend_state = powervr_create_blend_state;
    pctx->bind_blend_state = powervr_bind_blend_state;
-   pctx->delete_blend_state = powervr_delete_blend_state;
+   pctx->delete_blend_state = powervr_delete_plain_state;
 
    pctx->create_depth_stencil_alpha_state = powervr_create_dsa_state;
    pctx->bind_depth_stencil_alpha_state = powervr_bind_dsa_state;
-   pctx->delete_depth_stencil_alpha_state = powervr_delete_dsa_state;
+   pctx->delete_depth_stencil_alpha_state = powervr_delete_plain_state;
 
    pctx->create_rasterizer_state = powervr_create_rasterizer_state;
    pctx->bind_rasterizer_state = powervr_bind_rasterizer_state;
-   pctx->delete_rasterizer_state = powervr_delete_rasterizer_state;
+   pctx->delete_rasterizer_state = powervr_delete_plain_state;
 
    pctx->create_vertex_elements_state = powervr_create_vertex_elements_state;
    pctx->bind_vertex_elements_state = powervr_bind_vertex_elements_state;
-   pctx->delete_vertex_elements_state = powervr_delete_vertex_elements_state;
+   pctx->delete_vertex_elements_state = powervr_delete_plain_state;
 
    pctx->resource_release = u_default_resource_release;
    pctx->sampler_view_release = u_default_sampler_view_release;

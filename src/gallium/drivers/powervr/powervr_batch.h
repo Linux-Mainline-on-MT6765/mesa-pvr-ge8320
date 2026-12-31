@@ -100,7 +100,6 @@ struct powervr_prepared_draw {
    enum mesa_prim prim;
    bool clip_halfz;
    uint32_t resolved;
-   pvr_dev_addr_t bases[PIPE_MAX_ATTRIBS];
    struct powervr_vs_pds_out vs;
    uint32_t base_instance, base_vertex;
    bool has_vs_desc;
@@ -149,6 +148,11 @@ struct powervr_batch_diag {
 
 struct powervr_batch {
    struct powervr_prepared_draw prepared;
+   /* Draw preparation writes these in place after pinning the resource.
+    * Only the staged resolved mask controls reuse; a failed draw either
+    * invalidates prepared state or loses the recording batch.
+    */
+   pvr_dev_addr_t vb_bases[PIPE_MAX_ATTRIBS];
    struct powervr_context *ctx;
    struct powervr_batch_diag diag;
 
@@ -196,13 +200,7 @@ struct powervr_batch {
     * PBE write.
     */
    bool has_blend;
-   /* Color tile contents that are known to be defined (a full clear or a
-    * draw that stored them) and that must be loaded from memory before
-    * shading. Indexed by Gallium color buffer slot.
-    */
-   uint32_t rt_defined_mask;
-   /* Which render targets received writes / need their stored contents
-    * loaded, indexed by Gallium color buffer slot. */
+   /* Color slots written in this pass and slots needing an initial load. */
    uint32_t rt_store_mask;
    uint32_t rt_load_mask;
    /* End-of-pass hints only. These must never change spill/restore state. */
@@ -242,13 +240,13 @@ void powervr_tb_log_job(struct powervr_batch *batch);
 void powervr_tb_end_frame(struct powervr_context *ctx);
 void powervr_tb_invalidate(struct powervr_context *ctx);
 
-static inline bool
-powervr_tb_inc32(uint32_t *value)
+static inline void
+powervr_tb_count(struct powervr_batch_diag *diag, uint32_t *count)
 {
-   if (*value == UINT32_MAX)
-      return false;
-   (*value)++;
-   return true;
+   if (*count == UINT32_MAX)
+      diag->bad = true;
+   else
+      (*count)++;
 }
 
 static inline void

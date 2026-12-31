@@ -30,9 +30,12 @@
 
 #include "hwdef/rogue_hw_defs.h"
 
-#include "pvr_csb_enum_helpers.h"
 #include "pvr_macros.h"
+#include "pvr_rogue_render.h"
 #include "pvr_types.h"
+
+/* The external TB-X606F packet fixture also builds against older trees. */
+#define PVR_PBE_STARTPOS_BIT0 PVR_ROGUE_PBE_STARTPOS_BIT0
 
 enum pvr_pbe_gamma {
    PVR_PBE_GAMMA_NONE,
@@ -63,18 +66,6 @@ struct pvr_pbe_surf_params {
    /* nr_components can be retrieved using vk_format_get_nr_components(). */
    uint32_t nr_components;
 
-   /* When an RT of MRT is packed using less USC outputs, this flag needs to be
-    * setup to true.
-    *
-    * Currently, this flag is only considered when has_usc_f16_sop is enabled.
-    * And it needs to be true when a render target by default should use F16
-    * USC channel but uses U8 channel instead for squeezing into on-chip MRT.
-    *
-    * It is better to make this member with FF_ACCUMFORMAT type or, at least,
-    * describe USC channel size. But for now, only use this flag for
-    * simplicity.
-    */
-
    pvr_dev_addr_t addr;
    enum pvr_memlayout mem_layout;
    uint32_t stride;
@@ -103,7 +94,7 @@ struct pvr_pbe_render_params {
    uint32_t max_y_clip;
 
    /* Start position of pixels to be read within 128bit USC output buffer. */
-   enum pvr_pbe_source_start_pos source_start;
+   enum pvr_rogue_pbe_source_start source_start;
 
    /* 9-bit slice number to be used when memlayout is 3D twiddle. */
    uint32_t slice;
@@ -113,11 +104,6 @@ struct pvr_pbe_render_params {
 };
 
 #ifdef PVR_PER_ARCH
-
-void PVR_PER_ARCH(pbe_pack_empty_state)(
-   uint32_t words[static const ROGUE_NUM_PBESTATE_STATE_WORDS]);
-
-#   define pvr_arch_pbe_pack_empty_state PVR_PER_ARCH(pbe_pack_empty_state)
 
 void PVR_PER_ARCH(pbe_pack_state)(
    const struct pvr_device_info *dev_info,
@@ -141,17 +127,8 @@ void PVR_PER_ARCH(pbe_get_src_format_and_gamma)(
 #   define pvr_arch_pbe_get_src_format_and_gamma \
       PVR_PER_ARCH(pbe_get_src_format_and_gamma)
 
-void PVR_PER_ARCH(setup_tiles_in_flight)(
-   const struct pvr_device_info *dev_info,
-   const struct pvr_device_runtime_info *dev_runtime_info,
-   uint32_t msaa_mode,
-   uint32_t pixel_width,
-   bool paired_tiles,
-   uint32_t max_tiles_in_flight,
-   uint32_t *const isp_ctl_out,
-   uint32_t *const pixel_ctl_out);
-
-#   define pvr_arch_setup_tiles_in_flight PVR_PER_ARCH(setup_tiles_in_flight)
+/* Keep the spelling used by the external packet fixture. */
+#   define pvr_arch_setup_tiles_in_flight pvr_rogue_calc_tiles_in_flight
 
 #endif /* PVR_PER_ARCH */
 
