@@ -215,19 +215,22 @@ check_buffer_map_cache(void)
    CHECK(count_unmaps == 1);
 }
 
-/* Upload one glyph to a linear square RGBA8 atlas held by pool[index]. */
+/* Upload one glyph to a linear RGBA8 atlas held by pool[index]. */
 static void
-upload_glyph(struct powervr_context *ctx, unsigned index, unsigned size)
+upload_glyph_rect(struct powervr_context *ctx, unsigned index,
+                  unsigned width, unsigned height)
 {
    static const uint32_t glyph[4] = { 0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10 };
    const struct pipe_box box = { .x = 5, .y = 7, .width = 2, .height = 2, .depth = 1 };
    struct powervr_resource res = { .bo = &pool[index] };
 
-   CHECK(powervr_layout_init(&res.layout, PIPE_FORMAT_B8G8R8A8_UNORM, size,
-                              size, 1, 1, 0, false, 4096, 1));
+   CHECK(powervr_layout_init(&res.layout, PIPE_FORMAT_B8G8R8A8_UNORM, width,
+                              height, 1, 1, 0, false, 4096, 1));
    res.base.target = PIPE_TEXTURE_2D;
    res.base.format = PIPE_FORMAT_B8G8R8A8_UNORM;
-   res.base.width0 = res.base.height0 = size;
+   res.base.bind = PIPE_BIND_SAMPLER_VIEW;
+   res.base.width0 = width;
+   res.base.height0 = height;
    res.base.depth0 = res.base.array_size = 1;
    res.size = pool[index].size = res.layout.total_size;
    pipe_reference_init(&res.base.reference, 1);
@@ -240,6 +243,12 @@ upload_glyph(struct powervr_context *ctx, unsigned index, unsigned size)
    const uint32_t *texel = (const uint32_t *)(pool_backing +
       powervr_layout_element_offset(&res.layout, 0, 0, 0, 5, 8));
    CHECK(texel[0] == glyph[2] && texel[1] == glyph[3]);
+}
+
+static void
+upload_glyph(struct powervr_context *ctx, unsigned index, unsigned size)
+{
+   upload_glyph_rect(ctx, index, size, size);
 }
 
 static void
@@ -298,7 +307,7 @@ check_idle_map_budget(void)
       check_budget(&ctx);
    }
 
-   /* An image above the per-BO limit is never kept and evicts nothing. */
+   /* A single image as large as the entire budget still stays out. */
    const uint64_t before = ctx.idle_map_bytes;
    const unsigned unmaps = count_unmaps;
    upload_glyph(&ctx, 0, 2048);
@@ -328,6 +337,53 @@ check_idle_map_budget(void)
    CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
    check_budget(&ctx);
    CHECK(!failed);
+
+   /* A large private texture and a 1 MiB upload don't both fit. Keep
+    * the large mapping hot without skipping ordering or sync epochs.
+    */
+   reset();
+   for (unsigned i = 0; i < 10; i++) {
+      upload_glyph(&ctx, 0, 2000);
+      upload_glyph(&ctx, 1, 512);
+      CHECK(pool_maps[0] == 1 && !pool_maps[1]);
+      check_budget(&ctx);
+   }
+   CHECK(count_order == 20 && count_maps == 11 && count_exports == 11 && count_unmaps == 10);
+
+   /* A second miss without reuse can reclaim the large mapping. */
+   upload_glyph(&ctx, 1, 512);
+   CHECK(!pool_maps[0] && pool_maps[1] == 1);
+   shared = true;
+   upload_glyph(&ctx, 0, 2000);
+   CHECK(!pool_maps[0] && pool_maps[1] == 1);
+   check_budget(&ctx);
+   powervr_transfer_cache_fini(&ctx);
+   CHECK(!failed && count_maps == count_unmaps);
+   check_budget(&ctx);
+
+   /* S (1 MiB) and A (12 MiB) fit. B (8 MiB) cannot coexist with A,
+    * so bypass B without evicting S first, even on repeated cycles.
+    */
+   reset();
+   for (unsigned i = 0; i < 10; i++) {
+      upload_glyph(&ctx, 0, 512);
+      upload_glyph_rect(&ctx, 1, 2048, 1536);
+      upload_glyph_rect(&ctx, 2, 2048, 1024);
+      CHECK(pool_maps[0] == 1 && pool_maps[1] == 1 && !pool_maps[2]);
+      CHECK(ctx.idle_map_bytes == 13 * MIB);
+      check_budget(&ctx);
+   }
+   CHECK(count_order == 30 && count_maps == 12 && count_exports == 12 && count_unmaps == 10);
+
+   /* A 4 MiB replacement fits beside a just-used A by evicting only S. */
+   upload_glyph_rect(&ctx, 1, 2048, 1536);
+   upload_glyph(&ctx, 3, 1024);
+   CHECK(!pool_maps[0] && pool_maps[1] == 1 && pool_maps[3] == 1);
+   CHECK(ctx.idle_map_bytes == POWERVR_IDLE_MAP_TOTAL_BYTES);
+   check_budget(&ctx);
+   powervr_transfer_cache_fini(&ctx);
+   CHECK(!failed && count_maps == count_unmaps);
+   check_budget(&ctx);
    free(pool_backing);
 }
 

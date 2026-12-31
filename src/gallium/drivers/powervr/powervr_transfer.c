@@ -46,11 +46,10 @@ struct powervr_cpu_access {
    bool cacheable;
 };
 
-/* Largest BO whose idle mapping is kept: a 1024x1024 RGBA8 glyph atlas takes
- * 4 MiB, while a full-screen image stays out. The total bounds what one
- * context can pin, since a cached mapping also outlives its resource.
+/* A mapping can outlive its resource. Allow large linear texture uploads
+ * to use the same fixed budget, not an additional set of pinned BOs.
  */
-#define POWERVR_IDLE_MAP_MAX_BYTES (UINT64_C(8) << 20)
+#define POWERVR_IDLE_MAP_NORMAL_BYTES (UINT64_C(8) << 20)
 #define POWERVR_IDLE_MAP_TOTAL_BYTES (UINT64_C(16) << 20)
 
 struct powervr_transfer {
@@ -235,10 +234,19 @@ powervr_idle_map_allowed(const struct powervr_resource *res)
    const unsigned special_storage = PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
       PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER;
 
-   return res->bo && !(res->base.flags & special_storage) &&
-          !(res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
-          !pvr_drm_bo_is_shared(res->bo) &&
-          pvr_drm_bo_size(res->bo) <= POWERVR_IDLE_MAP_MAX_BYTES;
+   if (!res->bo || (res->base.flags & special_storage) ||
+       (res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) ||
+       pvr_drm_bo_is_shared(res->bo))
+      return false;
+
+   /* Updating a compositor texture from SHM can fault every page again
+    * after unmap. Keep room for small maps; don't admit a whole-budget BO.
+    */
+   const uint64_t size = pvr_drm_bo_size(res->bo);
+   return size <= POWERVR_IDLE_MAP_NORMAL_BYTES ||
+          (size < POWERVR_IDLE_MAP_TOTAL_BYTES &&
+           res->base.target == PIPE_TEXTURE_2D && !res->layout.twiddled &&
+           (res->base.bind & PIPE_BIND_SAMPLER_VIEW));
 }
 
 void
@@ -269,10 +277,26 @@ powervr_cpu_cache_idle(struct powervr_context *ctx,
       return;
 
    const uint64_t size = pvr_drm_bo_size(cpu->bo);
-   assert(size <= POWERVR_IDLE_MAP_MAX_BYTES);
+   assert(size < POWERVR_IDLE_MAP_TOTAL_BYTES);
 
+   const struct powervr_idle_map *recent = NULL;
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
-      if (ctx->idle_maps[i].bo == cpu->bo)
+      const struct powervr_idle_map *slot = &ctx->idle_maps[i];
+      if (slot->bo == cpu->bo)
+         return;
+      if (slot->bo && slot->last_use == ctx->idle_map_clock)
+         recent = slot;
+   }
+
+   /* Decide before evicting anything: if even the most recent large map
+    * alone cannot coexist with this one, dropping older maps is pointless.
+    * Advance the clock on bypass so a second miss can reclaim the space.
+    */
+   const uint64_t now = ++ctx->idle_map_clock;
+   if (recent && ctx->idle_map_bytes + size > POWERVR_IDLE_MAP_TOTAL_BYTES) {
+      const uint64_t recent_size = pvr_drm_bo_size(recent->bo);
+      if (recent_size > POWERVR_IDLE_MAP_NORMAL_BYTES &&
+          recent_size + size > POWERVR_IDLE_MAP_TOTAL_BYTES)
          return;
    }
 
@@ -293,6 +317,7 @@ powervr_cpu_cache_idle(struct powervr_context *ctx,
       }
       if (idle && ctx->idle_map_bytes + size <= POWERVR_IDLE_MAP_TOTAL_BYTES)
          break;
+
       powervr_evict_idle_map(ctx, oldest);
    }
 
@@ -301,7 +326,7 @@ powervr_cpu_cache_idle(struct powervr_context *ctx,
       .bo = cpu->bo,
       .map = cpu->map,
       .fd = cpu->fd,
-      .last_use = ++ctx->idle_map_clock,
+      .last_use = now,
    };
    ctx->idle_map_bytes += size;
    cpu->map = NULL;
