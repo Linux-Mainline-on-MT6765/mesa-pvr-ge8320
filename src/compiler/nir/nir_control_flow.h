@@ -141,6 +141,9 @@ nir_cursor nir_cf_extract(nir_cf_list *extracted, nir_cursor begin,
 
 nir_cursor nir_cf_reinsert(nir_cf_list *cf_list, nir_cursor cursor);
 
+/* Inline direct calls, consuming non-entrypoint bodies at their last use. */
+bool nir_inline_functions_and_remove_non_entrypoints(nir_shader *shader);
+
 void nir_cf_delete(nir_cf_list *cf_list);
 
 void nir_cf_list_clone(nir_cf_list *dst, nir_cf_list *src, nir_cf_node *parent,

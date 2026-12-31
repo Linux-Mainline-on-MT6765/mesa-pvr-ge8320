@@ -23,6 +23,7 @@
 
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "nir_xfb_info.h"
 #include "gl_nir.h"
 #include "gl_nir_linker.h"
@@ -147,15 +148,8 @@ gl_nir_inline_functions(const struct pipe_caps *caps, nir_shader *shader)
     */
    NIR_PASS(_, shader, nir_lower_variable_initializers, nir_var_all);
    NIR_PASS(_, shader, nir_lower_returns);
-   NIR_PASS(_, shader, nir_inline_functions);
+   NIR_PASS(_, shader, nir_inline_functions_and_remove_non_entrypoints);
    NIR_PASS(_, shader, nir_opt_deref);
-
-   /* We set func->is_entrypoint after nir_function_create if the function
-    * is named "main", so we can use nir_remove_non_entrypoints() for this.
-    * Now that we have inlined everything remove all of the functions except
-    * func->is_entrypoint.
-    */
-   nir_remove_non_entrypoints(shader);
 
    /* Now that functions have been inlined remove deref_texture_src intrinisic
     * as we can now see if the texture source is bindless or not.

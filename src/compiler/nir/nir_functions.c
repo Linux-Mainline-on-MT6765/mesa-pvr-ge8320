@@ -97,22 +97,19 @@ fixup_cast_deref_mode(nir_deref_instr *deref)
    }
 }
 
-nir_def *
-nir_inline_function_impl(struct nir_builder *b,
-                         const nir_function_impl *impl,
-                         nir_def **params,
-                         struct hash_table *shader_var_remap)
+static nir_def *
+inline_function_body(nir_builder *b, nir_function_impl *body,
+                     unsigned num_params, nir_def **params,
+                     struct hash_table *shader_var_remap)
 {
-   nir_function_impl *copy = nir_function_impl_clone(b->shader, impl);
-
-   exec_list_append(&b->impl->locals, &copy->locals);
+   exec_list_append(&b->impl->locals, &body->locals);
 
    /* Normally, NIR function returns are deref based, but for bindgen, we use a
     * sideband here to let us lower derefs ahead-of-time.
     */
    nir_def *ret_val = NULL;
 
-   nir_foreach_block(block, copy) {
+   nir_foreach_block(block, body) {
       nir_foreach_instr_safe(instr, block) {
          switch (instr->type) {
          case nir_instr_type_deref: {
@@ -131,9 +128,8 @@ nir_inline_function_impl(struct nir_builder *b,
             if (deref->deref_type != nir_deref_type_var)
                break;
 
-            /* We don't need to remap function variables.  We already cloned
-             * them as part of nir_function_impl_clone and appended them to
-             * b->impl->locals.
+            /* Function locals already belong to this body (cloned or moved)
+             * and were appended to b->impl->locals above.
              */
             if (deref->var->data.mode == nir_var_function_temp)
                break;
@@ -165,7 +161,7 @@ nir_inline_function_impl(struct nir_builder *b,
                nir_instr_remove(&intr->instr);
             } else if (intr->intrinsic == nir_intrinsic_load_param) {
                unsigned param_idx = nir_intrinsic_param_idx(intr);
-               assert(param_idx < impl->function->num_params);
+               assert(param_idx < num_params);
                nir_def_replace(&intr->def, params[param_idx]);
             }
             break;
@@ -182,36 +178,49 @@ nir_inline_function_impl(struct nir_builder *b,
       }
    }
 
-   bool nest_if = function_ends_in_jump(copy);
+   bool nest_if = function_ends_in_jump(body);
 
    /* Pluck the body out of the function and place it here */
-   nir_cf_list body;
-   nir_cf_list_extract(&body, &copy->body);
+   nir_cf_list extracted;
+   nir_cf_list_extract(&extracted, &body->body);
 
    if (nest_if) {
       nir_if *cf = nir_push_if(b, nir_imm_true(b));
-      nir_cf_reinsert(&body, nir_after_cf_list(&cf->then_list));
+      nir_cf_reinsert(&extracted, nir_after_cf_list(&cf->then_list));
       nir_pop_if(b, cf);
    } else {
       /* Insert a nop at the cursor so we can keep track of where things are as
        * we add/remove stuff from the CFG.
        */
       nir_intrinsic_instr *nop = nir_nop(b);
-      nir_cf_reinsert(&body, nir_before_instr(&nop->instr));
+      nir_cf_reinsert(&extracted, nir_before_instr(&nop->instr));
       b->cursor = nir_instr_remove(&nop->instr);
    }
 
    return ret_val;
 }
 
-static bool inline_function_impl(nir_function_impl *impl, struct set *inlined);
+nir_def *
+nir_inline_function_impl(nir_builder *b, const nir_function_impl *impl,
+                         nir_def **params, struct hash_table *shader_var_remap)
+{
+   return inline_function_body(b, nir_function_impl_clone(b->shader, impl),
+                               impl->function->num_params, params, shader_var_remap);
+}
+
+struct inline_functions_state {
+   struct set *inlined;
+   struct hash_table *calls_left;
+};
+
+static bool inline_function_impl(nir_function_impl *, struct inline_functions_state *);
 
 static bool
 inline_functions_pass(nir_builder *b,
                       nir_instr *instr,
                       void *cb_data)
 {
-   struct set *inlined = cb_data;
+   struct inline_functions_state *state = cb_data;
    if (instr->type != nir_instr_type_call)
       return false;
 
@@ -230,7 +239,7 @@ inline_functions_pass(nir_builder *b,
    }
 
    /* Make sure that the function we're calling is already inlined */
-   inline_function_impl(call->callee->impl, inlined);
+   inline_function_impl(call->callee->impl, state);
 
    b->cursor = nir_instr_remove(&call->instr);
 
@@ -245,26 +254,42 @@ inline_functions_pass(nir_builder *b,
       params[i] = call->params[i].ssa;
    }
 
-   nir_inline_function_impl(b, call->callee->impl, params, NULL);
+   bool consume = false;
+   if (state->calls_left && !call->callee->is_entrypoint) {
+      struct hash_entry *entry = _mesa_hash_table_search(state->calls_left, call->callee);
+      assert(entry && entry->data);
+      const uintptr_t remaining = (uintptr_t)entry->data - 1;
+      entry->data = (void *)remaining;
+      consume = remaining == 0;
+   }
+
+   /* The callee no longer contains any calls to clone.  At its last use,
+    * move its body instead: no other caller will read the original.
+    */
+   if (consume) {
+      inline_function_body(b, call->callee->impl, num_params, params, NULL);
+   } else {
+      nir_inline_function_impl(b, call->callee->impl, params, NULL);
+   }
    STACK_ARRAY_FINISH(params);
    return true;
 }
 
 static bool
-inline_function_impl(nir_function_impl *impl, struct set *inlined)
+inline_function_impl(nir_function_impl *impl, struct inline_functions_state *state)
 {
-   if (_mesa_set_search(inlined, impl))
+   if (_mesa_set_search(state->inlined, impl))
       return false; /* Already inlined */
 
    bool progress;
    progress = nir_function_instructions_pass(impl, inline_functions_pass,
-                                             nir_metadata_none, inlined);
+                                             nir_metadata_none, state);
    if (progress) {
       /* Indices are completely messed up now */
       nir_index_ssa_defs(impl);
    }
 
-   _mesa_set_add(inlined, impl);
+   _mesa_set_add(state->inlined, impl);
 
    return progress;
 }
@@ -335,19 +360,66 @@ inline_function_impl(nir_function_impl *impl, struct set *inlined)
  *     ever called within another function.  Simply requiring a single-
  *     entrypoint function shader is the best way to make it well-defined.
  */
-bool
-nir_inline_functions(nir_shader *shader)
+static bool
+inline_functions(nir_shader *shader, struct hash_table *calls_left)
 {
-   struct set *inlined = _mesa_pointer_set_create(NULL);
+   struct inline_functions_state state = {
+      .inlined = _mesa_pointer_set_create(NULL),
+      .calls_left = calls_left,
+   };
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      progress = inline_function_impl(impl, inlined) || progress;
+      progress = inline_function_impl(impl, &state) || progress;
    }
 
-   _mesa_set_destroy(inlined, NULL);
-
+   _mesa_set_destroy(state.inlined, NULL);
    return progress;
+}
+
+bool
+nir_inline_functions(nir_shader *shader)
+{
+   return inline_functions(shader, NULL);
+}
+
+bool
+nir_inline_functions_and_remove_non_entrypoints(nir_shader *shader)
+{
+   assert(shader->info.stage != MESA_SHADER_KERNEL);
+   if (exec_list_is_singular(&shader->functions))
+      return false;
+
+   /* Recursively inlining callees before copying or moving their bodies
+    * means we visit every original call site once and never clone a call.
+    */
+   struct hash_table *calls = _mesa_pointer_hash_table_create(NULL);
+   if (calls) {
+      nir_foreach_function_impl(impl, shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_call)
+                  continue;
+               nir_function *fn = nir_instr_as_call(instr)->callee;
+               struct hash_entry *entry = _mesa_hash_table_search(calls, fn);
+               if (entry) {
+                  entry->data = (void *)((uintptr_t)entry->data + 1);
+               } else if (!_mesa_hash_table_insert(calls, fn, (void *)(uintptr_t)1)) {
+                  _mesa_hash_table_destroy(calls, NULL);
+                  calls = NULL;
+                  goto inline_shader;
+               }
+            }
+         }
+      }
+   }
+
+inline_shader:
+   inline_functions(shader, calls);
+   if (calls)
+      _mesa_hash_table_destroy(calls, NULL);
+   nir_remove_non_entrypoints(shader);
+   return true;
 }
 
 struct lower_link_state {
