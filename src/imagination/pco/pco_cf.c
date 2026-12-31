@@ -136,8 +136,9 @@ static struct cf_ssa_uses
 count_cf_ssa_uses(pco_func *func, void *mem_ctx)
 {
    size_t num_ssas = func->next_ssa;
-   /* Keep the walk for trivial functions rather than allocating scratch. */
-   if (num_ssas < 2 || num_ssas > PTRDIFF_MAX || !pco_func_first_if(func))
+   /* Fragment shaders can also consume predicates in ISP feedback. */
+   if (!num_ssas || num_ssas > PTRDIFF_MAX ||
+       (!pco_func_first_if(func) && func->parent_shader->stage != MESA_SHADER_FRAGMENT))
       return (struct cf_ssa_uses){ 0 };
 
    uint8_t *count = rzalloc_size(mem_ctx, num_ssas);
@@ -235,6 +236,211 @@ static pco_instr *find_cond_def_in_prev_block(pco_if *pif, pco_ref cond,
    return NULL;
 }
 
+/* Only walk backward in the same block: these rewrites must not sink a
+ * computation across a change in the active instances.
+ */
+static pco_instr *find_local_pred_def(pco_instr *before, pco_ref ref,
+                                      const struct cf_ssa_uses *uses)
+{
+   if (!pco_ref_is_ssa(ref) || pco_ref_has_mods_set(ref) || !uses->count ||
+       ref.val >= uses->num_ssas || uses->count[ref.val] != 1)
+      return NULL;
+
+   for (pco_instr *instr = before; instr != pco_first_instr(before->parent_block);) {
+      instr = pco_prev_instr(instr);
+      if (instr->num_dests && pco_refs_are_equal(ref, instr->dest[0], true))
+         return instr;
+
+      pco_foreach_instr_dest (dest, instr) {
+         if (pco_ref_is_pred(*dest) && pco_ref_get_pred(*dest) == PCO_PRED_PE)
+            return NULL;
+      }
+   }
+
+   return NULL;
+}
+
+static bool can_sink_cmp(const pco_func *func, const pco_instr *instr)
+{
+   return instr && instr->op == PCO_OP_BCMP &&
+          pco_instr_get_tst_op_main(instr) >= PCO_TST_OP_MAIN_EQUAL &&
+          pco_instr_get_tst_op_main(instr) <= PCO_TST_OP_MAIN_LEQUAL &&
+          pco_instr_has_plain_scalar_alu_shape(instr) &&
+          ref_is_safe_to_hoist_to_prologue(func, instr->src[0]) &&
+          ref_is_safe_to_hoist_to_prologue(func, instr->src[1]);
+}
+
+/* The relational float tests do not have a complement: e.g. !(a < b)
+ * includes unordered inputs but a >= b does not. Keep those compares as
+ * data if the predicate consumer requires the inverse polarity.
+ */
+static bool cmp_pred_op(const pco_instr *cmp, bool invert,
+                        enum pco_tst_op_main *out)
+{
+   *out = pco_instr_get_tst_op_main(cmp);
+   if (!invert)
+      return true;
+
+   switch (*out) {
+   case PCO_TST_OP_MAIN_EQUAL: *out = PCO_TST_OP_MAIN_NOTEQUAL; return true;
+   case PCO_TST_OP_MAIN_NOTEQUAL: *out = PCO_TST_OP_MAIN_EQUAL; return true;
+   default: break;
+   }
+
+   enum pco_tst_type_main type = pco_instr_get_tst_type_main(cmp);
+   if (type != PCO_TST_TYPE_MAIN_U32 && type != PCO_TST_TYPE_MAIN_S32)
+      return false;
+
+   switch (*out) {
+   case PCO_TST_OP_MAIN_LESS: *out = PCO_TST_OP_MAIN_GEQUAL; return true;
+   case PCO_TST_OP_MAIN_GEQUAL: *out = PCO_TST_OP_MAIN_LESS; return true;
+   case PCO_TST_OP_MAIN_GREATER: *out = PCO_TST_OP_MAIN_LEQUAL; return true;
+   case PCO_TST_OP_MAIN_LEQUAL: *out = PCO_TST_OP_MAIN_GREATER; return true;
+   default: return false;
+   }
+}
+
+static void emit_pred_cmp(pco_builder *b, pco_instr *cmp,
+                          enum pco_tst_op_main op, enum pco_exec_cnd cc)
+{
+   pco_pcmp(b, pco_ref_pred(PCO_PRED_P0), cmp->src[0], cmp->src[1],
+            .tst_op_main = op, .tst_type_main = pco_instr_get_tst_type_main(cmp),
+            .exec_cnd = cc);
+   pco_instr_delete(cmp);
+}
+
+/* A BCMP produces a 0/~0 mask. With one such input, AND/OR followed by a
+ * zero test is equivalent to short-circuiting the truthiness of its inputs,
+ * even if the other input is not a canonical bool. Predicate both the
+ * comparison and its P0 write, so lanes that short-circuit keep their P0.
+ */
+static bool emit_cmp_logic_pred(pco_builder *b, pco_instr *logic, bool invert,
+                                const struct cf_ssa_uses *uses)
+{
+   if (!logic || logic->op != PCO_OP_LOGICAL ||
+       !pco_instr_has_plain_scalar_alu_shape(logic) ||
+       !pco_ref_is_null(logic->src[0]) || !pco_ref_is_null(logic->src[2]))
+      return false;
+
+   enum pco_logiop op = pco_instr_get_logiop(logic);
+   if (op != PCO_LOGIOP_AND && op != PCO_LOGIOP_OR)
+      return false;
+
+   pco_ref value[2] = { logic->src[1], logic->src[3] };
+   pco_instr *cmp[2] = { NULL, NULL };
+   enum pco_tst_op_main test[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!pco_ref_is_scalar(value[i]) || pco_ref_get_bits(value[i]) != 32 ||
+          pco_ref_has_mods_set(value[i]) ||
+          !ref_is_safe_to_hoist_to_prologue(b->func, value[i]))
+         return false;
+
+      pco_instr *def = find_local_pred_def(logic, value[i], uses);
+      if (can_sink_cmp(b->func, def) && cmp_pred_op(def, invert, &test[i]))
+         cmp[i] = def;
+   }
+
+   if (!cmp[0] && !cmp[1])
+      return false;
+
+   unsigned last = cmp[1] != NULL;
+   unsigned first = !last;
+   if (cmp[first]) {
+      emit_pred_cmp(b, cmp[first], test[first], PCO_EXEC_CND_E1_ZX);
+   } else {
+      pco_pcmp(b, pco_ref_pred(PCO_PRED_P0), value[first], pco_zero,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32,
+               .tst_op_main = invert ? PCO_TST_OP_MAIN_EQUAL : PCO_TST_OP_MAIN_NOTEQUAL);
+   }
+
+   bool eval_last_on_true = (op == PCO_LOGIOP_AND) != invert;
+   emit_pred_cmp(b, cmp[last], test[last],
+                 eval_last_on_true ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_Z0);
+   pco_instr_delete(logic);
+   return true;
+}
+
+/* Keep the predicate computation at the old data definition, not at the
+ * feedback instruction: sinking it across the color calculation can increase
+ * register pressure. Only carry P0 across instructions known not to observe
+ * or change it (including through post-RA expansion, e.g. no DITR fences).
+ */
+static bool can_carry_isp_pred(pco_instr *def, const pco_instr *tst)
+{
+   if (!def)
+      return false;
+
+   for (pco_instr *instr = pco_next_instr(def); instr != tst;
+        instr = pco_next_instr(instr)) {
+      switch (instr->op) {
+      case PCO_OP_BCMP:
+      case PCO_OP_BCSEL:
+      case PCO_OP_COMP:
+      case PCO_OP_FADD:
+      case PCO_OP_FEXP:
+      case PCO_OP_FLOG:
+      case PCO_OP_FMAD:
+      case PCO_OP_FMUL:
+      case PCO_OP_FRCP:
+      case PCO_OP_FRSQ:
+      case PCO_OP_MAX:
+      case PCO_OP_MBYP:
+      case PCO_OP_MIN:
+      case PCO_OP_MOV:
+      case PCO_OP_MOVI32:
+      case PCO_OP_PCK:
+      case PCO_OP_SMP:
+      case PCO_OP_VEC:
+      case PCO_OP_WDF:
+         if (pco_instr_has_default_exec(instr))
+            continue;
+         FALLTHROUGH;
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool fold_isp_predicates(pco_func *func, const struct cf_ssa_uses *uses)
+{
+   if (func->parent_shader->stage != MESA_SHADER_FRAGMENT || !uses->count)
+      return false;
+
+   bool progress = false;
+   pco_foreach_instr_in_func_safe (tst, func) {
+      if (tst->op != PCO_OP_TSTZ || pco_is_last_instr(tst) ||
+          pco_instr_get_tst_type_main(tst) != PCO_TST_TYPE_MAIN_U32 ||
+          !pco_ref_is_null(tst->dest[0]) ||
+          !pco_refs_are_equal(tst->dest[1], pco_ref_pred(PCO_PRED_P0), true) ||
+          !pco_instr_has_plain_exec(tst) || pco_instr_get_rpt(tst) != 1)
+         continue;
+
+      pco_instr *feedback = pco_next_instr(tst);
+      if ((feedback->op != PCO_OP_ALPHAF && feedback->op != PCO_OP_DEPTHF) ||
+          pco_instr_get_exec_cnd(feedback) != PCO_EXEC_CND_E1_Z1)
+         continue;
+
+      pco_instr *def = find_local_pred_def(tst, tst->src[0], uses);
+      if (!can_carry_isp_pred(def, tst))
+         continue;
+
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(def));
+      enum pco_tst_op_main op;
+      if (can_sink_cmp(func, def) && cmp_pred_op(def, true, &op))
+         emit_pred_cmp(&b, def, op, PCO_EXEC_CND_E1_ZX);
+      else if (!emit_cmp_logic_pred(&b, def, true, uses))
+         continue;
+
+      /* Preserve P0 = !discard, even for any later predicate readers. */
+      pco_instr_delete(tst);
+      progress = true;
+   }
+
+   return progress;
+}
+
 static bool is_bool_producer_in_prev_block(pco_if *pif, pco_ref ref)
 {
    if (!pco_ref_is_ssa(ref))
@@ -248,9 +454,9 @@ static bool is_bool_producer_in_prev_block(pco_if *pif, pco_ref ref)
           def->op == PCO_OP_TSTZ;
 }
 
-static pco_instr *try_fold_if_cond_to_pcmp(pco_if *pif, pco_func *func,
-                                           bool *invert_cond,
-                                           const struct cf_ssa_uses *uses)
+static pco_instr *find_single_if_cond_def(pco_if *pif, pco_func *func,
+                                          bool *invert_cond,
+                                          const struct cf_ssa_uses *uses)
 {
    /* First unwrap xnor(bool, 0) (nir_op_inot on a boolean condition). */
    if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif, uses)) {
@@ -269,34 +475,21 @@ static pco_instr *try_fold_if_cond_to_pcmp(pco_if *pif, pco_func *func,
       }
    }
 
-   /* Then check if the final condition is a single-use bcmp in prev_block. */
-   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif, uses)) {
-      pco_instr *def = find_cond_def_in_prev_block(pif, pif->cond, true);
-      if (def && def->op == PCO_OP_BCMP &&
-          pco_instr_get_exec_cnd(def) == PCO_EXEC_CND_E1_ZX &&
-          pco_instr_has_default_exec(def) &&
-          ref_is_safe_to_hoist_to_prologue(func, def->src[0]) &&
-          ref_is_safe_to_hoist_to_prologue(func, def->src[1])) {
-         return def;
-      }
-   }
+   if (pco_ref_is_ssa(pif->cond) && !ssa_used_outside_if(func, pif->cond, pif, uses))
+      return find_cond_def_in_prev_block(pif, pif->cond, true);
 
    return NULL;
 }
 
 static inline void
-emit_if_cond_tst(pco_builder *b, pco_if *pif, pco_instr *bcmp_def,
-                 bool *invert_cond)
+emit_if_cond_tst(pco_builder *b, pco_if *pif, pco_instr *def,
+                 bool *invert_cond, const struct cf_ssa_uses *uses)
 {
-   if (bcmp_def) {
-      /* pcmp sets p0 = (src0 <op> src1), opposite polarity of tstz. */
-      pco_pcmp(b,
-               pco_ref_pred(PCO_PRED_P0),
-               bcmp_def->src[0],
-               bcmp_def->src[1],
-               .tst_op_main = pco_instr_get_tst_op_main(bcmp_def),
-               .tst_type_main = pco_instr_get_tst_type_main(bcmp_def));
-      pco_instr_delete(bcmp_def);
+   if (can_sink_cmp(b->func, def)) {
+      /* PCMP writes the original test, opposite polarity of TSTZ. */
+      emit_pred_cmp(b, def, pco_instr_get_tst_op_main(def), PCO_EXEC_CND_E1_ZX);
+      *invert_cond = !*invert_cond;
+   } else if (emit_cmp_logic_pred(b, def, false, uses)) {
       *invert_cond = !*invert_cond;
    } else {
       pco_tstz(b,
@@ -309,7 +502,7 @@ emit_if_cond_tst(pco_builder *b, pco_if *pif, pco_instr *bcmp_def,
 
 static inline void
 lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
-                   pco_instr *bcmp_def)
+                   pco_instr *def, const struct cf_ssa_uses *uses)
 {
    pco_block *prologue = cf_section_create(func,
                                            &pif->cf_node,
@@ -319,7 +512,7 @@ lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
    /* Setup the prologue. */
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
 
-   emit_if_cond_tst(&b, pif, bcmp_def, &invert_cond);
+   emit_if_cond_tst(&b, pif, def, &invert_cond, uses);
 
    set_body_exec_cnd(&pif->then_body,
                      invert_cond ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_Z0);
@@ -332,7 +525,7 @@ lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
 
 static inline void
 lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
-                   pco_instr *bcmp_def)
+                   pco_instr *def, const struct cf_ssa_uses *uses)
 {
    pco_block *prologue = cf_section_create(func,
                                            &pif->cf_node,
@@ -355,7 +548,7 @@ lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond,
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
    pco_ref emc = pco_emc_ref(func, &b);
 
-   emit_if_cond_tst(&b, pif, bcmp_def, &invert_cond);
+   emit_if_cond_tst(&b, pif, def, &invert_cond, uses);
 
    pco_cndst(&b,
              pco_ref_pred(PCO_PRED_PE),
@@ -422,12 +615,12 @@ static inline void lower_if(pco_if *pif, pco_func *func,
 
    assert(has_then);
 
-   pco_instr *bcmp_def = try_fold_if_cond_to_pcmp(pif, func, &invert_cond, uses);
+   pco_instr *def = find_single_if_cond_def(pif, func, &invert_cond, uses);
 
    if (pif->pred_exec)
-      lower_if_pred_exec(pif, func, has_else, invert_cond, bcmp_def);
+      lower_if_pred_exec(pif, func, has_else, invert_cond, def, uses);
    else
-      lower_if_cond_exec(pif, func, has_else, invert_cond, bcmp_def);
+      lower_if_cond_exec(pif, func, has_else, invert_cond, def, uses);
 
    pif->cond = pco_ref_null();
 }
@@ -557,9 +750,11 @@ static inline bool pco_lower_cf(pco_func *func)
    bool progress = false;
 
    void *mem_ctx = ralloc_context(NULL);
-   /* TSTZ, sole-use XNOR unwrapping and BCMP-to-PCMP folding preserve use
-    * counts of surviving conditions. Break/continue SSA IDs are fresh. */
+   /* Predicate lowering moves uses of surviving operands one-for-one.
+    * Break/continue SSA IDs are fresh.
+    */
    const struct cf_ssa_uses uses = count_cf_ssa_uses(func, mem_ctx);
+   progress |= fold_isp_predicates(func, &uses);
    unsigned loop_nestings = 0;
    struct util_dynarray loop_nestings_stack;
    struct util_dynarray pif_stack;

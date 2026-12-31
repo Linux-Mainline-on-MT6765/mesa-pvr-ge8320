@@ -63,6 +63,7 @@ bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
     */
    PCO_PASS(_, shader, pco_schedule);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
+   pco_mark_cmp_selects(shader);
    PCO_PASS(_, shader, pco_ra);
    if (shader->ra_failed)
       return false;

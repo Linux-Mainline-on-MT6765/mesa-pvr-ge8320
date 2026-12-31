@@ -184,6 +184,18 @@ static void emit_igrp(pco_builder *b, pco_igrp *igrp, unsigned *offset_bytes)
    pco_builder_insert_igrp(b, igrp);
 }
 
+static unsigned coissue_temps(const pco_shader *shader)
+{
+   if (!(pco_ctx_perf_options(shader->ctx) & PCO_PERF_COISSUE) ||
+       shader->is_internal ||
+       (shader->stage != MESA_SHADER_FRAGMENT && shader->stage != MESA_SHADER_VERTEX) ||
+       !shader->ctx || !shader->ctx->dev_info ||
+       pvr_get_packed_bvnc(shader->ctx->dev_info) != PVR_BVNC_PACK(22, 87, 104, 18))
+      return 0;
+
+   return rogue_get_temps(shader->ctx->dev_info);
+}
+
 /* Only sources may use read-only input banks. */
 static bool is_coissue_reg(pco_ref ref, unsigned num_temps, unsigned slot,
                            bool allow_banks)
@@ -510,6 +522,366 @@ static bool can_commute_movi32_before_alu(const pco_instr *alu,
    return mid_dst != alu->dest[0].val && !coissue_reads_temp(alu, mid_dst);
 }
 
+/* Record single-use BCMPs while SSA still distinguishes a dead compare
+ * result from an unrelated later value in the same physical register.
+ * Leave live ranges and scheduling unchanged; grouping can decline the pair.
+ */
+void pco_mark_cmp_selects(pco_shader *shader)
+{
+   if (!coissue_temps(shader))
+      return;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT)
+         continue;
+
+      uint8_t *uses = rzalloc_array(func, uint8_t, func->next_ssa);
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (src, instr)
+            uses[src->val] += uses[src->val] < 2;
+      }
+      pco_foreach_ssa_if_in_func (pif, func)
+         uses[pif->cond.val] += uses[pif->cond.val] < 2;
+
+      pco_foreach_instr_in_func (cmp, func) {
+         if (cmp->op != PCO_OP_BCMP || pco_is_last_instr(cmp) ||
+             !pco_ref_is_ssa(cmp->dest[0]) || uses[cmp->dest[0].val] != 1)
+            continue;
+
+         pco_instr *sel = pco_next_instr(cmp);
+         cmp->cmp_select = sel->op == PCO_OP_BCSEL &&
+            pco_refs_are_equal(sel->src[0], cmp->dest[0], true);
+      }
+      ralloc_free(uses);
+   }
+}
+
+enum select_route { SEL_FT0, SEL_FT1, SEL_FTE, SEL_FT2, SEL_ROUTE_COUNT };
+
+static const enum pco_io select_io[SEL_ROUTE_COUNT] = {
+   [SEL_FT0] = PCO_IO_FT0, [SEL_FT1] = PCO_IO_FT1,
+   [SEL_FTE] = PCO_IO_FTE, [SEL_FT2] = PCO_IO_FT2,
+};
+
+struct select_routes {
+   pco_ref value[SEL_ROUTE_COUNT];
+   pco_ref forwarded; /* A real P0 producer, not an external source. */
+   enum pco_io fte_port;
+   enum select_route route[4]; /* compare LHS/RHS, true/false arm */
+};
+
+static bool route_select_value(struct select_routes *routes,
+                               enum select_route route, unsigned use, pco_ref ref)
+{
+   if (!pco_ref_is_null(routes->forwarded) &&
+       ((route == SEL_FT0) != pco_refs_are_equal(routes->forwarded, ref, true)))
+      return false;
+
+   if (route == SEL_FT2) {
+      if (!pco_refs_are_equal(ref, pco_zero, true) &&
+          !pco_refs_are_equal(ref, pco_fone, true))
+         return false;
+   } else {
+      enum pco_io port = route == SEL_FTE ? routes->fte_port :
+                        route == SEL_FT0 ? PCO_IO_S0 : PCO_IO_S3;
+      if (!ref_src_map_valid(ref, port, NULL) ||
+          (route == SEL_FTE && pco_ref_has_mods_set(ref)) ||
+          (port == PCO_IO_S4 && (pco_map_reg_bank_bits(ref) > 2 || ref.val >= 256)))
+         return false;
+   }
+
+   if (!pco_ref_is_null(routes->value[route]) &&
+       !pco_refs_are_equal(routes->value[route], ref, true))
+      return false;
+
+   routes->route[use] = route;
+   routes->value[route] = ref;
+   return true;
+}
+
+static bool plan_select_arms(const struct select_routes *test, pco_ref on_true,
+                             pco_ref on_false, bool pack, struct select_routes *out)
+{
+   for (unsigned t = SEL_FT0; t <= SEL_FTE + pack; ++t) {
+      for (unsigned f = SEL_FT0; f <= SEL_FTE + pack; ++f) {
+         struct select_routes plan = *test;
+         if (route_select_value(&plan, t, 2, on_true) &&
+             route_select_value(&plan, f, 3, on_false) &&
+             !pco_ref_is_null(plan.value[SEL_FT0])) {
+            *out = plan;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool is_select_src(pco_ref ref, unsigned num_temps)
+{
+   return is_coissue_reg(ref, num_temps, 0, true) && !ref.flr &&
+          !ref.elem && !ref.oneminus && !ref.clamp;
+}
+
+static bool plan_cmp_select(const pco_instr *cmp, const pco_instr *sel,
+                            unsigned num_temps, struct select_routes *out)
+{
+   if (cmp->op != PCO_OP_BCMP || !cmp->cmp_select || !sel ||
+       sel->op != PCO_OP_BCSEL ||
+       pco_instr_get_tst_op_main(cmp) < PCO_TST_OP_MAIN_EQUAL ||
+       pco_instr_get_tst_op_main(cmp) > PCO_TST_OP_MAIN_LEQUAL ||
+       pco_instr_get_exec_cnd(cmp) != pco_instr_get_exec_cnd(sel) ||
+       pco_instr_get_rpt(cmp) != 1 || pco_instr_get_rpt(sel) != 1 ||
+       pco_instr_get_end(cmp) || pco_instr_get_olchk(cmp) ||
+       pco_instr_get_olchk(sel) || pco_instr_get_atom(cmp) ||
+       pco_instr_get_atom(sel) ||
+       !is_coissue_reg(cmp->dest[0], num_temps, 0, false) ||
+       !pco_refs_are_equal(cmp->dest[0], sel->src[0], true) ||
+       pco_refs_are_overlapping_regs(cmp->dest[0], sel->src[1]) ||
+       pco_refs_are_overlapping_regs(cmp->dest[0], sel->src[2]))
+      return false;
+
+   pco_ref refs[] = { cmp->src[0], cmp->src[1], sel->src[1], sel->src[2] };
+   for (unsigned i = 0; i < ARRAY_SIZE(refs); ++i) {
+      if (!is_select_src(refs[i], num_temps))
+         return false;
+   }
+
+   /* TST input muxes are asymmetric. Keep the original operation and
+    * operand order, including for unordered floats. MOVC can reuse either
+    * TST route or use PCK for one exact 0.0/1.0 arm. Try without PCK first.
+    */
+   for (unsigned pack = 0; pack <= 1; ++pack) {
+      for (unsigned lhs = 0; lhs < 2; ++lhs) {
+         for (unsigned rhs = 0; rhs < 2; ++rhs) {
+            struct select_routes test = { .fte_port = PCO_IO_S2 };
+            if (route_select_value(&test, lhs ? SEL_FT0 : SEL_FTE, 0, refs[0]) &&
+                route_select_value(&test, rhs ? SEL_FT1 : SEL_FTE, 1, refs[1]) &&
+                plan_select_arms(&test, refs[2], refs[3], pack, out))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+/* Co-issue a zero-test select with its adjacent P0 producer. The producer
+ * may feed the test, either arm, or both. Preserve its register write unless
+ * the select overwrites that register. A changed or overlapping input may
+ * not read the old register via P1/FTE.
+ */
+static bool plan_alu_select(const pco_instr *alu, const pco_instr *sel,
+                            unsigned num_temps, struct select_routes *out)
+{
+   if (!sel || (sel->op != PCO_OP_BCSEL && sel->op != PCO_OP_CSEL) ||
+       (sel->op == PCO_OP_CSEL &&
+        pco_instr_get_tst_op_main(sel) > PCO_TST_OP_MAIN_GEZERO) ||
+       !pco_instr_has_plain_scalar_alu_shape(sel) ||
+       !is_coissue_reg(sel->dest[0], num_temps, 0, false) ||
+       pco_ref_has_mods_set(sel->dest[0]))
+      return false;
+
+   pco_ref forwarded = alu->dest[0];
+   bool dependent = false;
+   for (unsigned i = 0; i < 3; ++i) {
+      if (!is_select_src(sel->src[i], num_temps))
+         return false;
+      if (pco_refs_are_overlapping_regs(sel->src[i], forwarded)) {
+         if (!pco_refs_are_equal(sel->src[i], forwarded, true))
+            return false;
+         dependent = true;
+      }
+   }
+   if (!dependent)
+      return false;
+
+   struct select_routes test = {
+      .value[SEL_FT0] = forwarded,
+      .forwarded = forwarded,
+      .fte_port = PCO_IO_S0 + (alu->num_srcs == 3 ? 4 : alu->num_srcs),
+   };
+   return (route_select_value(&test, SEL_FT0, 0, sel->src[0]) ||
+           route_select_value(&test, SEL_FTE, 0, sel->src[0])) &&
+          (plan_select_arms(&test, sel->src[1], sel->src[2], false, out) ||
+           plan_select_arms(&test, sel->src[1], sel->src[2], true, out));
+}
+
+static pco_igrp *emit_routed_select(pco_builder *b, pco_instr *cmp, pco_instr *alu,
+                                   pco_instr *sel, const struct select_routes *routes,
+                                   unsigned *offset_bytes)
+{
+   const bool ftt_on_true = cmp || sel->op == PCO_OP_CSEL;
+   pco_igrp *igrp = pco_igrp_create(b->func);
+   pco_map_igrp(igrp, sel);
+   igrp->srcs.s[1] = pco_ref_null();
+   igrp->srcs.s[3] = pco_ref_null();
+   if (!pco_ref_is_null(routes->value[SEL_FTE])) {
+      igrp->srcs.s[routes->fte_port - PCO_IO_S0] = routes->value[SEL_FTE];
+      igrp->iss.is[0] = pco_ref_io(routes->fte_port);
+   } else {
+      igrp->iss.is[0] = pco_ref_null();
+   }
+
+   for (unsigned i = SEL_FT0; i <= SEL_FT1; ++i) {
+      enum pco_op_phase phase = i == SEL_FT0 ? PCO_OP_PHASE_0 : PCO_OP_PHASE_1;
+      pco_instr *mov = igrp->instrs[phase];
+      if (alu && i == SEL_FT0) {
+         ralloc_free(mov);
+         pco_ref dest = igrp->dests.w[0];
+         pco_map_pair_phase(igrp, alu, 0);
+         if (!pco_refs_are_equal(dest, igrp->dests.w[0], true)) {
+            igrp->dests.w[1] = igrp->dests.w[0];
+            igrp->hdr.w1p = true;
+         }
+         igrp->dests.w[0] = dest;
+         continue;
+      }
+
+      unsigned slot = i == SEL_FT0 ? 0 : 3;
+      pco_ref value = routes->value[i];
+      igrp->srcs.s[slot] = value;
+      if (pco_ref_is_null(value)) {
+         assert(i == SEL_FT1);
+         igrp->hdr.oporg = PCO_OPORG_P0_P2;
+         igrp->instrs[phase] = NULL;
+         ralloc_free(mov);
+      } else {
+         mov->src[0] = pco_ref_io(PCO_IO_S0 + slot);
+         pco_ref_xfer_mods(&mov->src[0], &igrp->srcs.s[slot], true);
+         pco_set_main_phase_variant(igrp, mov, phase);
+      }
+   }
+
+   pco_instr *tst = igrp->instrs[PCO_OP_PHASE_2_TST];
+   igrp->iss.is[1] = pco_ref_io(select_io[routes->route[0]]);
+   if (cmp) {
+      tst->src[1] = pco_ref_io(PCO_IO_IS2);
+      igrp->iss.is[2] = pco_ref_io(select_io[routes->route[1]]);
+      pco_instr_set_tst_op_main(tst, pco_instr_get_tst_op_main(cmp));
+      pco_instr_set_tst_type_main(tst, pco_instr_get_tst_type_main(cmp));
+   }
+
+   pco_ref packed = routes->value[SEL_FT2];
+   if (!pco_ref_is_null(packed)) {
+      pco_instr *pck = pco_pck_(b->func, pco_ref_io(PCO_IO_FT2), pco_ref_null(),
+                               .pck_fmt = pco_refs_are_equal(packed, pco_zero, true)
+                                             ? PCO_PCK_FMT_ZERO : PCO_PCK_FMT_ONE);
+      ralloc_steal(igrp, pck);
+      pck->phase = PCO_OP_PHASE_2_PCK;
+      pck->parent_igrp = igrp;
+      igrp->instrs[PCO_OP_PHASE_2_PCK] = pck;
+      igrp->variant.instr[PCO_OP_PHASE_2_PCK].main = pco_pck_variant(pck);
+      pco_instr_set_phase2end(tst, false);
+   }
+   igrp->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(tst);
+
+   /* BCSEL's zero test selects the false arm on FTT. An explicit CSEL
+    * or a fused comparison selects the true arm on FTT instead.
+    */
+   pco_instr *movc = igrp->instrs[PCO_OP_PHASE_2_MOV];
+   movc->src[1] = pco_ref_io(select_io[routes->route[ftt_on_true ? 2 : 3]]);
+   igrp->iss.is[4] = pco_ref_io(select_io[routes->route[ftt_on_true ? 3 : 2]]);
+   if (igrp->hdr.w1p) {
+      movc->dest[1] = pco_ref_io(PCO_IO_W1);
+      movc->src[3] = pco_ref_io(PCO_IO_FT0);
+      movc->src[4] = pco_ref_io(PCO_IO_IS5);
+      igrp->iss.is[5] = pco_ref_io(PCO_IO_FT0);
+      igrp->variant.instr[PCO_OP_PHASE_2_MOV].main = pco_movc_variant(movc);
+   }
+
+   if (cmp)
+      pco_instr_delete(cmp);
+   emit_igrp(b, igrp, offset_bytes);
+   return igrp;
+}
+
+/* A TSTZ with only a predicate destination has no data result for PCK/MOVC
+ * to materialize. Keep the original P0 write, execution mask and route.
+ */
+static void drop_unused_tstz_result(pco_igrp *igrp)
+{
+   assert(!igrp->hdr.w0p);
+   ralloc_free(igrp->instrs[PCO_OP_PHASE_2_PCK]);
+   ralloc_free(igrp->instrs[PCO_OP_PHASE_2_MOV]);
+   igrp->instrs[PCO_OP_PHASE_2_PCK] = NULL;
+   igrp->instrs[PCO_OP_PHASE_2_MOV] = NULL;
+   igrp->srcs.s[1] = pco_ref_null();
+   igrp->iss.is[0] = pco_ref_null();
+   igrp->iss.is[4] = pco_ref_null();
+
+   pco_instr *tst = igrp->instrs[PCO_OP_PHASE_2_TST];
+   pco_instr_set_phase2end(tst, true);
+   igrp->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(tst);
+}
+
+/* Integer equality/non-equality with literal zero needs only one TST
+ * input. In the nonzero case use unsigned > 0 so sign-bit-only inputs
+ * still set the predicate. Floating and modified RHS tests are untouched.
+ */
+static void try_pcmp_zero(pco_igrp *igrp)
+{
+   pco_instr *p1 = igrp->instrs[PCO_OP_PHASE_1];
+   pco_instr *tst = igrp->instrs[PCO_OP_PHASE_2_TST];
+   enum pco_tst_type_main type = pco_instr_get_tst_type_main(tst);
+   enum pco_tst_op_main op = pco_instr_get_tst_op_main(tst);
+   if (igrp->hdr.rpt != 1 || igrp->hdr.olchk || igrp->hdr.atom ||
+       (type != PCO_TST_TYPE_MAIN_U32 && type != PCO_TST_TYPE_MAIN_S32) ||
+       (op != PCO_TST_OP_MAIN_EQUAL && op != PCO_TST_OP_MAIN_NOTEQUAL) ||
+       !pco_refs_are_equal(igrp->srcs.s[3], pco_zero, true) ||
+       pco_ref_has_mods_set(p1->src[0]))
+      return;
+
+   pco_instr_set_tst_type_main(tst, PCO_TST_TYPE_MAIN_U32);
+   pco_instr_set_tst_op_main(tst, op == PCO_TST_OP_MAIN_EQUAL ?
+                            PCO_TST_OP_MAIN_ZERO : PCO_TST_OP_MAIN_GZERO);
+   tst->src[1] = pco_ref_null();
+   igrp->variant.instr[PCO_OP_PHASE_2_TST].main = pco_tst_variant(tst);
+   igrp->hdr.oporg = PCO_OPORG_P0_P2;
+   igrp->srcs.s[3] = pco_ref_null();
+   igrp->iss.is[2] = pco_ref_null();
+   igrp->instrs[PCO_OP_PHASE_1] = NULL;
+   ralloc_free(p1);
+}
+
+/* MIN/MAX route the unmodified second TST input directly from S3 through
+ * FTE. The same FTE is available to MOVC on either selected arm. Do not swap
+ * inputs or change the test: the selected bits on ties and NaNs matter.
+ */
+static void try_minmax_fte(pco_igrp *igrp)
+{
+   pco_instr *p1 = igrp->instrs[PCO_OP_PHASE_1];
+   pco_ref src = igrp->srcs.s[3];
+   if (igrp->hdr.rpt != 1 || igrp->hdr.olchk || igrp->hdr.atom ||
+       !pco_ref_is_hwreg(src) || !pco_ref_is_scalar(src) ||
+       pco_ref_get_bits(src) != 32 || pco_ref_has_mods_set(p1->src[0]))
+      return;
+
+   assert(p1->op == PCO_OP_MBYP && pco_ref_is_null(igrp->iss.is[0]));
+   const unsigned lower_before = pco_src_bytes(pco_igrp_src_variant(igrp, false));
+   igrp->iss.is[0] = pco_ref_io(PCO_IO_S3);
+   const unsigned lower_after = pco_src_bytes(pco_igrp_src_variant(igrp, false));
+
+   /* The mux can extend the lower source record. Keep the existing mapping
+    * if the added bytes cost more than the removed P1 instruction.
+    */
+   if (lower_after > lower_before +
+                        pco_main_bytes(igrp->variant.instr[PCO_OP_PHASE_1].main)) {
+      igrp->iss.is[0] = pco_ref_null();
+      return;
+   }
+
+   igrp->hdr.oporg = PCO_OPORG_P0_P2;
+   igrp->instrs[PCO_OP_PHASE_1] = NULL;
+   ralloc_free(p1);
+   igrp->iss.is[2] = pco_ref_io(PCO_IO_FTE);
+
+   pco_instr *movc = igrp->instrs[PCO_OP_PHASE_2_MOV];
+   if (pco_ref_get_io(movc->src[1]) == PCO_IO_FT1)
+      movc->src[1] = pco_ref_io(PCO_IO_FTE);
+   else
+      igrp->iss.is[4] = pco_ref_io(PCO_IO_FTE);
+}
+
 static pco_igrp *emit_coissue_alu_p2_cmp(pco_builder *b, pco_instr *alu,
                                          pco_instr *cmp, bool feeds_1,
                                          unsigned *offset_bytes)
@@ -641,6 +1013,8 @@ static pco_igrp *emit_coissue_alu_p2_cmp(pco_builder *b, pco_instr *alu,
       igrp->dests.w[1] = alu_dest;
    }
 
+   if (!is_bcmp)
+      try_minmax_fte(igrp);
    pco_instr_delete(cmp);
    emit_igrp(b, igrp, offset_bytes);
    return igrp;
@@ -657,14 +1031,7 @@ bool pco_group_instrs(pco_shader *shader)
    pco_builder b;
    pco_igrp *igrp = NULL;
    unsigned offset_bytes = 0;
-   const bool enable_coissue = pco_ctx_perf_options(shader->ctx) & PCO_PERF_COISSUE;
-   unsigned wide_temps = 0;
-   if (enable_coissue && shader->is_legalized && !shader->is_internal &&
-       (shader->stage == MESA_SHADER_FRAGMENT ||
-        shader->stage == MESA_SHADER_VERTEX) && shader->ctx &&
-       shader->ctx->dev_info &&
-       pvr_get_packed_bvnc(shader->ctx->dev_info) == PVR_BVNC_PACK(22, 87, 104, 18))
-      wide_temps = rogue_get_temps(shader->ctx->dev_info);
+   unsigned wide_temps = shader->is_legalized ? coissue_temps(shader) : 0;
 
    assert(!shader->is_grouped);
 
@@ -701,12 +1068,18 @@ bool pco_group_instrs(pco_shader *shader)
             pco_instr *p0, *p1;
             pco_instr *window[4] = { instr, next };
             bool feeds_1 = false;
-            if (pair_candidates && pair_coissue_order(instr, next, &p0, &p1)) {
+            struct select_routes select;
+            if (func_temps && !skip_next_pending &&
+                plan_cmp_select(instr, next, func_temps, &select)) {
+               igrp = emit_routed_select(&b, instr, NULL, next, &select, &offset_bytes);
+            } else if (pair_candidates && pair_coissue_order(instr, next, &p0, &p1)) {
                igrp = emit_coissue_pair(&b, p0, p1, &offset_bytes);
             } else if (pair_candidates &&
                        find_coissue_window(&pending_instrs, window, func_temps)) {
                emit_coissue_pair(&b, window[0], window[1], &offset_bytes);
                igrp = emit_coissue_pair(&b, window[2], window[3], &offset_bytes);
+            } else if (alu_head && plan_alu_select(instr, next, func_temps, &select)) {
+               igrp = emit_routed_select(&b, NULL, instr, next, &select, &offset_bytes);
             } else if (alu_head &&
                        can_coissue_alu_p2_cmp(instr, next, func_temps, &feeds_1)) {
                igrp = emit_coissue_alu_p2_cmp(&b, instr, next, feeds_1,
@@ -720,9 +1093,17 @@ bool pco_group_instrs(pco_shader *shader)
                igrp = emit_coissue_alu_p2_cmp(&b, instr, third, feeds_1,
                                               &offset_bytes);
             } else {
-               skip_next_pending = (instr->op == PCO_OP_BR_SKIP_NEXT);
+               const bool fold_group = func_temps && !skip_next_pending;
+               enum pco_op op = instr->op;
+               skip_next_pending = (op == PCO_OP_BR_SKIP_NEXT);
                igrp = pco_igrp_create(func);
                pco_map_igrp(igrp, instr);
+               if (fold_group && (op == PCO_OP_MIN || op == PCO_OP_MAX))
+                  try_minmax_fte(igrp);
+               if (fold_group && op == PCO_OP_TSTZ && !igrp->hdr.w0p)
+                  drop_unused_tstz_result(igrp);
+               if (fold_group && op == PCO_OP_PCMP)
+                  try_pcmp_zero(igrp);
                emit_igrp(&b, igrp, &offset_bytes);
             }
          }

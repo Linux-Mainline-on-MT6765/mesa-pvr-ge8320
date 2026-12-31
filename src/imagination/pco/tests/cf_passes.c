@@ -287,9 +287,180 @@ test_lower_if_uses(enum cond_case kind)
    ralloc_free(shader);
 }
 
+/* Interpret the emitted predicate updates, including lanes that keep P0
+ * when a short-circuit test is skipped. This is not a GPU execution test.
+ */
+static bool eval_pred_pair(const pco_instr *a, const pco_instr *b,
+                           uint32_t float_bits, int32_t integer, bool p0)
+{
+   float f;
+   memcpy(&f, &float_bits, sizeof(f));
+   const pco_instr *tests[] = { a, b };
+   for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
+      const pco_instr *test = tests[i];
+      enum pco_exec_cnd cc = pco_instr_get_exec_cnd(test);
+      if ((cc == PCO_EXEC_CND_E1_Z1 && !p0) ||
+          (cc == PCO_EXEC_CND_E1_Z0 && p0))
+         continue;
+
+      enum pco_tst_type_main type = pco_instr_get_tst_type_main(test);
+      enum pco_tst_op_main op = pco_instr_get_tst_op_main(test);
+      if (type == PCO_TST_TYPE_MAIN_F32) {
+         CHECK(op == PCO_TST_OP_MAIN_LESS);
+         p0 = f < 0.0f;
+      } else if (type == PCO_TST_TYPE_MAIN_S32) {
+         CHECK(op == PCO_TST_OP_MAIN_GEQUAL || op == PCO_TST_OP_MAIN_LESS);
+         p0 = op == PCO_TST_OP_MAIN_GEQUAL ? integer >= 0 : integer < 0;
+      } else {
+         CHECK(type == PCO_TST_TYPE_MAIN_U32 && op == PCO_TST_OP_MAIN_EQUAL);
+         p0 = !(f < 0.0f); /* Zero test of the retained F32 compare's mask. */
+      }
+   }
+   return p0;
+}
+
+static void test_cmp_logic_pred(bool is_or, bool isp, bool force_branch, bool blocked)
+{
+   nir_shader frag = { .info.stage = MESA_SHADER_FRAGMENT };
+   pco_builder b = test_builder(NULL, isp ? &frag : &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+   pco_ref x = pco_ref_new_ssa32(func), y = pco_ref_new_ssa32(func);
+   pco_ref fcmp = pco_ref_new_ssa32(func), icmp = pco_ref_new_ssa32(func);
+   pco_ref cond = pco_ref_new_ssa32(func);
+   pco_ref p0 = pco_ref_pred(PCO_PRED_P0);
+   pco_mbyp(&b, x, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP));
+   pco_mbyp(&b, y, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP));
+   pco_bcmp(&b, fcmp, x, pco_zero, .tst_op_main = PCO_TST_OP_MAIN_LESS,
+            .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+   pco_bcmp(&b, icmp, y, pco_zero, .tst_op_main = PCO_TST_OP_MAIN_GEQUAL,
+            .tst_type_main = PCO_TST_TYPE_MAIN_S32);
+   pco_instr *logic = pco_logical(&b, cond, pco_ref_null(), fcmp, pco_ref_null(), icmp,
+                                 .logiop = is_or ? PCO_LOGIOP_OR : PCO_LOGIOP_AND);
+   pco_block *pred_block = logic->parent_block;
+   pco_instr *body;
+   pco_if *pif = NULL;
+   if (isp) {
+      if (blocked)
+         pco_mbyp(&b, pco_ref_new_vreg(func), pco_one, .exec_cnd = PCO_EXEC_CND_E1_Z1);
+      pco_tstz(&b, pco_ref_null(), p0, cond, .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      body = pco_alphaf(&b, pco_ref_null(), pco_ref_drc(PCO_DRC_0),
+                        pco_zero, pco_zero, pco_7, .exec_cnd = PCO_EXEC_CND_E1_Z1);
+   } else {
+      if (blocked)
+         pco_mbyp(&b, pco_ref_new_vreg(func), icmp);
+      pif = append_if(func, cond);
+      pif->force_branch = force_branch;
+      body = add_cond_body(func, pif, false);
+      add_block(func);
+   }
+   pco_cf(shader);
+   if (pif)
+      pred_block = pco_cf_node_as_block(pco_cf_node_head(&pif->prologue));
+
+   /* A still-observed leaf is legal, but must be kept as data. For ISP an
+    * intervening predicate reader instead prevents moving the write.
+    */
+   CHECK(ssa_defined(func, cond) == (isp && blocked));
+   CHECK(ssa_defined(func, fcmp) == isp);
+   CHECK(ssa_defined(func, icmp) == blocked);
+   if (isp && blocked) {
+      ralloc_free(shader);
+      return;
+   }
+
+   pco_instr *tests[2];
+   unsigned count = 0;
+   bool cnd = false;
+   pco_foreach_instr_in_block (instr, pred_block) {
+      if (instr->op == PCO_OP_PCMP) {
+         CHECK(count < ARRAY_SIZE(tests));
+         CHECK(pco_refs_are_equal(instr->dest[0], p0, true));
+         CHECK(pco_refs_are_equal(instr->src[1], pco_zero, true));
+         tests[count++] = instr;
+      } else if (instr->op == PCO_OP_CNDST) {
+         cnd |= pco_instr_get_cnd(instr) == PCO_CND_P0_TRUE;
+      }
+   }
+   CHECK(count == 2 && cnd == force_branch);
+   CHECK(pco_instr_has_default_exec(tests[0]));
+   CHECK(pco_instr_get_exec_cnd(tests[1]) ==
+         ((is_or == isp) ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_Z0));
+   CHECK(pco_refs_are_equal(tests[0]->src[0], isp ? fcmp : blocked ? icmp : x, true));
+   CHECK(pco_refs_are_equal(tests[1]->src[0], blocked ? x : y, true));
+   CHECK(pco_instr_get_exec_cnd(body) == (force_branch ? PCO_EXEC_CND_E1_ZX : PCO_EXEC_CND_E1_Z1));
+
+   static const uint32_t float_bits[] = { 0, 0x80000000, 0x7f800000, 0xff800000,
+                                         0x7fc00000, 0xffc00001, 0xbf800000, 0x3f800000 };
+   static const int32_t integers[] = { INT32_MIN, -1, 0, 1, INT32_MAX };
+   for (unsigned i = 0; i < ARRAY_SIZE(float_bits); ++i) {
+      for (unsigned j = 0; j < ARRAY_SIZE(integers); ++j) {
+         bool f = float_bits[i] == 0xff800000 || float_bits[i] == 0xbf800000;
+         bool n = integers[j] >= 0;
+         bool expect = (is_or ? f || n : f && n) != isp;
+         /* When the integer compare is retained, its mask is the first
+          * explicit test instead of the F32 input. Check that shape above.
+          */
+         if (!blocked) {
+            CHECK(eval_pred_pair(tests[0], tests[1], float_bits[i], integers[j], false) == expect);
+            CHECK(eval_pred_pair(tests[0], tests[1], float_bits[i], integers[j], true) == expect);
+         }
+      }
+   }
+   ralloc_free(shader);
+}
+
+static void test_isp_cmp(void)
+{
+   static const struct {
+      enum pco_tst_type_main type;
+      enum pco_tst_op_main op;
+      enum pco_tst_op_main negated;
+      bool fold;
+   } cases[] = {
+      { PCO_TST_TYPE_MAIN_F32, PCO_TST_OP_MAIN_NOTEQUAL, PCO_TST_OP_MAIN_EQUAL, true },
+      { PCO_TST_TYPE_MAIN_F32, PCO_TST_OP_MAIN_LESS, 0, false },
+      { PCO_TST_TYPE_MAIN_S32, PCO_TST_OP_MAIN_LESS, PCO_TST_OP_MAIN_GEQUAL, true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_shader frag = { .info.stage = MESA_SHADER_FRAGMENT };
+      pco_builder b = test_builder(NULL, &frag);
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref cond = pco_ref_new_ssa32(b.func);
+      pco_ref p0 = pco_ref_pred(PCO_PRED_P0);
+      pco_instr *cmp = pco_bcmp(&b, cond, pco_fone, pco_zero,
+                                .tst_type_main = cases[i].type, .tst_op_main = cases[i].op);
+      pco_block *block = cmp->parent_block;
+      pco_tstz(&b, pco_ref_null(), p0, cond, .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      pco_instr *fb = pco_depthf(&b, pco_ref_drc(PCO_DRC_0), pco_fone,
+                                  .exec_cnd = PCO_EXEC_CND_E1_Z1, .olchk = true);
+
+      CHECK(pco_cf(shader) == cases[i].fold);
+      CHECK(ssa_defined(b.func, cond) != cases[i].fold);
+      pco_instr *test = pco_first_instr(block);
+      if (cases[i].fold) {
+         CHECK(pco_next_instr(test) == fb && test->op == PCO_OP_PCMP);
+         CHECK(pco_instr_get_tst_type_main(test) == cases[i].type &&
+               pco_instr_get_tst_op_main(test) == cases[i].negated);
+         CHECK(pco_refs_are_equal(test->src[0], pco_fone, true) &&
+               pco_refs_are_equal(test->src[1], pco_zero, true));
+      }
+      CHECK(pco_instr_get_exec_cnd(fb) == PCO_EXEC_CND_E1_Z1 && pco_instr_get_olchk(fb));
+      ralloc_free(shader);
+   }
+}
+
 int
 main(void)
 {
+   test_isp_cmp();
+   for (unsigned is_or = 0; is_or <= 1; ++is_or) {
+      test_cmp_logic_pred(is_or, false, false, false);
+      test_cmp_logic_pred(is_or, false, true, false);
+      test_cmp_logic_pred(is_or, false, false, true);
+      test_cmp_logic_pred(is_or, true, false, false);
+      test_cmp_logic_pred(is_or, true, false, true);
+   }
    test_if_uses();
    for (enum cond_case kind = COND_SOLE; kind <= COND_NESTED; ++kind)
       test_lower_if_uses(kind);

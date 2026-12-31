@@ -768,6 +768,277 @@ static void test_c3_alu_p2_cmp(pco_ctx *ctx)
    set_coissue(true);
 }
 
+static void test_minmax_fte(pco_ctx *ctx)
+{
+   const enum pco_tst_type_main types[] = {
+      PCO_TST_TYPE_MAIN_F32, PCO_TST_TYPE_MAIN_S32, PCO_TST_TYPE_MAIN_U32,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(types); ++i) {
+      for (unsigned fused = 0; fused < 2; ++fused) {
+         test_case = fused ? "FTE min with commuted ALU and dual write" : "FTE max";
+         unsigned base_size = 0;
+         for (unsigned enabled = 0; enabled < 2; ++enabled) {
+            set_coissue(enabled || fused);
+            pco_builder b = make_builder(ctx);
+            pco_shader *shader = b.func->parent_shader;
+            pco_ref other = fused ? temp(5) : pco_ref_hwreg(221, PCO_REG_CLASS_SHARED);
+            pco_instr *op;
+            if (fused) {
+               op = pco_fmul(&b, temp(4), temp(1), temp(2));
+               pco_min(&b, temp(8), enabled ? other : pco_ref_neg(other), temp(4),
+                       .tst_type_main = types[i]);
+            } else {
+               /* S0 already needs the extended lower record; its FTE
+                * selector adds no bytes. The narrow case below cannot fit.
+                */
+               op = pco_max(&b, temp(8), temp(64), other,
+                            .tst_type_main = types[i]);
+            }
+            pco_block *block = op->parent_block;
+            finish_pair(&b);
+
+            CHECK(pco_group_instrs(shader) && count_igrps(b.func) == 3);
+            pco_igrp *g = pco_first_igrp(block);
+            CHECK(g->hdr.oporg == (enabled ? PCO_OPORG_P0_P2 : PCO_OPORG_P0_P1_P2));
+            CHECK((g->instrs[PCO_OP_PHASE_1] == NULL) == (bool)enabled);
+            CHECK(pco_refs_are_equal(g->srcs.s[3], other, true));
+            CHECK(pco_ref_get_io(g->iss.is[1]) == PCO_IO_FT0);
+            CHECK(pco_ref_get_io(g->iss.is[2]) == (enabled ? PCO_IO_FTE : PCO_IO_FT1));
+            pco_instr *tst = g->instrs[PCO_OP_PHASE_2_TST];
+            CHECK(pco_instr_get_tst_type_main(tst) == types[i]);
+            CHECK(pco_instr_get_tst_op_main(tst) == PCO_TST_OP_MAIN_GREATER);
+            CHECK(g->dests.w[0].val == 8 && g->hdr.w1p == (bool)fused);
+            validate_and_encode(shader, "MIN/MAX FTE mapping");
+            const uint8_t *bytes = pco_shader_binary_data(shader);
+            CHECK(((bytes[1] >> 4) & 7) == (enabled ? 4 : 5));
+            unsigned iss_offset = g->enc.len.total - g->enc.len.word_padding -
+                                  g->enc.len.dests - g->enc.len.iss;
+            CHECK(bytes[iss_offset] == (fused ? (enabled ? 0x02 : 0x00)
+                                             : (enabled ? 0x32 : 0x10)));
+            if (!enabled) {
+               base_size = g->enc.len.total;
+            } else {
+               CHECK(pco_ref_get_io(g->iss.is[0]) == PCO_IO_S3);
+               CHECK(pco_ref_get_io(g->instrs[PCO_OP_PHASE_2_MOV]->src[1]) ==
+                     (fused ? PCO_IO_FTE : PCO_IO_FT0));
+               CHECK(g->enc.len.total <= base_size);
+            }
+            ralloc_free(shader);
+         }
+      }
+   }
+   test_case = "MIN/MAX FTE does not extend a compact group";
+   pco_builder b = make_builder(ctx);
+   pco_shader *shader = b.func->parent_shader;
+   pco_instr *op = pco_max(&b, temp(8), temp(4), temp(5),
+                            .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+   pco_block *block = op->parent_block;
+   finish_pair(&b);
+   CHECK(pco_group_instrs(shader));
+   CHECK(pco_first_igrp(block)->hdr.oporg == PCO_OPORG_P0_P1_P2);
+   validate_and_encode(shader, "MIN/MAX FTE size fallback");
+   ralloc_free(shader);
+}
+
+static void test_cmp_select(pco_ctx *ctx)
+{
+   enum { SINGLE, MULTI, OTHER_TEST, MODIFIED };
+   set_coissue(true);
+   for (unsigned mode = SINGLE; mode <= MODIFIED; ++mode) {
+      test_case = "BCMP x != x followed by BCSEL";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref x = pco_ref_new_ssa(b.func, 32, 1);
+      pco_ref cond = pco_ref_new_ssa(b.func, 32, 1);
+      pco_instr *cmp = pco_bcmp(&b, cond, x, x,
+                                .tst_op_main = mode == OTHER_TEST ?
+                                   PCO_TST_OP_MAIN_EQUAL : PCO_TST_OP_MAIN_NOTEQUAL,
+                                .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+      pco_instr *sel = pco_bcsel(&b, temp(4), cond, temp(2), temp(3));
+      pco_instr *extra = mode == MULTI ? pco_mbyp(&b, temp(9), cond) : NULL;
+      pco_block *block = cmp->parent_block;
+      finish_pair(&b);
+      pco_mark_cmp_selects(shader);
+      CHECK(cmp->cmp_select == (mode != MULTI));
+
+      /* Feed the marker through physical grouping with an overlapping result
+       * and input register, as permitted when the input dies at the compare.
+       */
+      cmp->dest[0] = sel->src[0] = temp(5);
+      cmp->src[0] = cmp->src[1] = mode == MODIFIED ? pco_ref_neg(temp(5)) : temp(5);
+      if (extra)
+         extra->src[0] = cmp->dest[0];
+      CHECK(pco_group_instrs(shader));
+      bool fused = mode == SINGLE || mode == OTHER_TEST;
+      CHECK(count_igrps(b.func) == (fused ? 3 : mode == MULTI ? 5 : 4));
+      validate_and_encode(shader, "fused compare/select");
+      if (fused) {
+         pco_igrp *g = pco_first_igrp(block);
+         CHECK(!g->instrs[PCO_OP_PHASE_2_PCK] && g->hdr.oporg == PCO_OPORG_P0_P1_P2);
+         CHECK(pco_ref_get_io(g->iss.is[0]) == PCO_IO_S2 && g->srcs.s[2].val == 5);
+         CHECK(g->srcs.s[0].val == 2 && g->srcs.s[3].val == 3 && g->dests.w[0].val == 4);
+         pco_instr *tst = g->instrs[PCO_OP_PHASE_2_TST];
+         CHECK(pco_instr_get_tst_type_main(tst) == PCO_TST_TYPE_MAIN_F32);
+         CHECK(pco_instr_get_tst_op_main(tst) == (mode == OTHER_TEST ?
+               PCO_TST_OP_MAIN_EQUAL : PCO_TST_OP_MAIN_NOTEQUAL));
+         CHECK(pco_ref_get_io(g->instrs[PCO_OP_PHASE_2_MOV]->src[1]) == PCO_IO_FT0);
+         unsigned iss_offset = g->enc.len.total - g->enc.len.word_padding -
+                               g->enc.len.dests - g->enc.len.iss;
+         const uint8_t *bytes = pco_shader_binary_data(shader);
+         CHECK(bytes[iss_offset] == 0x13);
+      }
+      ralloc_free(shader);
+   }
+}
+
+static void test_cmp_select_routes(pco_ctx *ctx)
+{
+   enum { SHARED_ROUTE, PACK_ZERO, PACK_ONE, NO_ROUTE };
+   set_coissue(true);
+   for (unsigned mode = SHARED_ROUTE; mode <= NO_ROUTE; ++mode) {
+      test_case = "binary compare/select test and arm routing";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref cond = pco_ref_new_ssa32(b.func);
+      pco_ref lhs = pco_ref_hwreg(28, PCO_REG_CLASS_SHARED);
+      pco_ref rhs = temp(6);
+      pco_ref t = mode == SHARED_ROUTE ? lhs : temp(7);
+      pco_ref f = mode == PACK_ZERO ? pco_zero : mode == PACK_ONE ? pco_fone : temp(8);
+      pco_instr *cmp = pco_bcmp(&b, cond, lhs, rhs, .tst_op_main = PCO_TST_OP_MAIN_GEQUAL,
+                                .tst_type_main = PCO_TST_TYPE_MAIN_S32);
+      pco_instr *sel = pco_bcsel(&b, temp(4), cond, t, f);
+      pco_block *block = cmp->parent_block;
+      finish_pair(&b);
+      pco_mark_cmp_selects(shader);
+      CHECK(cmp->cmp_select);
+      cmp->dest[0] = sel->src[0] = temp(5);
+      CHECK(pco_group_instrs(shader) && count_igrps(b.func) == (mode == NO_ROUTE ? 4 : 3));
+      validate_and_encode(shader, "compared and selected bits");
+      if (mode != NO_ROUTE) {
+         pco_igrp *g = pco_first_igrp(block);
+         pco_instr *tst = g->instrs[PCO_OP_PHASE_2_TST];
+         pco_instr *pck = g->instrs[PCO_OP_PHASE_2_PCK];
+         pco_instr *movc = g->instrs[PCO_OP_PHASE_2_MOV];
+         CHECK(pco_instr_get_tst_op_main(tst) == PCO_TST_OP_MAIN_GEQUAL);
+         CHECK(pco_instr_get_tst_type_main(tst) == PCO_TST_TYPE_MAIN_S32);
+         CHECK(pco_ref_is_null(tst->dest[1]));
+         CHECK(pco_ref_get_io(g->iss.is[1]) == PCO_IO_FTE &&
+               pco_ref_get_io(g->iss.is[2]) == PCO_IO_FT1);
+         CHECK(pco_refs_are_equal(g->srcs.s[2], lhs, true) &&
+               pco_refs_are_equal(g->srcs.s[3], rhs, true));
+         if (mode == SHARED_ROUTE) {
+            CHECK(!pck && pco_instr_get_phase2end(tst));
+            CHECK(pco_ref_get_io(movc->src[1]) == PCO_IO_FTE);
+            CHECK(pco_ref_get_io(g->iss.is[4]) == PCO_IO_FT0);
+            CHECK(pco_refs_are_equal(g->srcs.s[0], f, true));
+         } else {
+            CHECK(pck && !pco_instr_get_phase2end(tst));
+            CHECK(pco_instr_get_pck_fmt(pck) == (mode == PACK_ZERO ? PCO_PCK_FMT_ZERO : PCO_PCK_FMT_ONE));
+            CHECK(pco_ref_get_io(movc->src[1]) == PCO_IO_FT0);
+            CHECK(pco_ref_get_io(g->iss.is[4]) == PCO_IO_FT2);
+            CHECK(pco_refs_are_equal(g->srcs.s[0], t, true));
+         }
+         unsigned iss_offset = g->enc.len.total - g->enc.len.word_padding -
+                               g->enc.len.dests - g->enc.len.iss;
+         const uint8_t *bytes = pco_shader_binary_data(shader);
+         CHECK(bytes[iss_offset] == (mode == SHARED_ROUTE ? 0x01 : 0x21));
+      }
+      ralloc_free(shader);
+   }
+}
+
+static void test_alu_zero_select(pco_ctx *ctx)
+{
+   enum { CONDITION, ARM, CONDITION_AND_ARM, MODIFIED };
+   for (unsigned mode = CONDITION; mode <= MODIFIED; ++mode) {
+      test_case = "zero-test select forwarding and dual-write";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_instr *alu = pco_fmad(&b, temp(6), temp(1), temp(2), temp(3));
+      pco_ref cond = mode == ARM || mode == MODIFIED ? temp(9) : temp(6);
+      pco_ref t = mode == CONDITION ? temp(7) :
+                  mode == MODIFIED ? pco_ref_neg(temp(6)) : temp(6);
+      pco_bcsel(&b, temp(4), cond, t, temp(8));
+      pco_block *block = alu->parent_block;
+      finish_pair(&b);
+      CHECK(pco_group_instrs(shader) && count_igrps(b.func) == (mode == MODIFIED ? 4 : 3));
+      validate_and_encode(shader, "fused zero-test select");
+      if (mode != MODIFIED) {
+         pco_igrp *g = pco_first_igrp(block);
+         pco_instr *tst = g->instrs[PCO_OP_PHASE_2_TST];
+         pco_instr *movc = g->instrs[PCO_OP_PHASE_2_MOV];
+         CHECK(g->instrs[PCO_OP_PHASE_0] == alu && g->hdr.w1p);
+         CHECK(g->dests.w[0].val == 4 && g->dests.w[1].val == 6);
+         CHECK(pco_ref_get_io(movc->src[3]) == PCO_IO_FT0 &&
+               pco_ref_get_io(g->iss.is[5]) == PCO_IO_FT0);
+         CHECK(pco_instr_get_tst_op_main(tst) == PCO_TST_OP_MAIN_ZERO &&
+               pco_instr_get_tst_type_main(tst) == PCO_TST_TYPE_MAIN_U32);
+         CHECK(pco_ref_get_io(g->iss.is[1]) == (mode == ARM ? PCO_IO_FTE : PCO_IO_FT0));
+         CHECK(pco_ref_get_io(movc->src[1]) == (mode == CONDITION ? PCO_IO_FTE : PCO_IO_FT1));
+         CHECK(pco_ref_get_io(g->iss.is[4]) == (mode == CONDITION ? PCO_IO_FT1 : PCO_IO_FT0));
+      }
+      ralloc_free(shader);
+   }
+}
+
+static void test_tstz_pred_only(pco_ctx *ctx)
+{
+   for (unsigned write = 0; write <= 1; ++write) {
+      test_case = "TSTZ retains PCK/MOVC only when writing a mask";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_instr *op = pco_tstz(&b, write ? temp(5) : pco_ref_null(),
+                               pco_ref_pred(PCO_PRED_P0), temp(3),
+                               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      pco_block *block = op->parent_block;
+      finish_pair(&b);
+      CHECK(pco_group_instrs(shader) && count_igrps(b.func) == 3);
+      validate_and_encode(shader, "predicate-only zero test");
+      pco_igrp *g = pco_first_igrp(block);
+      pco_instr *tst = g->instrs[PCO_OP_PHASE_2_TST];
+      CHECK(pco_refs_are_equal(tst->dest[1], pco_ref_pred(PCO_PRED_P0), true));
+      CHECK(g->hdr.w0p == write && pco_instr_get_phase2end(tst) == !write);
+      CHECK((g->instrs[PCO_OP_PHASE_2_PCK] != NULL) == write);
+      CHECK((g->instrs[PCO_OP_PHASE_2_MOV] != NULL) == write);
+      ralloc_free(shader);
+   }
+}
+
+static void test_pcmp_zero(pco_ctx *ctx)
+{
+   enum { EQ, NE, FLOAT, MODIFIED };
+   for (unsigned mode = EQ; mode <= MODIFIED; ++mode) {
+      test_case = "predicate compare against unmodified integer zero";
+      pco_builder b = make_builder(ctx);
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref rhs = mode == MODIFIED ? pco_ref_neg(pco_zero) : pco_zero;
+      pco_ref pred = pco_ref_pred(PCO_PRED_P0);
+      enum pco_tst_type_main type = mode == FLOAT ? PCO_TST_TYPE_MAIN_F32 : PCO_TST_TYPE_MAIN_S32;
+      enum pco_tst_op_main cmp = mode == EQ ? PCO_TST_OP_MAIN_EQUAL : PCO_TST_OP_MAIN_NOTEQUAL;
+      pco_instr *op = pco_pcmp(&b, pred, temp(3), rhs, .tst_type_main = type,
+                               .tst_op_main = cmp, .exec_cnd = PCO_EXEC_CND_E1_Z1);
+      pco_block *block = op->parent_block;
+      finish_pair(&b);
+      CHECK(pco_group_instrs(shader) && count_igrps(b.func) == 3);
+      validate_and_encode(shader, "conditional predicate compare against zero");
+      pco_igrp *g = pco_first_igrp(block);
+      pco_instr *tst = g->instrs[PCO_OP_PHASE_2_TST];
+      CHECK(g->hdr.cc == PCO_CC_E1_Z1 && !g->hdr.w0p && !g->hdr.w1p);
+      CHECK(pco_refs_are_equal(tst->dest[1], pred, true));
+      CHECK(pco_instr_get_phase2end(tst));
+      bool unary = mode == EQ || mode == NE;
+      CHECK((g->instrs[PCO_OP_PHASE_1] == NULL) == unary);
+      CHECK(pco_ref_is_null(tst->src[1]) == unary && pco_ref_is_null(g->iss.is[2]) == unary);
+      CHECK(pco_instr_get_tst_type_main(tst) == (unary ? PCO_TST_TYPE_MAIN_U32 : type));
+      CHECK(pco_instr_get_tst_op_main(tst) ==
+            (unary ? (mode == EQ ? PCO_TST_OP_MAIN_ZERO : PCO_TST_OP_MAIN_GZERO) : cmp));
+      const uint8_t *bytes = pco_shader_binary_data(shader);
+      CHECK(((bytes[1] >> 4) & 7) == (unary ? 4 : 5));
+      CHECK(bytes[g->enc.len.hdr] & 1); /* TST predicate write enable. */
+      ralloc_free(shader);
+   }
+}
+
 int
 main(void)
 {
@@ -787,6 +1058,12 @@ main(void)
    test_lookahead(ctx);
    test_lookahead_barriers(ctx);
    test_c3_alu_p2_cmp(ctx);
+   test_minmax_fte(ctx);
+   test_cmp_select(ctx);
+   test_cmp_select_routes(ctx);
+   test_alu_zero_select(ctx);
+   test_tstz_pred_only(ctx);
+   test_pcmp_zero(ctx);
    ralloc_free(other_gpu);
    ralloc_free(ctx);
    return 0;

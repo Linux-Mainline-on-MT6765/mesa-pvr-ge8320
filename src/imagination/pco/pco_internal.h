@@ -295,6 +295,7 @@ typedef struct _pco_instr {
    /** Instruction flags/modifiers. */
    uint32_t mod[_PCO_OP_MAX_MODS];
 
+   bool cmp_select; /** The next BCSEL is the sole use of this BCMP. */
    unsigned index; /** Instruction index. */
    char *comment; /** Comment string. */
 } pco_instr;
@@ -1842,6 +1843,7 @@ bool pco_dce_self_copies(pco_shader *shader);
 bool pco_post_ra_legalize(pco_shader *shader);
 bool pco_pre_ra_legalize(pco_shader *shader);
 bool pco_end(pco_shader *shader);
+void pco_mark_cmp_selects(pco_shader *shader);
 bool pco_group_instrs(pco_shader *shader);
 bool pco_index(pco_shader *shader, bool skip_ssa);
 bool pco_opt_comp_only_vecs(pco_shader *shader);
