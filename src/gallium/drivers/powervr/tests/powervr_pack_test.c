@@ -351,44 +351,77 @@ use_gallium_abi(nir_shader *nir, pco_data *data, void *unused)
 static void
 test_fragment_feedback(const struct pvr_device_info *info)
 {
-   enum { OPAQUE, DISCARD, A2C, SAMPLE_MASK, DEPTH, BLEND, MSAA, VK, VK_A2C };
+   enum {
+      CF_BLEND = BITFIELD_BIT(0),
+      CF_LOGICOP = BITFIELD_BIT(1),
+      CF_FETCH = BITFIELD_BIT(2),
+      CF_DISCARD = BITFIELD_BIT(3),
+      CF_SAMPLE_MASK = BITFIELD_BIT(4),
+      CF_DEPTH = BITFIELD_BIT(5),
+      CF_A2C = BITFIELD_BIT(6),
+      CF_MSAA = BITFIELD_BIT(7),
+      CF_VK = BITFIELD_BIT(8),
+   };
    const struct {
-      unsigned kind;
       uint32_t passtype;
+      unsigned flags;
    } cases[] = {
-      { OPAQUE, ROGUE_TA_PASSTYPE_OPAQUE },
-      { DISCARD, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
-      { A2C, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
-      { SAMPLE_MASK, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
-      { DEPTH, ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK },
-      { BLEND, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
-      { MSAA, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
-      { VK, ROGUE_TA_PASSTYPE_OPAQUE },
-      { VK_A2C, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { ROGUE_TA_PASSTYPE_OPAQUE, 0 },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_DISCARD },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_A2C },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_SAMPLE_MASK },
+      { ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK, CF_DEPTH },
+      { ROGUE_TA_PASSTYPE_TRANSLUCENT, CF_BLEND },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_MSAA },
+      { ROGUE_TA_PASSTYPE_OPAQUE, CF_VK },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_VK | CF_A2C },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_BLEND | CF_DISCARD },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_BLEND | CF_SAMPLE_MASK },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_BLEND | CF_A2C },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_BLEND | CF_MSAA },
+      { ROGUE_TA_PASSTYPE_TRANSLUCENT, CF_VK | CF_BLEND },
+      { ROGUE_TA_PASSTYPE_TRANSLUCENT, CF_VK | CF_LOGICOP },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_LOGICOP },
+      { ROGUE_TA_PASSTYPE_PUNCH_THROUGH, CF_FETCH },
    };
    const struct pvr_device_runtime_info runtime = { 0 };
    pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
-      unsigned kind = cases[i].kind;
+      unsigned flags = cases[i].flags;
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                       pco_nir_options(),
-                                                      "PPP feedback %u", kind);
+                                                      "PPP feedback %u", i);
       b.shader->info.internal = false;
       nir_def *front = nir_load_front_face(&b, 1);
       nir_def *alpha = nir_bcsel(&b, front, nir_imm_float(&b, 0.25),
                                           nir_imm_float(&b, 0.75));
+      const bool blend = flags & CF_BLEND;
+      const bool depth = flags & CF_DEPTH;
+      const bool a2c = flags & CF_A2C;
+      const bool msaa = flags & CF_MSAA;
+      const bool vk = flags & CF_VK;
       nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
                                                 glsl_vec4_type(), "color");
       color->data.location = FRAG_RESULT_DATA0;
-      if (kind == DISCARD)
+      if (flags & CF_DISCARD)
          nir_discard_if(&b, front);
-      if (kind == SAMPLE_MASK || kind == DEPTH) {
+      if ((flags & CF_SAMPLE_MASK) || depth) {
          nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out,
-            kind == DEPTH ? glsl_float_type() : glsl_int_type(), "depth or mask");
-         var->data.location = kind == DEPTH ? FRAG_RESULT_DEPTH
-                                            : FRAG_RESULT_SAMPLE_MASK;
-         nir_store_var(&b, var, kind == DEPTH ? alpha : nir_b2i32(&b, front), 1);
+            depth ? glsl_float_type() : glsl_int_type(), "depth or mask");
+         var->data.location = depth ? FRAG_RESULT_DEPTH
+                                    : FRAG_RESULT_SAMPLE_MASK;
+         nir_store_var(&b, var, depth ? alpha : nir_b2i32(&b, front), 1);
+      }
+      if (flags & CF_FETCH) {
+         nir_io_semantics sem = {
+            .location = FRAG_RESULT_DATA0,
+            .fb_fetch_output = true,
+         };
+         nir_def *dst = nir_load_output(&b, 4, 32, nir_imm_int(&b, 0),
+                                        .dest_type = nir_type_float,
+                                        .io_semantics = sem);
+         alpha = nir_fadd(&b, alpha, nir_channel(&b, dst, 0));
       }
       nir_store_var(&b, color, nir_vec4(&b, alpha, alpha, alpha, alpha), 0xf);
 
@@ -398,7 +431,7 @@ test_fragment_feedback(const struct pvr_device_info *info)
          .fs_output_format = { PIPE_FORMAT_R8G8B8A8_UNORM },
          .blend_rt = {{
             .colormask = 0xf,
-            .blend_enable = kind == BLEND,
+            .blend_enable = blend,
             .rgb_func = PIPE_BLEND_ADD,
             .alpha_func = PIPE_BLEND_ADD,
             .rgb_src = PIPE_BLENDFACTOR_ONE,
@@ -406,41 +439,47 @@ test_fragment_feedback(const struct pvr_device_info *info)
             .rgb_dst = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
             .alpha_dst = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
          }},
+         .logicop_enable = flags & CF_LOGICOP,
+         .logicop_func = PIPE_LOGICOP_XOR,
       };
       data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
       powervr_blend_options(&data.fs, &key);
-      const bool vk = kind == VK || kind == VK_A2C;
       const struct pco_lower_nir_opts opts = {
          .is_vulkan = vk,
-         .fs_1x_no_a2c = kind != A2C && kind != MSAA && kind != VK_A2C,
+         .fs_1x_no_a2c = !a2c && !msaa,
          .lower_resources = vk ? NULL : use_gallium_abi,
       };
       pco_preprocess_nir(pco, b.shader, &data);
       CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
       CHECK(pco_postprocess_nir(pco, b.shader, &data));
 
-      unsigned feedback = 0, vm = 0, a2c = 0;
+      unsigned feedback = 0, vm = 0, a2c_count = 0;
       nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             vm += intr->intrinsic == nir_intrinsic_load_savmsk_vm_pco;
-            a2c += intr->intrinsic == nir_intrinsic_alpha_to_coverage;
+            a2c_count += intr->intrinsic == nir_intrinsic_alpha_to_coverage;
             if (intr->intrinsic == nir_intrinsic_isp_feedback_pco) {
                CHECK(!nir_src_is_undef(intr->src[0]));
-               CHECK_EQ(!nir_src_is_undef(intr->src[1]), kind == DEPTH);
+               CHECK_EQ(!nir_src_is_undef(intr->src[1]), depth);
                feedback++;
             }
          }
       }
-      const bool opaque = kind == OPAQUE || kind == VK;
-      CHECK_EQ(feedback, !opaque);
-      CHECK_EQ(!!vm, !opaque);
-      CHECK_EQ(!!a2c, kind == A2C || kind == MSAA || kind == VK_A2C);
-      CHECK_EQ(data.fs.uses.fbfetch, kind == BLEND);
-      CHECK_EQ(data.fs.uses.discard, !opaque);
-      CHECK_EQ(data.fs.uses.depth_feedback, kind == DEPTH);
+      const bool expect_feedback =
+         cases[i].passtype == ROGUE_TA_PASSTYPE_PUNCH_THROUGH ||
+         cases[i].passtype == ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
+      CHECK_EQ(feedback, expect_feedback);
+      CHECK_EQ(!!vm, expect_feedback);
+      CHECK_EQ(!!a2c_count, a2c || msaa);
+      CHECK_EQ(data.fs.uses.fbfetch,
+               blend || (flags & (CF_LOGICOP | CF_FETCH)));
+      CHECK(!(cases[i].passtype == ROGUE_TA_PASSTYPE_OPAQUE) ||
+            !data.fs.uses.fbfetch);
+      CHECK_EQ(data.fs.uses.discard, expect_feedback);
+      CHECK_EQ(data.fs.uses.depth_feedback, depth);
 
       const struct powervr_ppp_params params = {
          .objtype = ROGUE_TA_OBJTYPE_TRIANGLE,
@@ -542,8 +581,9 @@ test_pixel_merge(void)
    CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* colorless */
 
    variant.key.logicop_enable = false;
+   CHECK(!variant.key.blend_rt[0].blend_enable);
    variant.fs_data.fs.uses.fbfetch = true;
-   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* read-only */
+   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* fetched dest */
 }
 
 static void

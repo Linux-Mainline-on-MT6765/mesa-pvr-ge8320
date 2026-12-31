@@ -1269,6 +1269,20 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, fs_1x_no_a2c);
 
       nir_lower_blend_options blend_opts = data->fs.blend_opts;
+      /* Explicit shader fetches predate the destination reads added below. */
+      bool explicit_fetch = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_output &&
+                   nir_intrinsic_io_semantics(intr).fb_fetch_output)
+                  explicit_fetch = true;
+            }
+         }
+      }
       const bool f16sop = !internal && use_f16sop(ctx);
       if (f16sop)
          NIR_PASS(_, nir, pco_nir_lower_blend_f16sop, &blend_opts, false);
@@ -1294,8 +1308,12 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
        * Internal shaders still need ISP feedback when they discard, e.g. a
        * fixed-function fragment shader with alpha test lowered into it.
        */
+      const bool gallium_blend = gallium && !internal && !explicit_fetch &&
+                                 !data->fs.blend_opts.logicop_enable;
       const bool isp_feedback = (!internal || data->fs.uses.demote) &&
-         !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs, opts->is_vulkan));
+         !(fs_1x_no_a2c &&
+           can_skip_isp_feedback(nir, &data->fs,
+                                 opts->is_vulkan || gallium_blend));
       if (isp_feedback)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, static_1x);
       if (gallium)
