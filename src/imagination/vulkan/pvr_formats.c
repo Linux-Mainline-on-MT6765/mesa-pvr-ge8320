@@ -267,8 +267,14 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
 
       if (vk_tiling == VK_IMAGE_TILING_LINEAR &&
           vk_format_is_block_compressed(vk_format)) {
-         flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
-                  VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+         /* GE8320 sampled reads address the wrong blocks on linear
+          * compressed images. Raw block copies work with this layout.
+          */
+         if (pvr_get_packed_bvnc(&pdevice->dev_info) !=
+             PVR_BVNC_PACK(22, 87, 104, 18))
+            flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
+
+         flags |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
       } else if (vk_tiling == VK_IMAGE_TILING_OPTIMAL) {
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |

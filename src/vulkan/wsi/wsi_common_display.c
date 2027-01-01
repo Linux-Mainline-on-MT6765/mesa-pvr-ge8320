@@ -1293,21 +1293,67 @@ wsi_display_surface_get_support(VkIcdSurfaceBase *surface,
 }
 
 static VkResult
+wsi_display_get_kms_extent_bounds(int fd,
+                                  VkExtent2D *min_extent,
+                                  VkExtent2D *max_extent)
+{
+   /* Query the KMS framebuffer bounds on the same fd that later gets used for
+    * AddFB2. A GETRESOURCES request with no object arrays only fills in the
+    * object counts and the scalar extent bounds.
+    */
+   struct drm_mode_card_res res = { 0 };
+   if (drmIoctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
+      return VK_ERROR_SURFACE_LOST_KHR;
+
+   uint32_t min_width = MAX2(res.min_width, 1);
+   uint32_t min_height = MAX2(res.min_height, 1);
+   if (res.max_width < min_width || res.max_height < min_height)
+      return VK_ERROR_SURFACE_LOST_KHR;
+
+   *min_extent = (VkExtent2D) { min_width, min_height };
+   *max_extent = (VkExtent2D) { res.max_width, res.max_height };
+   return VK_SUCCESS;
+}
+
+static VkResult
 wsi_display_surface_get_capabilities(VkIcdSurfaceBase *surface_base,
                                      struct wsi_device *wsi_device,
                                      VkSurfaceCapabilities2KHR* caps)
 {
    VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *) surface_base;
    wsi_display_mode *mode = wsi_display_mode_from_handle(surface->displayMode);
+   struct wsi_display *wsi = mode->connector->wsi;
 
-   caps->surfaceCapabilities.currentExtent.width = mode->hdisplay;
-   caps->surfaceCapabilities.currentExtent.height = mode->vdisplay;
+   /* Scanout programs the source and destination rectangles from the display
+    * mode, and the display plane is not required to scale. A swapchain image
+    * whose extent differs from the mode would be cropped or scanned out of
+    * bounds, so the mode extent is the only valid swapchain extent. Verify it
+    * against the KMS AddFB bounds and the Vulkan image limit first.
+    */
+   if (mode->hdisplay > wsi_device->maxImageDimension2D ||
+       mode->vdisplay > wsi_device->maxImageDimension2D)
+      return VK_ERROR_SURFACE_LOST_KHR;
 
-   caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
-   caps->surfaceCapabilities.maxImageExtent = (VkExtent2D) {
-      wsi_device->maxImageDimension2D,
-      wsi_device->maxImageDimension2D,
-   };
+   /* The mode is known even before an application acquires its DRM lease. */
+   const int fd = wsi->fd;
+   if (fd >= 0) {
+      VkExtent2D min_extent, max_extent;
+      VkResult result = wsi_display_get_kms_extent_bounds(fd, &min_extent,
+                                                          &max_extent);
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (mode->hdisplay < min_extent.width ||
+          mode->vdisplay < min_extent.height ||
+          mode->hdisplay > max_extent.width ||
+          mode->vdisplay > max_extent.height)
+         return VK_ERROR_SURFACE_LOST_KHR;
+   }
+
+   const VkExtent2D extent = { mode->hdisplay, mode->vdisplay };
+   caps->surfaceCapabilities.currentExtent = extent;
+   caps->surfaceCapabilities.minImageExtent = extent;
+   caps->surfaceCapabilities.maxImageExtent = extent;
 
    caps->surfaceCapabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 

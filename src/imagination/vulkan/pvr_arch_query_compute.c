@@ -167,7 +167,6 @@ static void pvr_write_private_compute_dispatch(
                                           &sub_cmd->compute,
                                           pipeline,
                                           workgroup_size);
-   pvr_arch_compute_generate_fence(cmd_buffer, &sub_cmd->compute, false);
 }
 
 static void

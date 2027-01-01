@@ -424,7 +424,10 @@ void pvr_arch_setup_tiles_in_flight(
        * requested a large allocation of local memory.
        */
       if (max_tiles_in_flight > 0U) {
-         isp_tiles_in_flight = MIN2(usc_tiles_in_flight, max_tiles_in_flight);
+         /* Keep the hardware ISP limit so the RogueXE partition rewrite below
+          * never exceeds the effective per-phantom tile count.
+          */
+         isp_tiles_in_flight = MIN2(isp_tiles_in_flight, max_tiles_in_flight);
 
          if (PVR_HAS_FEATURE(dev_info, roguexe)) {
             if (tile_size_x == 16) {

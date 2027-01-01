@@ -371,7 +371,7 @@ VkResult pvr_drm_heap_alloc_carveout(struct pvr_winsys_heap *const heap,
    drm_vma = vk_zalloc(drm_ws->base.alloc,
                        sizeof(*drm_vma),
                        8,
-                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+                       drm_ws->base.alloc_scope);
    if (!drm_vma) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_out;

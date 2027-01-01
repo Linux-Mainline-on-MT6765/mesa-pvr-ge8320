@@ -360,6 +360,7 @@ struct pvr_ppp_state {
    struct pvr_ppp_dbsc {
       uint16_t scissor_index;
       uint16_t depthbias_index;
+      bool depth_bias_active;
    } depthbias_scissor_indices;
 
    struct {
@@ -406,16 +407,14 @@ struct pvr_ppp_state {
  */
 struct pvr_deferred_cs_command {
    enum pvr_deferred_cs_command_type type;
+   struct pvr_ppp_dbsc state;
    union {
       struct {
-         struct pvr_ppp_dbsc state;
-
-         uint32_t *vdm_state;
+         struct pvr_csb *control_stream;
+         size_t vdm_state_offset;
       } dbsc;
 
       struct {
-         struct pvr_ppp_dbsc state;
-
          struct pvr_suballoc_bo *ppp_cs_bo;
          uint32_t patch_offset;
       } dbsc2;
@@ -591,6 +590,12 @@ struct pvr_cmd_buffer {
 
    /* Array of struct pvr_depth_bias_state. */
    struct util_dynarray depth_bias_array;
+   bool depth_bias_valid;
+   uint16_t depth_bias_cached_index;
+   VkFormat depth_bias_format;
+   struct pvr_depth_bias_state depth_bias_cached;
+   bool pds_coeff_depth_bias_valid;
+   bool pds_coeff_depth_bias;
 
    /* Array of struct pvr_scissor_words. */
    struct util_dynarray scissor_array;

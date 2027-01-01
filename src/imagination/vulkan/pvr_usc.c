@@ -425,7 +425,8 @@ static nir_def *merge_depth_stencil(nir_builder *b,
                                     nir_def *src,
                                     enum pipe_format format,
                                     bool merge_depth,
-                                    unsigned load_idx)
+                                    unsigned load_idx,
+                                    nir_def *dst_tex)
 {
    nir_def *dst;
    unsigned mask;
@@ -433,18 +434,23 @@ static nir_def *merge_depth_stencil(nir_builder *b,
    assert(format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
           format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
 
-   dst = nir_load_output(b,
-                         format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? 2 : 1,
-                         32,
-                         nir_imm_int(b, 0),
-                         .base = 0,
-                         .dest_type = nir_type_invalid | 32,
-                         .io_semantics.location = FRAG_RESULT_DATA0 + load_idx,
-                         .io_semantics.num_slots = 1,
-                         .io_semantics.fb_fetch_output = true);
+   if (dst_tex) {
+      dst = dst_tex;
+   } else {
+      dst = nir_load_output(b,
+                            format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? 2 : 1,
+                            32,
+                            nir_imm_int(b, 0),
+                            .base = 0,
+                            .dest_type = nir_type_invalid | 32,
+                            .io_semantics.location = FRAG_RESULT_DATA0 + load_idx,
+                            .io_semantics.num_slots = 1,
+                            .io_semantics.fb_fetch_output = true);
 
-   b->shader->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + load_idx);
-   b->shader->info.fs.uses_fbfetch_output = true;
+      b->shader->info.outputs_read |=
+         BITFIELD64_BIT(FRAG_RESULT_DATA0 + load_idx);
+      b->shader->info.fs.uses_fbfetch_output = true;
+   }
 
    if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
       if (merge_depth)
@@ -468,7 +474,8 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
                         bool pick_component,
                         nir_def *src,
                         enum pvr_transfer_pbe_pixel_src format,
-                        unsigned load_idx)
+                        unsigned load_idx,
+                        nir_def *dst_tex)
 {
    if (!needs_packing(format))
       return src;
@@ -520,14 +527,16 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
                                  src,
                                  PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
                                  false,
-                                 load_idx);
+                                 load_idx,
+                                 dst_tex);
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
       return merge_depth_stencil(b,
                                  src,
                                  PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
                                  true,
-                                 load_idx);
+                                 load_idx,
+                                 dst_tex);
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
@@ -535,7 +544,8 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
                                  src,
                                  PIPE_FORMAT_Z24_UNORM_S8_UINT,
                                  false,
-                                 load_idx);
+                                 load_idx,
+                                 dst_tex);
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
@@ -544,7 +554,8 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
                                  src,
                                  PIPE_FORMAT_Z24_UNORM_S8_UINT,
                                  true,
-                                 load_idx);
+                                 load_idx,
+                                 dst_tex);
    default:
       UNREACHABLE("Unimplemented pvr_transfer_pbe_pixel_src");
    }
@@ -898,6 +909,25 @@ pvr_uscgen_tq_frag_coords(nir_builder *b,
    return coords;
 }
 
+/* Whether the merge format needs two words of source data (D32S8) or one
+ * (D24S8). Used when the source is a packed clear color instead of a texture.
+ */
+static bool pbe_const_source_is_64bit(enum pvr_transfer_pbe_pixel_src format)
+{
+   switch (format) {
+   case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D32S8_D32S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
+      return true;
+
+   case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
+      return false;
+
+   default:
+      UNREACHABLE("Const source requires a depth/stencil merge format");
+   }
+}
+
 pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
                           const struct pvr_tq_shader_properties *shader_props,
                           struct pvr_tq_frag_sh_reg_layout *sh_reg_layout)
@@ -916,7 +946,8 @@ pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
    assert(layer_props->byte_unwind == 0);
    assert(layer_props->linear == false);
 
-   assert(pvr_pbe_pixel_num_loads(layer_props->pbe_format) == 1);
+   assert(pvr_pbe_pixel_num_loads(layer_props->pbe_format) == 1 ||
+          shader_props->fetch_dst_texture);
 
    pco_data data = { 0 };
 
@@ -947,16 +978,54 @@ pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
    };
 
    nir_def *loaded_data;
-   nir_def *coords =
-      pvr_uscgen_tq_frag_coords(&b, &next_sh, shader_props, sh_reg_layout);
 
    assert(!layer_props->linear);
 
-   loaded_data =
-      pvr_uscgen_tq_frag_load(&b, 0, coords, shader_props, sh_reg_layout);
+   if (shader_props->const_source) {
+      /* A single-aspect transfer clear has no source image. The packed clear
+       * color comes in through the dynamic constants in the same layout the
+       * equivalent image fetch would have produced.
+       */
+      const unsigned const_base = sh_reg_layout->dynamic_consts.offset;
+      const bool is_64bit = pbe_const_source_is_64bit(layer_props->pbe_format);
+      nir_def *lo =
+         nir_load_preamble(&b, 1, 32, .base = next_sh + const_base);
+      nir_def *hi =
+         nir_load_preamble(&b, 1, 32, .base = next_sh + const_base + 1);
+
+      next_sh += 2;
+
+      loaded_data = is_64bit ? nir_vec2(&b, lo, hi) : lo;
+   } else {
+      nir_def *coords =
+         pvr_uscgen_tq_frag_coords(&b, &next_sh, shader_props, sh_reg_layout);
+
+      loaded_data =
+         pvr_uscgen_tq_frag_load(&b, 0, coords, shader_props, sh_reg_layout);
+   }
 
    loaded_data =
       pvr_uscgen_tq_frag_conv(&b, loaded_data, layer_props->pbe_format);
+
+   nir_def *dst_data = NULL;
+   if (shader_props->fetch_dst_texture) {
+      /* FastScale runs no foreground geometry, so the merge cannot read the
+       * background object through framebuffer fetch. Sample the destination
+       * raw texel directly and merge that instead. The transfer sampler uses
+       * non-normalized (pixel) coordinates, which is also what POS holds.
+       */
+      nir_variable *pos_var = nir_get_variable_with_location(
+         b.shader, nir_var_shader_in, VARYING_SLOT_POS, glsl_vec4_type());
+      nir_def *pos = nir_load_var(&b, pos_var);
+      nir_def *dst_coords =
+         nir_channels(&b, pos, nir_component_mask(2));
+
+      dst_data = pvr_uscgen_tq_frag_load(&b,
+                                         1,
+                                         dst_coords,
+                                         shader_props,
+                                         sh_reg_layout);
+   }
 
    loaded_data = pvr_uscgen_tq_frag_pack(&b,
                                          &next_sh,
@@ -964,7 +1033,8 @@ pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
                                          shader_props->pick_component,
                                          loaded_data,
                                          layer_props->pbe_format,
-                                         0);
+                                         0,
+                                         dst_data);
 
    nir_store_output(&b,
                     nir_resize_vector(&b, loaded_data, pixel_size),

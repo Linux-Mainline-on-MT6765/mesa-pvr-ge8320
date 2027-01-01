@@ -71,6 +71,10 @@ static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
    .has_tile_size_x = true,
    .has_tile_size_y = true,
    .has_tpu_parallel_instances = true,
+   /* The firmware does not report XE_TPU2, but IMAGE_WORD1 still carries the
+    * TPU compression mode. Without it block-compressed formats (ETC2/EAC) are
+    * sampled as raw data instead of being decompressed. */
+   .has_tpu_compression_mode = true,
    .has_transform_feedback_query_bits = true,
    .has_unified_store_depth = true,
    .has_usc_f16sop_u8 = true,
@@ -109,6 +113,15 @@ static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
    .vdm_cam_size = 64U,
 
    .has_s8xe = true,
+   /* The ISP's integer depth-bias mode works on this core even though the
+    * firmware and the stock DDK core header do not report ERN42307. The
+    * register bit is the only part of that enhancement this core needs, so
+    * keep it separate from has_ern42307 (which also selects the ISP merge
+    * limit registers and the PDS triangle-merge workaround). Measured with
+    * the M19 probe: dbias_is_int produces a constant format-ULP offset for
+    * D16_UNORM and D24_UNORM_S8_UINT at every depth exponent, while the
+    * floating-point equation shortens the offset below 0.25. */
+   .has_dbias_int = true,
 };
 
 static const struct pvr_device_enhancements

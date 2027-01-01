@@ -189,6 +189,7 @@ VkResult PVR_PER_ARCH(render_target_dataset_create)(
 
 VkResult PVR_PER_ARCH(render_job_submit)(struct pvr_render_ctx *ctx,
                                          struct pvr_render_job *job,
+                                         pvr_dev_addr_t depth_bias_table_addr,
                                          struct vk_sync *wait_geom,
                                          struct vk_sync *wait_frag,
                                          struct vk_sync *signal_sync_geom,
