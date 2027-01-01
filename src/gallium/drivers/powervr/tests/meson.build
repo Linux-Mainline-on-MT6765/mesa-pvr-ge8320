@@ -66,6 +66,15 @@ powervr_submit_recovery_test = executable(
 )
 test('powervr_submit_recovery', powervr_submit_recovery_test, suite : ['powervr'])
 
+powervr_waterline_test = executable(
+  'powervr_waterline_test', 'powervr_waterline_test.c',
+  include_directories : powervr_test_inc,
+  link_with : powervr_test_libs,
+  dependencies : powervr_test_deps,
+  link_args : ['-Wl,--wrap=drmIoctl,--wrap=ioctl,--wrap=drmSyncobjCreate,--wrap=drmSyncobjDestroy'],
+)
+test('powervr_waterline', powervr_waterline_test, suite : ['powervr'])
+
 # The transfer mock includes powervr_transfer.c to reach its static upload
 # path, so it links only the util pieces that path needs instead of the driver.
 powervr_transfer_test = executable(

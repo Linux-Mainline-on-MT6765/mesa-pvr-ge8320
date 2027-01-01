@@ -65,7 +65,6 @@ powervr_context_destroy(struct pipe_context *pctx)
    powervr_xfb_fini(pctx);
 
    powervr_framebuffer_state_unref(ctx->fb);
-   powervr_dataset_trim_idle(ctx);
 
    powervr_vs_pds_cache_fini(&ctx->vs_pds_cache);
    powervr_clear_cache_fini(&ctx->clear_cache);
@@ -653,7 +652,6 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.get_device_reset_status = powervr_context_get_device_reset_status;
 
    ctx->screen = screen;
-   list_inithead(&ctx->idle_datasets);
    list_inithead(&ctx->submitted);
    ctx->diag_enabled = powervr_tb_diag_enabled();
    ctx->diag_frame = 1;

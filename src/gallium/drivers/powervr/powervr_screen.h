@@ -128,8 +128,13 @@ struct powervr_screen {
    struct powervr_pool pds_pool;
    struct powervr_pool usc_pool;
 
-   /* Fixed-size bump chunks leased to batches and returned when they retire. */
+   /* Completed storage is shared by contexts and protected by idle_lock. */
+   simple_mtx_t idle_lock;
    struct powervr_arena_cache arena_cache;
+   struct list_head idle_datasets;
+   uint64_t idle_dataset_bytes, idle_dataset_gem_bytes;
+   unsigned idle_dataset_count;
+   uint32_t pressure_credit_B; /* Backing admitted instead of waiting, including idle. */
 
    /* Soft accounted-GEM waterline for proactive recovery. A debug setting,
     * not a measured hardware capacity; zero disables proactive pressure.
@@ -174,6 +179,8 @@ struct powervr_screen {
 };
 
 bool powervr_global_fl_init(struct powervr_screen *screen);
+void powervr_idle_cache_init(struct powervr_screen *screen);
+void powervr_idle_cache_fini(struct powervr_screen *screen);
 
 /* With writer_lock held, import the batch fence into each shared BO (or
  * just only_bo during first export). On failure the caller waits explicitly.
@@ -197,15 +204,19 @@ bool powervr_wait_other_contexts(struct powervr_screen *screen,
                                  const struct pvr_drm_bo *bo,
                                  bool cpu_write, bool dontblock);
 
-/* Bounded resident-pressure recovery: reap completed owners without blocking,
- * trim idle storage, wait at most the oldest excess render (or one oldest
- * owner after a real allocation failure), then retry once. request_B is the
- * page-rounded allocation being attempted; alloc_failed distinguishes a
- * failed allocation from a proactive check above the waterline.
+#define POWERVR_PRESSURE_CREDIT_BYTES (16 * 1024 * 1024)
+#define POWERVR_PRESSURE_CREDIT_MAX_SUBMITTED 8 /* Per requesting context. */
+
+/* The caller has already reaped and checked its cache again. Return any
+ * credit reserved for new backing (including local PM pages), or report
+ * via waited that the single wait was attempted instead.
  */
-bool powervr_resident_recover(struct powervr_context *ctx,
-                              uint64_t request_B,
-                              bool alloc_failed);
+uint32_t powervr_resident_proactive(struct powervr_context *ctx, uint64_t request_B,
+                                    uint64_t footprint_B, bool *waited);
+void powervr_resident_release_credit(struct powervr_screen *screen, uint32_t credit_B);
+
+/* A prior wait never prevents a full purge on allocation failure. */
+void powervr_resident_recover(struct powervr_context *ctx, bool already_waited);
 
 /* Whether request_B would push accounted GEM bytes past the soft waterline. */
 bool powervr_resident_above(struct powervr_screen *screen, uint64_t request_B);

@@ -22,6 +22,7 @@
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
+#include "hwdef/rogue_hw_defs.h"
 #include "winsys/pvr_drm.h"
 
 #include "powervr_context.h"
@@ -33,6 +34,12 @@
 #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256ULL * 1024 * 1024)
 #define PVR_GLOBAL_FREE_LIST_GROW_SIZE (1ULL * 1024 * 1024)
 #define PVR_GLOBAL_FREE_LIST_GROW_THRESHOLD 13
+
+static uint64_t
+powervr_fl_list_size(uint32_t max_pages)
+{
+   return (uint64_t)MAX2(max_pages, 1) * sizeof(uint32_t);
+}
 
 static bool
 powervr_fl_create(struct powervr_screen *screen,
@@ -46,7 +53,7 @@ powervr_fl_create(struct powervr_screen *screen,
 {
    struct pvr_drm_heap *heap =
       pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
-   uint64_t size = (uint64_t)MAX2(max_pages, 1) * sizeof(uint32_t);
+   uint64_t size = powervr_fl_list_size(max_pages);
    struct pvr_drm_bo *bo;
    struct pvr_drm_vma *vma;
    int ret;
@@ -119,102 +126,116 @@ bool powervr_global_fl_init(struct powervr_screen *screen)
                             &screen->global_fl_vma);
 }
 
-static bool
-powervr_dataset_bo_create(struct powervr_context *ctx,
-                          uint64_t size,
-                          uint64_t alignment,
-                          struct powervr_local_bo *local,
-                          bool *recover_budget)
+static uint64_t
+powervr_dataset_add_size(uint64_t total, uint64_t size, uint64_t alignment)
 {
-   if (!*recover_budget && powervr_resident_above(ctx->screen, size)) {
-      powervr_resident_recover(ctx, size, false);
-      *recover_budget = true;
-   }
+   if (size > UINT64_MAX - (alignment - 1))
+      return UINT64_MAX;
 
-   return powervr_local_bo_create(ctx->screen, DRM_PVR_HEAP_GENERAL, size,
-                                  alignment,
-                                  DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                                  false, local);
+   size = ALIGN_POT(size, alignment);
+   return size > UINT64_MAX - total ? UINT64_MAX : total + size;
 }
 
-static void powervr_dataset_destroy(struct powervr_dataset *rt);
+static void powervr_dataset_destroy(struct powervr_screen *screen,
+                                    struct powervr_dataset *rt);
+static struct powervr_dataset *
+powervr_dataset_take(struct powervr_screen *screen, uint32_t width,
+                     uint32_t height, uint32_t samples, uint32_t layers);
 
 static struct powervr_dataset *
-powervr_dataset_create(struct powervr_context *ctx,
-                       uint32_t width,
-                       uint32_t height,
-                       uint32_t samples,
-                       uint32_t layers,
-                       bool *recover_budget)
+powervr_dataset_get(struct powervr_context *ctx,
+                    uint32_t width,
+                    uint32_t height,
+                    uint32_t samples,
+                    uint32_t layers)
 {
    struct powervr_screen *screen = ctx->screen;
+   struct powervr_dataset *rt =
+      powervr_dataset_take(screen, width, height, samples, layers);
+   if (rt)
+      return rt;
+
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    const struct pvr_device_runtime_info *runtime = pvr_drm_runtime(screen->drm);
-   struct pvr_drm_heap *general =
-      pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
-   const uint32_t page_size = pvr_drm_heap_page_size(general);
-   struct powervr_dataset *rt;
+   const uint64_t page_size =
+      pvr_drm_heap_page_size(pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL));
    struct pvr_rt_mtile_info mtile;
    struct pvr_rogue_rt_vheap_rtc_info vheap_rtc;
    struct pvr_drm_hwrt_desc hwrt_desc;
-   uint64_t local_bytes, rgn_size, tpc_stride, tpc_size;
-   uint32_t local_pages;
-   int ret;
+   uint64_t rgn_stride, rgn_size, tpc_stride, tpc_size;
+   bool waited = false, retried = false;
+   uint32_t credit_B = 0;
 
-   rt = CALLOC_STRUCT(powervr_dataset);
-   if (!rt)
+   /* Round the winsys minimum local free list size to 64 KiB. */
+   const uint64_t local_bytes = powervr_dataset_add_size(
+      0, MIN2(runtime->min_free_list_size, runtime->max_free_list_size), 64 * 1024);
+   if (local_bytes == UINT64_MAX || local_bytes / page_size > UINT32_MAX)
       return NULL;
+   const uint32_t local_pages = local_bytes / page_size;
+   const uint64_t kernel_B = (uint64_t)local_pages * ROGUE_BIF_PM_PHYSICAL_PAGE_SIZE;
 
-   samples = MAX2(samples, 1);
-   layers = MAX2(layers, 1);
    pvr_rogue_rt_mtile_info_setup(dev_info, &mtile, width, height, samples);
-
-   /* The KMD reports the minimum local free list in bytes. Round the byte
-    * count to 64 KiB before converting it to pages.
-    */
-   local_bytes = ALIGN_POT(MIN2(runtime->min_free_list_size,
-                                runtime->max_free_list_size),
-                           64 * 1024);
-   local_pages = local_bytes / page_size;
-
-   if (!powervr_fl_create(screen,
-                          local_pages,
-                          local_pages,
-                          0,
-                          0,
-                          screen->global_fl,
-                          &rt->local_fl,
-                          &rt->local_fl_vma))
-      goto err;
-
-   /* Vheap and RTC share one allocation. RTC is zero for one layer. */
    pvr_rogue_rt_vheap_rtc_info_init(dev_info, layers, &vheap_rtc);
-   if (!powervr_dataset_bo_create(ctx,
-                                  vheap_rtc.vheap_size + vheap_rtc.rtc_size,
-                                  vheap_rtc.alignment,
-                                  &rt->vheap,
-                                  recover_budget))
-      goto err;
-
-   /* The TPC stride is zero for a single layer, but the size is not. */
    pvr_rogue_rt_get_tail_ptr_stride_size(dev_info, &mtile, layers,
                                          &tpc_stride, &tpc_size);
-   if (!powervr_dataset_bo_create(ctx, ALIGN_POT(tpc_size, 64), 64, &rt->tpc,
-                                  recover_budget))
-      goto err;
-
+   pvr_rogue_rt_get_region_headers_stride_size(dev_info, &mtile, layers,
+                                               &rgn_stride, &rgn_size);
    const uint64_t mlist_size =
       pvr_rogue_rt_get_mlist_size((uint64_t)screen->global_fl_max_pages * page_size,
                                   (uint64_t)local_pages * page_size);
-   if (!powervr_dataset_bo_create(ctx, 2 * mlist_size, page_size,
-                                  &rt->mlist, recover_budget))
+   if (rgn_size > (UINT64_MAX - page_size) / 2)
+      return NULL;
+   const struct {
+      uint64_t size, alignment;
+   } bos[] = {
+      { vheap_rtc.vheap_size + vheap_rtc.rtc_size, vheap_rtc.alignment },
+      { tpc_size, 64 },
+      { 2 * mlist_size, page_size },
+      { 2 * rgn_size + page_size, page_size },
+   };
+   uint64_t request = powervr_dataset_add_size(0, powervr_fl_list_size(local_pages),
+                                                page_size);
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); i++)
+      request = powervr_dataset_add_size(request, bos[i].size,
+                                         MAX2(page_size, bos[i].alignment));
+
+   if (powervr_resident_above(screen, request)) {
+      powervr_context_reap_completed(ctx);
+      rt = powervr_dataset_take(screen, width, height, samples, layers);
+      if (rt)
+         return rt;
+      credit_B = powervr_resident_proactive(ctx, request,
+         powervr_dataset_add_size(request, kernel_B, page_size), &waited);
+      if (waited) {
+         rt = powervr_dataset_take(screen, width, height, samples, layers);
+         if (rt)
+            return rt;
+      }
+   }
+
+retry:
+   rt = CALLOC_STRUCT(powervr_dataset);
+   if (!rt || !powervr_fl_create(screen, local_pages, local_pages, 0, 0,
+                                screen->global_fl, &rt->local_fl,
+                                &rt->local_fl_vma))
       goto err;
 
-   pvr_rogue_rt_get_region_headers_stride_size(dev_info, &mtile, layers,
-                                               &rt->rgn_stride, &rgn_size);
-   if (!powervr_dataset_bo_create(ctx, 2 * rgn_size + page_size, page_size,
-                                  &rt->rgn, recover_budget))
-      goto err;
+   rt->gem_size_B = pvr_drm_bo_size(pvr_drm_vma_bo(rt->local_fl_vma));
+   struct powervr_local_bo *const dst[] = { &rt->vheap, &rt->tpc, &rt->mlist, &rt->rgn };
+   STATIC_ASSERT(ARRAY_SIZE(dst) == ARRAY_SIZE(bos));
+   for (unsigned i = 0; i < ARRAY_SIZE(bos); i++) {
+      struct powervr_local_bo *bo = dst[i];
+      if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL, bos[i].size,
+                                  bos[i].alignment,
+                                  DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
+                                  false, bo))
+         goto err;
+      rt->gem_size_B = powervr_dataset_add_size(rt->gem_size_B, pvr_drm_bo_size(bo->bo), 1);
+   }
+   /* The kernel's fixed PM allocation counts toward the idle byte cap but
+    * isn't part of the winsys resident total used for pressure decisions.
+    */
+   rt->size_B = powervr_dataset_add_size(rt->gem_size_B, kernel_B, page_size);
 
    hwrt_desc = (struct pvr_drm_hwrt_desc){
       .local = rt->local_fl,
@@ -250,10 +271,11 @@ powervr_dataset_create(struct powervr_context *ctx,
       .rgn_header_size = pvr_rogue_rt_get_isp_region_size(dev_info, &mtile),
    };
 
-   ret = pvr_drm_hwrt_create(screen->drm, &hwrt_desc, &rt->hwrt);
-   if (ret)
+   if (pvr_drm_hwrt_create(screen->drm, &hwrt_desc, &rt->hwrt))
       goto err;
 
+   rt->pressure_credit_B = credit_B;
+   rt->rgn_stride = rgn_stride;
    rt->width = width;
    rt->height = height;
    rt->samples = samples;
@@ -261,12 +283,20 @@ powervr_dataset_create(struct powervr_context *ctx,
    return rt;
 
 err:
-   powervr_dataset_destroy(rt);
-   return NULL;
+   if (rt)
+      powervr_dataset_destroy(screen, rt);
+   if (retried)
+      return NULL;
+
+   retried = true;
+   powervr_resident_release_credit(screen, credit_B);
+   credit_B = 0;
+   powervr_resident_recover(ctx, waited);
+   goto retry;
 }
 
 static void
-powervr_dataset_destroy(struct powervr_dataset *rt)
+powervr_dataset_destroy(struct powervr_screen *screen, struct powervr_dataset *rt)
 {
    if (rt->hwrt)
       pvr_drm_hwrt_destroy(rt->hwrt);
@@ -284,58 +314,93 @@ powervr_dataset_destroy(struct powervr_dataset *rt)
       pvr_drm_vma_free(rt->local_fl_vma);
    }
 
+   powervr_resident_release_credit(screen, rt->pressure_credit_B);
    FREE(rt);
 }
 
-/* Take an idle dataset or create one. */
-static struct powervr_dataset *
-powervr_dataset_get(struct powervr_context *ctx,
-                    uint32_t width,
-                    uint32_t height,
-                    uint32_t samples,
-                    uint32_t layers)
+static void
+powervr_dataset_unlink(struct powervr_screen *screen, struct powervr_dataset *rt)
 {
-   bool recover_budget = false;
+   list_del(&rt->link);
+   screen->idle_dataset_bytes -= rt->size_B;
+   screen->idle_dataset_gem_bytes -= rt->gem_size_B;
+   screen->idle_dataset_count--;
+}
 
-   list_for_each_entry (struct powervr_dataset, rt, &ctx->idle_datasets, link) {
+static struct powervr_dataset *
+powervr_dataset_take(struct powervr_screen *screen, uint32_t width,
+                     uint32_t height, uint32_t samples, uint32_t layers)
+{
+   struct powervr_dataset *found = NULL;
+
+   /* HWRTs and their VM are screen-owned. A lease is exclusive until the
+    * framebuffer's last reference goes away, including its batches.
+    */
+   simple_mtx_lock(&screen->idle_lock);
+   list_for_each_entry (struct powervr_dataset, rt, &screen->idle_datasets, link) {
       if (rt->width == width && rt->height == height &&
           rt->samples == samples && rt->layers == layers) {
-         list_del(&rt->link);
-         ctx->num_idle_datasets--;
-         return rt;
+         powervr_dataset_unlink(screen, rt);
+         found = rt;
+         break;
       }
    }
+   simple_mtx_unlock(&screen->idle_lock);
+   return found;
+}
 
+static uint64_t
+powervr_dataset_evict_oldest(struct powervr_screen *screen, struct list_head *victims)
+{
    struct powervr_dataset *rt =
-      powervr_dataset_create(ctx, width, height, samples, layers, &recover_budget);
-   if (!rt && !recover_budget) {
-      /* A real allocation failure gets one bounded recovery and one retry. A
-       * proactive recovery already spent this attempt's budget.
-       */
-      powervr_resident_recover(ctx, 0, true);
-      recover_budget = true;
-      rt = powervr_dataset_create(ctx, width, height, samples, layers,
-                                  &recover_budget);
+      list_last_entry(&screen->idle_datasets, struct powervr_dataset, link);
+
+   powervr_dataset_unlink(screen, rt);
+   list_addtail(&rt->link, victims);
+   return rt->gem_size_B;
+}
+
+uint64_t
+powervr_dataset_cache_evict(struct powervr_screen *screen, uint64_t bytes,
+                            struct list_head *victims)
+{
+   while (bytes && !list_is_empty(&screen->idle_datasets)) {
+      const uint64_t size = powervr_dataset_evict_oldest(screen, victims);
+      bytes -= MIN2(bytes, size);
    }
-   return rt;
+   return bytes;
+}
+
+void
+powervr_dataset_cache_destroy(struct powervr_screen *screen, struct list_head *victims)
+{
+   list_for_each_entry_safe (struct powervr_dataset, rt, victims, link) {
+      list_del(&rt->link);
+      powervr_dataset_destroy(screen, rt);
+   }
 }
 
 static void
-powervr_dataset_trim(struct powervr_context *ctx, unsigned max)
+powervr_dataset_return(struct powervr_screen *screen, struct powervr_dataset *rt)
 {
-   while (ctx->num_idle_datasets > max) {
-      struct powervr_dataset *rt =
-         list_last_entry(&ctx->idle_datasets, struct powervr_dataset, link);
-
-      list_del(&rt->link);
-      ctx->num_idle_datasets--;
-      powervr_dataset_destroy(rt);
+   if (rt->size_B > POWERVR_MAX_IDLE_DATASET_BYTES) {
+      powervr_dataset_destroy(screen, rt);
+      return;
    }
-}
 
-void powervr_dataset_trim_idle(struct powervr_context *ctx)
-{
-   powervr_dataset_trim(ctx, 0);
+   struct list_head victims;
+   list_inithead(&victims);
+   simple_mtx_lock(&screen->idle_lock);
+   while (screen->idle_dataset_count == POWERVR_MAX_IDLE_DATASETS ||
+          rt->size_B > POWERVR_MAX_IDLE_DATASET_BYTES - screen->idle_dataset_bytes)
+      powervr_dataset_evict_oldest(screen, &victims);
+
+   list_add(&rt->link, &screen->idle_datasets);
+   screen->idle_dataset_count++;
+   screen->idle_dataset_bytes += rt->size_B;
+   screen->idle_dataset_gem_bytes += rt->gem_size_B;
+   simple_mtx_unlock(&screen->idle_lock);
+   powervr_dataset_cache_destroy(screen, &victims);
 }
 
 /* True if two framebuffer states describe the same render target binding, so
@@ -464,7 +529,7 @@ powervr_framebuffer_state_create(struct powervr_context *ctx,
       return NULL;
 
    state->refcount = 1;
-   state->ctx = ctx;
+   state->screen = ctx->screen;
    util_copy_framebuffer_state(&state->base, fb);
 
    state->nr_atts = MIN2(fb->nr_cbufs, PIPE_MAX_COLOR_BUFS);
@@ -523,11 +588,8 @@ void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb)
    /* The last batch using the dataset has completed: any render target of the
     * same size can take it over.
     */
-   if (fb->rt) {
-      list_add(&fb->rt->link, &fb->ctx->idle_datasets);
-      fb->ctx->num_idle_datasets++;
-      powervr_dataset_trim(fb->ctx, POWERVR_MAX_IDLE_DATASETS);
-   }
+   if (fb->rt)
+      powervr_dataset_return(fb->screen, fb->rt);
    util_unreference_framebuffer_state(&fb->base);
    FREE(fb);
 }

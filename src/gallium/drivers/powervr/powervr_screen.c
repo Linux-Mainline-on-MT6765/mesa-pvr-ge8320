@@ -705,47 +705,138 @@ powervr_resident_above(struct powervr_screen *screen, uint64_t request_B)
    return projected > screen->resident_waterline_B;
 }
 
-/* Reap signalled owners without blocking, then trim idle storage. */
-static void
-powervr_reap_trim_idle(struct powervr_context *ctx)
+void
+powervr_idle_cache_init(struct powervr_screen *screen)
 {
-   powervr_context_reap_completed(ctx);
-   powervr_arena_trim(ctx->screen);
+   simple_mtx_init(&screen->idle_lock, mtx_plain);
+   list_inithead(&screen->idle_datasets);
+}
+
+static void
+powervr_idle_cache_trim(struct powervr_screen *screen, uint64_t request, bool full)
+{
+   struct list_head datasets;
+   struct powervr_arena_chunk *arenas = NULL;
+   list_inithead(&datasets);
+
+   simple_mtx_lock(&screen->idle_lock);
+   const uint64_t arena_bytes = screen->arena_cache.idle_bytes;
+   const uint64_t available = arena_bytes + screen->idle_dataset_gem_bytes;
+   uint64_t bytes = available;
+   if (!full) {
+      const uint64_t line = screen->resident_waterline_B;
+      const uint64_t resident = pvr_drm_resident_bytes(screen->drm);
+
+      /* Don't count kernel PM pages: they're not in resident_bytes. Use
+       * subtraction so even a saturated projection cannot wrap.
+       */
+      bytes = request <= line ? resident - MIN2(resident, line - request) : UINT64_MAX;
+   }
+   /* Keep the working set if evicting it wouldn't avoid the wait. */
+   if (bytes <= available) {
+      /* Prefer cheap arena chunks for small trims. For larger trims, use
+       * whole datasets first rather than always emptying the arena cache.
+       */
+      if (bytes > arena_bytes)
+         bytes = powervr_dataset_cache_evict(screen, bytes, &datasets);
+      powervr_arena_cache_evict(screen, bytes, &arenas);
+   }
+   simple_mtx_unlock(&screen->idle_lock);
+
+   powervr_dataset_cache_destroy(screen, &datasets);
+   powervr_arena_cache_destroy(screen, arenas);
+}
+
+void
+powervr_idle_cache_fini(struct powervr_screen *screen)
+{
+   powervr_idle_cache_trim(screen, 0, true);
+   assert(!screen->idle_dataset_count && !screen->idle_dataset_bytes &&
+          !screen->idle_dataset_gem_bytes && !screen->arena_cache.idle_bytes &&
+          !screen->pressure_credit_B);
+   simple_mtx_destroy(&screen->idle_lock);
+}
+
+static void
+powervr_trim_idle(struct powervr_context *ctx, bool full)
+{
+   if (full)
+      powervr_idle_cache_trim(ctx->screen, 0, true);
    powervr_pool_trim(&ctx->screen->general_pool);
    powervr_pool_trim(&ctx->screen->pds_pool);
    powervr_pool_trim(&ctx->screen->usc_pool);
-   powervr_dataset_trim_idle(ctx);
    powervr_transfer_cache_fini(ctx);
 }
 
-bool
-powervr_resident_recover(struct powervr_context *ctx,
-                         uint64_t request_B,
-                         bool alloc_failed)
+static void
+powervr_pressure_wait_oldest(struct powervr_context *ctx, bool full)
+{
+   if (powervr_context_wait_oldest(ctx)) {
+      powervr_context_reap_completed(ctx);
+      powervr_trim_idle(ctx, full);
+   }
+}
+
+uint32_t
+powervr_resident_proactive(struct powervr_context *ctx, uint64_t request_B,
+                            uint64_t footprint_B, bool *waited)
 {
    struct powervr_screen *screen = ctx->screen;
-   const bool over = powervr_resident_above(screen, request_B);
+   if (!powervr_resident_above(screen, request_B))
+      return 0;
 
-   if (!over && !alloc_failed)
-      return false;
-
-   powervr_reap_trim_idle(ctx);
-
-   /* Reaping and trimming can already make room. Only wait if the request
-    * still crosses the waterline, or a real allocation failure needs recovery.
-    */
+   powervr_trim_idle(ctx, false);
    const unsigned submitted = powervr_context_submitted_count(ctx);
+   if (submitted <= 2)
+      return 0;
 
-   if ((submitted > 2 && powervr_resident_above(screen, request_B)) ||
-       (alloc_failed && submitted > 0)) {
-      if (!powervr_context_wait_oldest(ctx))
-         return false;
+   powervr_idle_cache_trim(screen, request_B, false);
+   if (!powervr_resident_above(screen, request_B))
+      return 0;
 
-      /* One more non-blocking reap/trim after the oldest retired. */
-      powervr_reap_trim_idle(ctx);
+   /* Persistent resources can keep the screen above the line even after a
+    * wait. Don't serialize a multi-pass frame on every small backing miss:
+    * check submitted owners in the requesting context and charge new
+    * backing until destruction, even if it is cached or re-leased. The
+    * byte limit is shared across contexts.
+    */
+   if (submitted <= POWERVR_PRESSURE_CREDIT_MAX_SUBMITTED) {
+      simple_mtx_lock(&screen->idle_lock);
+      const bool fits = footprint_B <= POWERVR_PRESSURE_CREDIT_BYTES - screen->pressure_credit_B;
+      if (fits)
+         screen->pressure_credit_B += footprint_B;
+      simple_mtx_unlock(&screen->idle_lock);
+      if (fits)
+         return footprint_B;
    }
 
-   return true;
+   *waited = true;
+   powervr_pressure_wait_oldest(ctx, false);
+   return 0;
+}
+
+void
+powervr_resident_release_credit(struct powervr_screen *screen, uint32_t credit_B)
+{
+   if (!credit_B)
+      return;
+
+   /* The winsys may quarantine backing after an unmap failure. Quarantined
+    * BOs are outside the credit bound, but remain in its resident total.
+    */
+   simple_mtx_lock(&screen->idle_lock);
+   assert(credit_B <= screen->pressure_credit_B);
+   screen->pressure_credit_B -= credit_B;
+   simple_mtx_unlock(&screen->idle_lock);
+}
+
+void
+powervr_resident_recover(struct powervr_context *ctx, bool already_waited)
+{
+   powervr_context_reap_completed(ctx);
+   powervr_trim_idle(ctx, true);
+   if (!already_waited && !list_is_empty(&ctx->submitted))
+      powervr_pressure_wait_oldest(ctx, true);
 }
 
 static bool
@@ -840,7 +931,7 @@ powervr_screen_pools_fini(struct powervr_screen *screen)
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
    powervr_pool_fini(&screen->usc_pool);
-   powervr_arena_cache_fini(screen);
+   powervr_idle_cache_fini(screen);
 
    pvr_drm_fl_destroy(screen->global_fl);
    pvr_drm_vma_unmap(screen->global_fl_vma);
@@ -935,14 +1026,11 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
    powervr_pool_init(&screen->usc_pool, screen, DRM_PVR_HEAP_USC_CODE,
                      POWERVR_USC_POOL_SIZE, 64);
 
-   powervr_arena_cache_init(&screen->arena_cache);
+   powervr_idle_cache_init(screen);
 
    /* Soft policy line, not a measured hardware capacity. An explicit
     * setting, including zero (proactive pressure off), overrides the
     * default; a negative value is invalid and keeps it.
-    */
-   /* Keep enough headroom for apps like SuperTuxKart and Firefox WebRender
-    * without constantly trimming idle HWRT datasets, arena chunks and pools.
     */
    screen->resident_waterline_B = 512ULL * 1024 * 1024;
    {

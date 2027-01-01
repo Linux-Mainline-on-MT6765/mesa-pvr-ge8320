@@ -157,6 +157,8 @@ enum powervr_arena_heap {
  * of passes; it bounds the idle memory to 6 MiB.
  */
 #define POWERVR_ARENA_IDLE_MAX 64
+#define POWERVR_ARENA_IDLE_BYTES (POWERVR_ARENA_IDLE_MAX * \
+   (POWERVR_ARENA_GENERAL_SIZE + POWERVR_ARENA_PDS_SIZE + POWERVR_ARENA_USC_SIZE))
 
 struct powervr_arena_chunk {
    struct powervr_arena_chunk *next;
@@ -164,6 +166,7 @@ struct powervr_arena_chunk {
    uint64_t size;
    uint64_t cursor;
    uint64_t va_alignment;
+   uint32_t pressure_credit_B;
    bool oversize;
    enum powervr_arena_heap heap;
 };
@@ -177,9 +180,9 @@ struct powervr_batch_arena {
 };
 
 struct powervr_arena_cache {
-   simple_mtx_t lock;
    struct powervr_arena_chunk *idle[POWERVR_ARENA_COUNT];
    unsigned idle_count[POWERVR_ARENA_COUNT];
+   uint64_t idle_bytes;
 };
 
 /* Pure bump reservation: align cursor, then check the payload fits. State is
@@ -220,10 +223,11 @@ bool powervr_batch_arena_alloc(struct powervr_batch *batch,
  */
 void powervr_batch_arena_release(struct powervr_batch *batch);
 
-void powervr_arena_cache_init(struct powervr_arena_cache *cache);
-void powervr_arena_cache_fini(struct powervr_screen *screen);
-
-/* Drop every idle chunk. Used by resident-pressure recovery and teardown. */
-void powervr_arena_trim(struct powervr_screen *screen);
+/* Under idle_lock, detach enough chunks to cover bytes if available.
+ * Destroy the detached victims after dropping the lock.
+ */
+void powervr_arena_cache_evict(struct powervr_screen *screen, uint64_t bytes,
+                               struct powervr_arena_chunk **victims);
+void powervr_arena_cache_destroy(struct powervr_screen *screen, struct powervr_arena_chunk *victims);
 
 #endif /* POWERVR_POOL_H */

@@ -436,8 +436,8 @@ bool powervr_arena_chunk_size(enum powervr_arena_heap heap,
    if (!fixed)
       return false;
 
-   /* The payload is page rounded, never rounded to the VA alignment: a large
-    * alignment must not inflate the GEM allocation.
+   /* A dedicated chunk only exposes the page-rounded payload to the bump
+    * allocator. GEM backing can be larger due to BO alignment.
     */
    if (bytes > UINT64_MAX - (page_size - 1))
       return false;
@@ -461,6 +461,7 @@ powervr_arena_chunk_create(struct powervr_screen *screen,
                            uint64_t size,
                            uint64_t va_alignment,
                            bool oversize,
+                           uint32_t credit_B,
                            struct powervr_arena_chunk **chunk_out)
 {
    struct powervr_arena_chunk *chunk = calloc(1, sizeof(*chunk));
@@ -481,30 +482,17 @@ powervr_arena_chunk_create(struct powervr_screen *screen,
       return false;
    }
 
+   chunk->pressure_credit_B = credit_B;
    *chunk_out = chunk;
    return true;
 }
 
 static void
-powervr_arena_chunk_destroy(struct powervr_screen *screen,
-                            struct powervr_arena_chunk *chunk)
+powervr_arena_chunk_destroy(struct powervr_screen *screen, struct powervr_arena_chunk *chunk)
 {
    powervr_local_bo_destroy(&chunk->mem);
+   powervr_resident_release_credit(screen, chunk->pressure_credit_B);
    free(chunk);
-}
-
-void powervr_arena_cache_init(struct powervr_arena_cache *cache)
-{
-   memset(cache, 0, sizeof(*cache));
-   simple_mtx_init(&cache->lock, mtx_plain);
-}
-
-void powervr_arena_cache_fini(struct powervr_screen *screen)
-{
-   struct powervr_arena_cache *cache = &screen->arena_cache;
-
-   powervr_arena_trim(screen);
-   simple_mtx_destroy(&cache->lock);
 }
 
 static struct powervr_arena_chunk *
@@ -515,7 +503,7 @@ powervr_arena_cache_take(struct powervr_screen *screen,
    struct powervr_arena_cache *cache = &screen->arena_cache;
    struct powervr_arena_chunk *found = NULL;
 
-   simple_mtx_lock(&cache->lock);
+   simple_mtx_lock(&screen->idle_lock);
 
    struct powervr_arena_chunk **link = &cache->idle[heap];
 
@@ -529,6 +517,7 @@ powervr_arena_cache_take(struct powervr_screen *screen,
          *link = chunk->next;
          chunk->next = NULL;
          cache->idle_count[heap]--;
+         cache->idle_bytes -= pvr_drm_bo_size(chunk->mem.bo);
          /* A completed chunk restarts its bump cursor when re-leased. */
          chunk->cursor = 0;
          found = chunk;
@@ -538,7 +527,7 @@ powervr_arena_cache_take(struct powervr_screen *screen,
       link = &chunk->next;
    }
 
-   simple_mtx_unlock(&cache->lock);
+   simple_mtx_unlock(&screen->idle_lock);
 
    return found;
 }
@@ -551,49 +540,55 @@ powervr_arena_cache_return(struct powervr_screen *screen,
                            struct powervr_arena_chunk *chunk)
 {
    struct powervr_arena_cache *cache = &screen->arena_cache;
+   const uint64_t size = pvr_drm_bo_size(chunk->mem.bo);
    bool keep = false;
 
-   simple_mtx_lock(&cache->lock);
+   simple_mtx_lock(&screen->idle_lock);
 
    if (!chunk->oversize &&
-       cache->idle_count[chunk->heap] < POWERVR_ARENA_IDLE_MAX) {
+       cache->idle_count[chunk->heap] < POWERVR_ARENA_IDLE_MAX &&
+       size <= POWERVR_ARENA_IDLE_BYTES - cache->idle_bytes) {
       chunk->next = cache->idle[chunk->heap];
       cache->idle[chunk->heap] = chunk;
       cache->idle_count[chunk->heap]++;
+      cache->idle_bytes += size;
       keep = true;
    }
 
-   simple_mtx_unlock(&cache->lock);
+   simple_mtx_unlock(&screen->idle_lock);
 
    if (!keep)
       powervr_arena_chunk_destroy(screen, chunk);
 }
 
-void powervr_arena_trim(struct powervr_screen *screen)
+void
+powervr_arena_cache_evict(struct powervr_screen *screen, uint64_t bytes,
+                          struct powervr_arena_chunk **victims)
 {
    struct powervr_arena_cache *cache = &screen->arena_cache;
-   struct powervr_arena_chunk *victims = NULL;
 
-   simple_mtx_lock(&cache->lock);
-
-   for (unsigned i = 0; i < POWERVR_ARENA_COUNT; i++) {
-      while (cache->idle[i]) {
+   for (unsigned i = 0; i < POWERVR_ARENA_COUNT && bytes; i++) {
+      while (cache->idle[i] && bytes) {
          struct powervr_arena_chunk *chunk = cache->idle[i];
+         const uint64_t size = pvr_drm_bo_size(chunk->mem.bo);
 
          cache->idle[i] = chunk->next;
          cache->idle_count[i]--;
-         chunk->next = victims;
-         victims = chunk;
+         cache->idle_bytes -= size;
+         bytes -= MIN2(bytes, size);
+         chunk->next = *victims;
+         *victims = chunk;
       }
    }
+}
 
-   simple_mtx_unlock(&cache->lock);
-
+void
+powervr_arena_cache_destroy(struct powervr_screen *screen, struct powervr_arena_chunk *victims)
+{
    while (victims) {
       struct powervr_arena_chunk *chunk = victims;
 
       victims = chunk->next;
-      chunk->next = NULL;
       powervr_arena_chunk_destroy(screen, chunk);
    }
 }
@@ -640,37 +635,28 @@ bool powervr_batch_arena_alloc(struct powervr_batch *batch,
 
    chunk = oversize ? NULL : powervr_arena_cache_take(screen, heap, alignment);
 
-   if (!chunk) {
-      bool recover_budget = false;
-
-      /* Soft waterline: only proactive while the projected charge exceeds
-       * it. Zero disables proactive pressure but not failure recovery.
-       */
-      if (powervr_resident_above(screen, size)) {
-         powervr_resident_recover(batch->ctx, size, false);
-         recover_budget = true;
-
-         /* Recovery may have completed a batch and returned its chunk. */
-         if (!oversize)
+   bool waited = false;
+   uint32_t credit_B = 0;
+   const uint64_t request = size > UINT64_MAX - (va_alignment - 1) ?
+                            UINT64_MAX : ALIGN_POT(size, va_alignment);
+   if (!chunk && powervr_resident_above(screen, request)) {
+      powervr_context_reap_completed(batch->ctx);
+      if (!oversize)
+         chunk = powervr_arena_cache_take(screen, heap, alignment);
+      if (!chunk) {
+         credit_B = powervr_resident_proactive(batch->ctx, request, request, &waited);
+         if (waited && !oversize)
             chunk = powervr_arena_cache_take(screen, heap, alignment);
       }
+   }
 
-      if (!chunk) {
-         if (!powervr_arena_chunk_create(screen, heap, size, va_alignment,
-                                         oversize, &chunk)) {
-            /* One checked retry after pressure, but never a second recovery
-             * for the same attempt.
-             */
-            if (recover_budget)
-               return false;
-
-            powervr_resident_recover(batch->ctx, size, true);
-
-            if (!powervr_arena_chunk_create(screen, heap, size, va_alignment,
-                                            oversize, &chunk))
-               return false;
-         }
-      }
+   if (!chunk && !powervr_arena_chunk_create(screen, heap, size, va_alignment,
+                                             oversize, credit_B, &chunk)) {
+      powervr_resident_release_credit(screen, credit_B);
+      powervr_resident_recover(batch->ctx, waited);
+      if (!powervr_arena_chunk_create(screen, heap, size, va_alignment,
+                                      oversize, 0, &chunk))
+         return false;
    }
 
    chunk->next = batch->arena.owned;

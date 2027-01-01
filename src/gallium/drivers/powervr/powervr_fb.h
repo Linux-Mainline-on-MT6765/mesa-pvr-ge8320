@@ -22,8 +22,9 @@ struct pvr_drm_hwrt;
 struct powervr_context;
 struct powervr_screen;
 
-/* Creating a dataset costs the CPU milliseconds, so keep idle ones. */
+/* Screen-wide limits. The count also bounds opaque KMD/FW metadata. */
 #define POWERVR_MAX_IDLE_DATASETS 64
+#define POWERVR_MAX_IDLE_DATASET_BYTES (24 * 1024 * 1024)
 
 /* One hardware render target dataset. It holds GPU metadata, not images, so
  * any render target of the same size can use it when no batch does.
@@ -42,6 +43,8 @@ struct powervr_dataset {
    struct powervr_local_bo rgn;
 
    uint64_t rgn_stride;
+   uint64_t size_B, gem_size_B;
+   uint32_t pressure_credit_B;
 
    /* Two data slots; rotate only after an accepted submit with a final
     * fragment job.
@@ -85,7 +88,7 @@ struct powervr_color_slot {
 
 struct powervr_framebuffer_state {
    struct pipe_framebuffer_state base;
-   struct powervr_context *ctx;
+   struct powervr_screen *screen;
    unsigned refcount;
 
    struct powervr_dataset *rt;
@@ -114,7 +117,11 @@ void powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i,
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
 
-/* Destroy the datasets that no framebuffer uses. */
-void powervr_dataset_trim_idle(struct powervr_context *ctx);
+/* Under idle_lock, detach oldest datasets and return any unreclaimed GEM
+ * bytes. Destroy the detached victims after dropping the lock.
+ */
+uint64_t powervr_dataset_cache_evict(struct powervr_screen *screen, uint64_t bytes,
+                                     struct list_head *victims);
+void powervr_dataset_cache_destroy(struct powervr_screen *screen, struct list_head *victims);
 
 #endif /* POWERVR_FB_H */

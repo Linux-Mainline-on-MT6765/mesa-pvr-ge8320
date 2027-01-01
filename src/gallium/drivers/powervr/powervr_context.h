@@ -77,9 +77,6 @@ struct powervr_context {
    struct powervr_batch *recording;
    struct list_head submitted;
 
-   struct list_head idle_datasets;
-   unsigned num_idle_datasets;
-
    /* Internal GPU blit/mipmap state and shaders. */
    struct powervr_blit *blit;
 
