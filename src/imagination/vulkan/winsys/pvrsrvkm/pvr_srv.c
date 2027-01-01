@@ -355,6 +355,7 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
       goto err_pvr_srv_heap_finish_rgn_hdr;
 
    result = pvr_winsys_helper_fill_static_memory(&srv_ws->base,
+                                                 &srv_ws->dev_info,
                                                  srv_ws->general_vma,
                                                  srv_ws->pds_vma,
                                                  srv_ws->usc_vma);

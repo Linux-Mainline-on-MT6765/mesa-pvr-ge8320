@@ -24,14 +24,12 @@
 /** VK_EXT_headless_surface */
 
 #include "util/macros.h"
-#include "util/timespec.h"
+#include "util/os_time.h"
 #include "vk_util.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
-
-#include "drm-uapi/drm_fourcc.h"
 
 struct wsi_headless {
    struct wsi_interface base;
@@ -205,6 +203,21 @@ wsi_headless_surface_get_capabilities2(VkIcdSurfaceBase *surface,
    return result;
 }
 
+static const VkSurfaceFormatKHR headless_formats[][4] = {
+   {
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   },
+   {
+      { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+      { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   },
+};
+
 static VkResult
 wsi_headless_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                                  struct wsi_device *wsi_device,
@@ -212,41 +225,12 @@ wsi_headless_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                                  VkSurfaceFormatKHR* pSurfaceFormats)
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
+   const VkSurfaceFormatKHR *formats =
+      headless_formats[wsi_device->force_bgra8_unorm_first];
 
-   if (wsi_device->force_bgra8_unorm_first) {
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-   } else {
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
-         out_fmt->format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
+   for (unsigned i = 0; i < ARRAY_SIZE(headless_formats[0]); i++) {
+      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt)
+         *out_fmt = formats[i];
    }
 
    return vk_outarray_status(&out);
@@ -260,41 +244,12 @@ wsi_headless_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
                                   VkSurfaceFormat2KHR* pSurfaceFormats)
 {
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+   const VkSurfaceFormatKHR *formats =
+      headless_formats[wsi_device->force_bgra8_unorm_first];
 
-   if (wsi_device->force_bgra8_unorm_first) {
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-   } else {
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
-      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
-         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_SRGB;
-         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      }
+   for (unsigned i = 0; i < ARRAY_SIZE(headless_formats[0]); i++) {
+      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt)
+         out_fmt->surfaceFormat = formats[i];
    }
 
    return vk_outarray_status(&out);
@@ -342,17 +297,10 @@ wsi_headless_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
 struct wsi_headless_image {
    struct wsi_image base;
 
-   /* whether the host side ownership is taken by the app or the display */
-   bool busy_on_host;
-
-   /* whether the image may still be worked on by the device
-    *
-    * The headless display does not involve a presentation queue to wait for
-    * the gpu out-fence. To let the app acquire the most likely idle image, we
-    * use a second boolean to steer the app to acquire all the swapchain images
-    * in a loop.
+   /* Whether the image is currently acquired by the app.  A presented image
+    * becomes eligible for reacquisition once its present fence signals.
     */
-   bool busy_on_device;
+   bool busy_on_host;
 };
 
 struct wsi_headless_swapchain {
@@ -381,7 +329,6 @@ wsi_headless_swapchain_release_images(struct wsi_swapchain *wsi_chain,
    for (uint32_t i = 0; i < count; i++) {
       uint32_t index = indices[i];
       assert(index < chain->base.image_count);
-      chain->images[index].busy_on_device = false;
       chain->images[index].busy_on_host = false;
    }
 
@@ -395,37 +342,66 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_headless_swapchain *chain =
       (struct wsi_headless_swapchain *)wsi_chain;
-   struct timespec start_time, end_time;
-   struct timespec rel_timeout;
-
-   timespec_from_nsec(&rel_timeout, info->timeout);
-
-   clock_gettime(CLOCK_MONOTONIC, &start_time);
-   timespec_add(&end_time, &rel_timeout, &start_time);
+   const bool infinite = info->timeout == OS_TIMEOUT_INFINITE;
+   const int64_t start = os_time_get_nano();
+   const int64_t end =
+      infinite ? INT64_MAX
+               : start + (int64_t)MIN2(info->timeout,
+                                       (uint64_t)(INT64_MAX - start));
 
    while (1) {
-      /* Try to find a free image. */
+      VkFence wait_fence = VK_NULL_HANDLE;
+
+      /* Find an image whose host ownership is free and whose previous
+       * present fence (if any) has signaled.
+       */
       for (uint32_t i = 0; i < chain->base.image_count; i++) {
-         if (!chain->images[i].busy_on_host) {
-            if (chain->images[i].busy_on_device) {
-               /* simple trick to avoid the just presented image */
-               chain->images[i].busy_on_device = false;
+         if (chain->images[i].busy_on_host ||
+             chain->images[i].base.acquired)
+            continue;
+
+         VkFence fence = wsi_chain->fences[i];
+         if (fence != VK_NULL_HANDLE) {
+            VkResult status =
+               wsi_chain->wsi->GetFenceStatus(wsi_chain->device, fence);
+            if (status == VK_NOT_READY) {
+               if (wait_fence == VK_NULL_HANDLE)
+                  wait_fence = fence;
                continue;
             }
-
-            /* We found a non-busy image */
-            *image_index = i;
-            chain->images[i].busy_on_host = true;
-            chain->images[i].busy_on_device = true;
-            return VK_SUCCESS;
+            if (status != VK_SUCCESS)
+               return status;
          }
+
+         *image_index = i;
+         chain->images[i].busy_on_host = true;
+         return VK_SUCCESS;
       }
 
-      /* Check for timeout. */
-      struct timespec current_time;
-      clock_gettime(CLOCK_MONOTONIC, &current_time);
-      if (timespec_after(&current_time, &end_time))
+      int64_t now = os_time_get_nano();
+      if (!infinite && now >= end)
+         return info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+
+      if (wait_fence != VK_NULL_HANDLE) {
+         const uint64_t wait_timeout =
+            infinite ? OS_TIMEOUT_INFINITE : (uint64_t)(end - now);
+         VkResult result = wsi_chain->wsi->WaitForFences(wsi_chain->device,
+                                                         1, &wait_fence,
+                                                         true, wait_timeout);
+         if (result != VK_SUCCESS && result != VK_TIMEOUT)
+            return result;
+         continue;
+      }
+
+      /* Every image is held by the application; wait without spinning. */
+      if (info->timeout == 0)
          return VK_NOT_READY;
+      if (infinite) {
+         os_time_sleep(1000);
+      } else {
+         const int64_t remaining_us = (end - now + 999) / 1000;
+         os_time_sleep(MAX2(1, MIN2(remaining_us, 1000)));
+      }
    }
 }
 
@@ -438,8 +414,13 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    struct wsi_headless_swapchain *chain =
       (struct wsi_headless_swapchain *)wsi_chain;
 
-   assert(image_index < chain->base.image_count);
+   if (image_index >= chain->base.image_count ||
+       !chain->images[image_index].busy_on_host)
+      return VK_ERROR_OUT_OF_DATE_KHR;
 
+   /* Present completes host ownership immediately; GPU completion is checked
+    * through the per-image fence when the image is reacquired.
+    */
    chain->images[image_index].busy_on_host = false;
 
    return VK_SUCCESS;
@@ -493,56 +474,13 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    if (chain == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   VkDrmFormatModifierPropertiesListEXT mod_list = {
-      .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+   /* Headless images are never exported to a display or compositor. */
+   const struct wsi_base_image_params image_params = {
+      .image_type = WSI_IMAGE_TYPE_HEADLESS,
    };
-   VkFormatProperties2 props = {
-      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-      .pNext = &mod_list,
-   };
-   if (!wsi_device->sw && wsi_device->supports_modifiers) {
-      wsi_device->GetPhysicalDeviceFormatProperties2(
-         wsi_device->pdevice, pCreateInfo->imageFormat, &props);
-      assert(mod_list.drmFormatModifierCount > 0);
-   }
-
-   STACK_ARRAY(VkDrmFormatModifierPropertiesEXT, mod_props,
-               mod_list.drmFormatModifierCount);
-   STACK_ARRAY(uint64_t, mods, mod_list.drmFormatModifierCount);
-
-   if (mod_list.drmFormatModifierCount > 0) {
-      mod_list.pDrmFormatModifierProperties = mod_props;
-      wsi_device->GetPhysicalDeviceFormatProperties2(
-         wsi_device->pdevice, pCreateInfo->imageFormat, &props);
-
-      for (uint32_t i = 0; i < mod_list.drmFormatModifierCount; i++)
-         mods[i] = mod_props[i].drmFormatModifier;
-   }
-
-   struct wsi_base_image_params *image_params = NULL;
-   struct wsi_cpu_image_params cpu_params;
-   struct wsi_drm_image_params drm_params;
-   if (wsi_device->sw) {
-      cpu_params = (struct wsi_cpu_image_params) {
-         .base.image_type = WSI_IMAGE_TYPE_CPU,
-      };
-      image_params = &cpu_params.base;
-   } else {
-      drm_params = (struct wsi_drm_image_params) {
-         .base.image_type = WSI_IMAGE_TYPE_DRM,
-         .same_gpu = true,
-         .num_modifier_lists = mod_list.drmFormatModifierCount > 0 ? 1 : 0,
-         .num_modifiers = &mod_list.drmFormatModifierCount,
-         .modifiers = (const uint64_t **)&mods,
-      };
-      image_params = &drm_params.base;
-   }
 
    result = wsi_swapchain_init(wsi_device, &chain->base, device,
-                               pCreateInfo, image_params, pAllocator);
-
-   STACK_ARRAY_FINISH(mods);
-   STACK_ARRAY_FINISH(mod_props);
+                               pCreateInfo, &image_params, pAllocator);
 
    if (result != VK_SUCCESS)
       goto fail_free_chain;
@@ -565,7 +503,6 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          goto fail_destroy_images;
 
       chain->images[image].busy_on_host = false;
-      chain->images[image].busy_on_device = false;
    }
 
    *swapchain_out = &chain->base;

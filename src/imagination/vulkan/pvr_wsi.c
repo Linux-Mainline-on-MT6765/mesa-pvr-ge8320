@@ -75,7 +75,10 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
                             &pdevice->vk.instance->alloc,
                             pdevice->ws->display_fd,
                             &pdevice->instance->drirc.options,
-                            &(struct wsi_device_options){ .sw_device = false });
+                            &(struct wsi_device_options){
+                               .sw_device = false,
+                               .wayland_prefer_rgba8_unorm_first = true,
+                            });
    if (result != VK_SUCCESS)
       return result;
 

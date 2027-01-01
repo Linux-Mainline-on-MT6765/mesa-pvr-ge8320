@@ -424,8 +424,63 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    return nir_def_as_intrinsic(def);
 }
 
+static void
+adjust_ge8320_gather(nir_builder *b,
+                     pco_smp_params *params,
+                     pco_data *data,
+                     nir_def *swap[2])
+{
+   /* SAMPLER_WORD0 high dword: U/V address mode and unnormalized flag.
+    * The sampler encoding for MIRRORED_REPEAT is ADDRMODE_FLIP (1).
+    */
+   const unsigned addrmode_shift[2] = { 9, 12 };
+   nir_def *sampler_hi = nir_channel(b, params->smp_state, 1);
+   nir_def *normalized = nir_ieq_imm(
+      b, nir_ubitfield_extract_imm(b, sampler_hi, 17, 1), 0);
+   nir_def *size = usclib_tex_state_size(b, params->tex_state,
+                                        nir_imm_int(b, 2),
+                                        nir_imm_int(b, params->sampler_dim),
+                                        nir_imm_bool(b, false),
+                                        nir_imm_bool(b, false),
+                                        nir_imm_int(b, 0));
+   data->common.uses.usclib = true;
+
+   for (unsigned axis = 0; axis < 2; axis++) {
+      nir_def *mode = nir_ubitfield_extract_imm(b, sampler_hi,
+                                                addrmode_shift[axis], 3);
+      nir_def *extent = nir_channel(b, size, axis);
+      nir_def *npot = nir_ine_imm(
+         b, nir_iand(b, extent, nir_iadd_imm(b, extent, -1)), 0);
+      nir_def *adjust = nir_iand(b, normalized,
+                                 nir_iand(b, nir_ieq_imm(b, mode, 1), npot));
+      nir_def *coord = nir_channel(b, params->coords, axis);
+
+      /* On affected axes the TPU applies lookup offsets after reflection.
+       * Shift the coordinate before reflection and send zero for that offset.
+       * Keep the original hardware offset on every other axis.
+       */
+      if (params->offset && axis < params->offset->num_components) {
+         nir_def *offset = nir_channel(b, params->offset, axis);
+         nir_def *delta = nir_fdiv(b, nir_i2f32(b, offset),
+                                    nir_u2f32(b, extent));
+         coord = nir_bcsel(b, adjust, nir_fadd(b, coord, delta), coord);
+         params->coords = nir_vector_insert_imm(b, params->coords, coord, axis);
+         offset = nir_bcsel(b, adjust, nir_imm_int(b, 0), offset);
+         params->offset = nir_vector_insert_imm(b, params->offset, offset, axis);
+      }
+
+      /* The raw footprint is reversed along the affected axis in odd periods. */
+      nir_def *period = nir_f2i32(b, nir_ffloor(b, coord));
+      nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, period, 1), 0);
+      swap[axis] = nir_iand(b, adjust, odd);
+   }
+}
+
 static nir_def *
-lower_tex_gather(nir_builder *b, nir_tex_instr *tex, nir_def *raw_data)
+lower_tex_gather(nir_builder *b,
+                 nir_tex_instr *tex,
+                 nir_def *raw_data,
+                 nir_def *swap[2])
 {
    assert(!nir_tex_instr_has_explicit_tg4_offsets(tex));
 
@@ -433,7 +488,551 @@ lower_tex_gather(nir_builder *b, nir_tex_instr *tex, nir_def *raw_data)
    unsigned swiz[] = { TG4_SEL(2), TG4_SEL(3), TG4_SEL(1), TG4_SEL(0) };
 #undef TG4_SEL
 
-   return nir_swizzle(b, raw_data, swiz, ARRAY_SIZE(swiz));
+   nir_def *result = nir_swizzle(b, raw_data, swiz, ARRAY_SIZE(swiz));
+   if (swap[0]) {
+      nir_def *flipped_u = nir_swizzle(b, result, (unsigned[]){ 1, 0, 3, 2 }, 4);
+      result = nir_bcsel(b, swap[0], flipped_u, result);
+      nir_def *flipped_v = nir_swizzle(b, result, (unsigned[]){ 3, 2, 1, 0 }, 4);
+      result = nir_bcsel(b, swap[1], flipped_v, result);
+   }
+   return result;
+}
+
+/* ----------------------------------------------------------------------------
+ * GE8320 SNORM filtered-lookup reconstruction
+ *
+ * The GE8320 TPU filters signed normalized textures through an 11-bit
+ * intermediate expansion that is not exact: a constant SNORM texture can come
+ * back up to one code toward zero (M30/M31 measurements).  Raw-tap mode
+ * (nir_smp_raw_pco) returns the exact point-converted texels instead, so the
+ * strictly scoped case below reconstructs the bilinear result in the shader
+ * from four raw taps while every other combination keeps the native lookup.
+ *
+ * Measured on GE8320 (BVNC 22.87.104.18):
+ *
+ *  - raw taps are tap-major: t0 = (i0,j0), t1 = (i1,j0), t2 = (i0,j1),
+ *    t3 = (i1,j1), and each tap is exactly max(c / (2^(b-1)-1), -1.0) for
+ *    S8/S8S8/S8S8S8S8 and S16/S16S16/S16S16S16S16;
+ *  - raw mode honours IMAGE_WORD0 swiz0..3, including SRC_ZERO/SRC_ONE, so the
+ *    shader must not re-apply the component mapping;
+ *  - the raw footprint is floor(s - 0.5) with s in texel units for both
+ *    normalized and unnormalized coordinates;
+ *  - REPEAT and CLAMP_TO_EDGE wrap exactly; MIRRORED_REPEAT returns the
+ *    spec-ordered taps on power-of-two sizes but the reversed tap order in
+ *    odd mirrored periods on non-power-of-two sizes, so those two taps are
+ *    exchanged (same rule as adjust_ge8320_gather());
+ *  - CLAMP_TO_BORDER does return the border color, but that color lives in a
+ *    palette indexed by SAMPLER_WORD0.bordercolor_index which the shader
+ *    cannot read, and MIRROR_CLAMP_TO_EDGE has a native footprint that is not
+ *    modelled here, so both stay on the native path.
+ *
+ * The native lookup is always emitted as well; a uniform runtime condition
+ * built from the image/sampler descriptor words selects the reconstruction.
+ * For nir_texop_tex the native lookup stays outside the divergent branch so
+ * implicit derivatives are unaffected; only the raw lookup is executed inside
+ * nir_push_if().
+ */
+
+enum ge8320_tex_format {
+   GE8320_TEX_FORMAT_S8 = 1,
+   GE8320_TEX_FORMAT_S16 = 10,
+   GE8320_TEX_FORMAT_S8S8 = 8,
+   GE8320_TEX_FORMAT_S8S8S8S8 = 13,
+   GE8320_TEX_FORMAT_S16S16 = 16,
+   GE8320_TEX_FORMAT_S16S16S16S16 = 30,
+};
+
+enum ge8320_textype {
+   GE8320_TEXTYPE_2D = 1,
+   GE8320_TEXTYPE_STRIDE = 4,
+};
+
+/* ROGUE_TEXSTATE_ADDRMODE */
+enum ge8320_addrmode {
+   GE8320_ADDRMODE_REPEAT = 0,
+   GE8320_ADDRMODE_FLIP = 1,
+   GE8320_ADDRMODE_CLAMP_TO_EDGE = 2,
+};
+
+/* ROGUE_TEXSTATE_FORMAT is 7 bits: bits 27..31 of IMAGE_WORD0 dword 0 and
+ * bits 0..1 of dword 1. */
+static nir_def *
+ge8320_tex_format(nir_builder *b, nir_def *tex_state)
+{
+   nir_def *word0 = nir_channel(b, tex_state, 0);
+   nir_def *word1 = nir_channel(b, tex_state, 1);
+
+   return nir_ior(b, nir_ushr_imm(b, word0, 27),
+                  nir_ishl_imm(b, nir_iand_imm(b, word1, 0x3), 5));
+}
+
+/* SAMPLER_WORD0 is the first pair of dwords in the sampler state, so every
+ * hardware field below bit 32 is read from the high dword. */
+static nir_def *
+ge8320_smp_field(nir_builder *b, nir_def *smp_state, unsigned shift,
+                 unsigned bits)
+{
+   return nir_ubitfield_extract_imm(b, nir_channel(b, smp_state, 1), shift,
+                                    bits);
+}
+
+static nir_def *
+ge8320_any_of(nir_builder *b, nir_def *value, const unsigned *set,
+              unsigned count)
+{
+   nir_def *result = nir_imm_bool(b, false);
+
+   for (unsigned u = 0; u < count; u++)
+      result = nir_ior(b, result, nir_ieq_imm(b, value, set[u]));
+
+   return result;
+}
+
+static nir_def *
+ge8320_snorm_raw_cond(nir_builder *b, nir_def *tex_state, nir_def *smp_state)
+{
+   static const unsigned snorm_formats[] = {
+      GE8320_TEX_FORMAT_S8,           GE8320_TEX_FORMAT_S8S8,
+      GE8320_TEX_FORMAT_S8S8S8S8,     GE8320_TEX_FORMAT_S16,
+      GE8320_TEX_FORMAT_S16S16,       GE8320_TEX_FORMAT_S16S16S16S16,
+   };
+   static const unsigned normalized_addrmodes[] = {
+      GE8320_ADDRMODE_REPEAT, GE8320_ADDRMODE_FLIP,
+      GE8320_ADDRMODE_CLAMP_TO_EDGE,
+   };
+   nir_def *word0 = nir_channel(b, tex_state, 0);
+   nir_def *word1 = nir_channel(b, tex_state, 1);
+   nir_def *word2 = nir_channel(b, tex_state, 2);
+   nir_def *word3 = nir_channel(b, tex_state, 3);
+   nir_def *format = ge8320_tex_format(b, tex_state);
+   nir_def *textype = nir_iand_imm(b, word0, 0x7);
+   nir_def *smpcnt = nir_ubitfield_extract_imm(b, word1, 30, 2);
+   /* TEXSTATE_IMAGE_WORD1 stores num_mip_levels at bits 0..3, while
+    * TEXSTATE_STRIDE_IMAGE_WORD1 (linear tiling) stores it at bits 60..63. */
+   nir_def *mipcnt_twiddled = nir_iand_imm(b, word2, 0xf);
+   nir_def *mipcnt_stride = nir_ubitfield_extract_imm(b, word3, 28, 4);
+   nir_def *mipcnt = nir_bcsel(
+      b, nir_ieq_imm(b, textype, GE8320_TEXTYPE_STRIDE), mipcnt_stride,
+      mipcnt_twiddled);
+   /* IMAGE_WORD1.border is bit 58, i.e. bit 26 of the high dword. */
+   nir_def *border = nir_ubitfield_extract_imm(b, word3, 26, 1);
+   nir_def *anisoctl = ge8320_smp_field(b, smp_state, 1, 3);
+   nir_def *magfilter = ge8320_smp_field(b, smp_state, 4, 2);
+   nir_def *minfilter = ge8320_smp_field(b, smp_state, 6, 2);
+   nir_def *addr_u = ge8320_smp_field(b, smp_state, 9, 3);
+   nir_def *addr_v = ge8320_smp_field(b, smp_state, 12, 3);
+   nir_def *normalized =
+      nir_ieq_imm(b, ge8320_smp_field(b, smp_state, 17, 1), 0);
+   nir_def *addr_ok;
+
+   /* Unnormalized coordinates are only valid with CLAMP_TO_EDGE (or
+    * CLAMP_TO_BORDER, which stays native), so only that mode is accepted
+    * there. */
+   addr_ok = nir_bcsel(
+      b, normalized,
+      nir_iand(b, ge8320_any_of(b, addr_u, normalized_addrmodes,
+                                ARRAY_SIZE(normalized_addrmodes)),
+               ge8320_any_of(b, addr_v, normalized_addrmodes,
+                             ARRAY_SIZE(normalized_addrmodes))),
+      nir_iand(b, nir_ieq_imm(b, addr_u, GE8320_ADDRMODE_CLAMP_TO_EDGE),
+               nir_ieq_imm(b, addr_v, GE8320_ADDRMODE_CLAMP_TO_EDGE)));
+
+   nir_def *cond =
+      ge8320_any_of(b, format, snorm_formats, ARRAY_SIZE(snorm_formats));
+   /* Twiddled (optimal) 2D images reconstruct exactly.  Linear (STRIDE)
+    * images only do so with unnormalized coordinates: measured normalized
+    * raw lookups on STRIDE read a different footprint, so those stay on the
+    * native path. */
+   nir_def *textype_ok =
+      nir_ior(b, nir_ieq_imm(b, textype, GE8320_TEXTYPE_2D),
+              nir_iand(b, nir_ieq_imm(b, textype, GE8320_TEXTYPE_STRIDE),
+                       nir_ieq_imm(b, normalized, 0)));
+   cond = nir_iand(b, cond, textype_ok);
+   cond = nir_iand(b, cond, nir_ieq_imm(b, smpcnt, 0));
+   cond = nir_iand(b, cond, nir_ieq_imm(b, mipcnt, 1));
+   cond = nir_iand(b, cond, nir_ieq_imm(b, border, 0));
+   cond = nir_iand(b, cond, nir_ieq_imm(b, anisoctl, 0));
+   cond = nir_iand(b, cond, nir_ieq_imm(b, magfilter, 1));
+   cond = nir_iand(b, cond, nir_ieq_imm(b, minfilter, 1));
+   cond = nir_iand(b, cond, addr_ok);
+
+   return cond;
+}
+
+/* The mirrored-repeat footprint order is reversed in odd mirrored periods on
+ * NPOT sizes only.  The TPU works in normalized coordinates, so the period
+ * parity is the integer part of the normalized coordinate. */
+static nir_def *
+ge8320_mirror_swap(nir_builder *b, nir_def *coord, nir_def *extent,
+                   nir_def *smp_state, unsigned addr_shift)
+{
+   nir_def *npot = nir_ine_imm(
+      b, nir_iand(b, extent, nir_iadd_imm(b, extent, -1)), 0);
+   nir_def *flip = nir_ieq_imm(
+      b, ge8320_smp_field(b, smp_state, addr_shift, 3), GE8320_ADDRMODE_FLIP);
+   nir_def *odd = nir_ine_imm(
+      b, nir_iand_imm(b, nir_f2i32(b, nir_ffloor(b, coord)), 1), 0);
+
+   return nir_iand(b, nir_iand(b, flip, npot), odd);
+}
+
+static nir_def *
+ge8320_fraction(nir_builder *b, nir_def *coord, nir_def *extent,
+                nir_def *normalized)
+{
+   nir_def *scale = nir_bcsel(b, normalized, nir_u2f32(b, extent),
+                              nir_imm_float(b, 1.0f));
+   nir_def *s = nir_fmul(b, coord, scale);
+
+   return nir_ffract(b, nir_fadd_imm(b, s, -0.5f));
+}
+
+static nir_def *
+ge8320_mix(nir_builder *b, nir_def *a, nir_def *c, nir_def *fraction)
+{
+   return nir_fadd(b, a, nir_fmul(b, nir_fsub(b, c, a), fraction));
+}
+
+static void
+ge8320_swap(nir_builder *b, nir_def *swap, nir_def **a, nir_def **c)
+{
+   nir_def *new_a = nir_bcsel(b, swap, *c, *a);
+
+   *c = nir_bcsel(b, swap, *a, *c);
+   *a = new_a;
+}
+
+static nir_def *
+ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
+                       pco_data *data, nir_def *tex_state, nir_def *smp_state,
+                       enum gl_access_qualifier access)
+{
+   nir_def *size = usclib_tex_state_size(b, tex_state, nir_imm_int(b, 2),
+                                         nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                         nir_imm_bool(b, false),
+                                         nir_imm_bool(b, false),
+                                         nir_imm_int(b, 0));
+   nir_def *normalized =
+      nir_ieq_imm(b, ge8320_smp_field(b, smp_state, 17, 1), 0);
+   nir_def *fx = ge8320_fraction(b, nir_channel(b, coords, 0),
+                                 nir_channel(b, size, 0), normalized);
+   nir_def *fy = ge8320_fraction(b, nir_channel(b, coords, 1),
+                                 nir_channel(b, size, 1), normalized);
+   nir_def *swap_u = ge8320_mirror_swap(b, nir_channel(b, coords, 0),
+                                        nir_channel(b, size, 0), smp_state, 9);
+   nir_def *swap_v = ge8320_mirror_swap(b, nir_channel(b, coords, 1),
+                                        nir_channel(b, size, 1), smp_state, 12);
+   nir_def *comps[4];
+   nir_intrinsic_instr *raw;
+
+   data->common.uses.usclib = true;
+
+   pco_smp_params raw_params = *params;
+   raw_params.sample_raw = true;
+   raw_params.sample_coeffs = false;
+   raw_params.sample_components = 4;
+   raw_params.write_data = false;
+   raw_params.lod_bias = NULL;
+   raw_params.lod_ddx = NULL;
+   raw_params.lod_ddy = NULL;
+   raw_params.lod_replace = nir_imm_int(b, 0);
+   raw_params.coords = coords;
+   raw_params.sampler_dim = GLSL_SAMPLER_DIM_2D;
+
+   raw = pco_emit_nir_smp(b, &raw_params);
+   nir_intrinsic_set_access(raw, access);
+
+   for (unsigned c = 0; c < 4; c++) {
+      nir_def *t00 = nir_channel(b, &raw->def, 0 + c);
+      nir_def *t10 = nir_channel(b, &raw->def, 4 + c);
+      nir_def *t01 = nir_channel(b, &raw->def, 8 + c);
+      nir_def *t11 = nir_channel(b, &raw->def, 12 + c);
+
+      ge8320_swap(b, swap_u, &t00, &t10);
+      ge8320_swap(b, swap_u, &t01, &t11);
+      ge8320_swap(b, swap_v, &t00, &t01);
+      ge8320_swap(b, swap_v, &t10, &t11);
+
+      nir_def *top = ge8320_mix(b, t00, t10, fx);
+      nir_def *bottom = ge8320_mix(b, t01, t11, fx);
+
+      comps[c] = ge8320_mix(b, top, bottom, fy);
+   }
+
+   return nir_vec(b, comps, ARRAY_SIZE(comps));
+}
+
+/* ROGUE_TEXSTATE_SAMPLER_WORD1.cemedge_dontfilter, i.e. bit 63 of the sampler
+ * descriptor (bit 31 of the high dword of word 1). */
+static nir_def *
+ge8320_smp_nonseamless_cube(nir_builder *b, nir_def *smp_state)
+{
+   return nir_ine_imm(
+      b, nir_ubitfield_extract_imm(b, nir_channel(b, smp_state, 3), 31, 1), 0);
+}
+
+/* Cube face order used by the Vulkan layer layout (+X, -X, +Y, -Y, +Z, -Z). */
+enum ge8320_cube_face {
+   GE8320_CUBE_FACE_POSITIVE_X = 0,
+   GE8320_CUBE_FACE_NEGATIVE_X = 1,
+   GE8320_CUBE_FACE_POSITIVE_Y = 2,
+   GE8320_CUBE_FACE_NEGATIVE_Y = 3,
+   GE8320_CUBE_FACE_POSITIVE_Z = 4,
+   GE8320_CUBE_FACE_NEGATIVE_Z = 5,
+};
+
+static nir_def *
+ge8320_face_value(nir_builder *b, nir_def *face, nir_def *const values[6])
+{
+   nir_def *result = values[5];
+
+   for (int u = 4; u >= 0; u--)
+      result = nir_bcsel(b, nir_ieq_imm(b, face, u), values[u], result);
+
+   return result;
+}
+
+/* Cube face selection and projection, following the Vulkan cube map rules.
+ * The tie-breaking order matches the reference rule the conformance tests use
+ * (selectCubeFace(): strict major axis first, then +X/-X, +Y/-Y, +Z/-Z). */
+static void
+ge8320_cube_project(nir_builder *b, nir_def *coords, nir_def **face_out,
+                    nir_def **s_out, nir_def **t_out)
+{
+   nir_def *x = nir_channel(b, coords, 0);
+   nir_def *y = nir_channel(b, coords, 1);
+   nir_def *z = nir_channel(b, coords, 2);
+   nir_def *neg_x = nir_fneg(b, x);
+   nir_def *neg_y = nir_fneg(b, y);
+   nir_def *neg_z = nir_fneg(b, z);
+   nir_def *ax = nir_fabs(b, x);
+   nir_def *ay = nir_fabs(b, y);
+   nir_def *az = nir_fabs(b, z);
+   nir_def *face_x = nir_bcsel(b,
+                               nir_fge(b, x, nir_imm_float(b, 0.0f)),
+                               nir_imm_int(b, GE8320_CUBE_FACE_POSITIVE_X),
+                               nir_imm_int(b, GE8320_CUBE_FACE_NEGATIVE_X));
+   nir_def *face_y = nir_bcsel(b,
+                               nir_fge(b, y, nir_imm_float(b, 0.0f)),
+                               nir_imm_int(b, GE8320_CUBE_FACE_POSITIVE_Y),
+                               nir_imm_int(b, GE8320_CUBE_FACE_NEGATIVE_Y));
+   nir_def *face_z = nir_bcsel(b,
+                               nir_fge(b, z, nir_imm_float(b, 0.0f)),
+                               nir_imm_int(b, GE8320_CUBE_FACE_POSITIVE_Z),
+                               nir_imm_int(b, GE8320_CUBE_FACE_NEGATIVE_Z));
+   nir_def *x_major = nir_iand(b, nir_flt(b, ay, ax), nir_flt(b, az, ax));
+   nir_def *y_major = nir_iand(b, nir_flt(b, ax, ay), nir_flt(b, az, ay));
+   nir_def *z_major = nir_iand(b, nir_flt(b, ax, az), nir_flt(b, ay, az));
+   nir_def *xy_tie = nir_feq(b, ax, ay);
+   nir_def *xz_tie = nir_feq(b, ax, az);
+   nir_def *yz_tie = nir_feq(b, ay, az);
+   nir_def *tie = nir_bcsel(
+      b, xy_tie,
+      nir_bcsel(b, nir_flt(b, ax, az), face_z, face_x),
+      nir_bcsel(b, xz_tie,
+                nir_bcsel(b, nir_flt(b, az, ay), face_y, face_z),
+                nir_bcsel(b, yz_tie,
+                          nir_bcsel(b, nir_flt(b, ay, ax), face_x, face_y),
+                          face_x)));
+   nir_def *face = nir_bcsel(b, x_major, face_x,
+                             nir_bcsel(b, y_major, face_y,
+                                       nir_bcsel(b, z_major, face_z, tie)));
+   nir_def *const sc[6] = { neg_z, z, x, x, x, neg_x };
+   nir_def *const tc[6] = { neg_y, neg_y, z, neg_z, neg_y, neg_y };
+   nir_def *const ma[6] = { x, neg_x, y, neg_y, z, neg_z };
+   nir_def *sc_value = ge8320_face_value(b, face, sc);
+   nir_def *tc_value = ge8320_face_value(b, face, tc);
+   nir_def *ma_value = ge8320_face_value(b, face, ma);
+
+   *face_out = face;
+   *s_out = nir_fmul_imm(
+      b, nir_fadd_imm(b, nir_fdiv(b, sc_value, ma_value), 1.0f), 0.5f);
+   *t_out = nir_fmul_imm(
+      b, nir_fadd_imm(b, nir_fdiv(b, tc_value, ma_value), 1.0f), 0.5f);
+}
+
+/* Project a coordinate or derivative onto a previously chosen face. */
+static void
+ge8320_cube_axes(nir_builder *b, nir_def *face, nir_def *coords,
+                 nir_def **sc_out, nir_def **tc_out, nir_def **ma_out)
+{
+   nir_def *x = nir_channel(b, coords, 0), *y = nir_channel(b, coords, 1);
+   nir_def *z = nir_channel(b, coords, 2);
+   nir_def *nx = nir_fneg(b, x), *ny = nir_fneg(b, y), *nz = nir_fneg(b, z);
+   nir_def *const sc[] = { nz, z, x, x, x, nx };
+   nir_def *const tc[] = { ny, ny, z, nz, ny, ny };
+   nir_def *const ma[] = { x, nx, y, ny, z, nz };
+   *sc_out = ge8320_face_value(b, face, sc);
+   *tc_out = ge8320_face_value(b, face, tc);
+   *ma_out = ge8320_face_value(b, face, ma);
+}
+
+/* GE8320 (Series 8XE) ignores TEXSTATE_SAMPLER_WORD1.cemedge_dontfilter, so
+ * VK_EXT_non_seamless_cube_map cannot be implemented by the sampler word.
+ * Emulate it: pick the cube face and the face-local 2D coordinates in the
+ * shader, then sample that face as a 2D image through the per-lookup address
+ * override.  Cube faces are stored layer-major with a full mip chain per face,
+ * so the override keeps mip selection, address modes, border colours and
+ * filtering inside the selected face. */
+static nir_def *
+ge8320_lower_nonseamless_cube(nir_builder *b, pco_smp_params *params,
+                              nir_def *tex_elem, unsigned tex_desc_set,
+                              unsigned tex_binding, nir_def *smp_elem,
+                              unsigned smp_desc_set, unsigned smp_binding,
+                              pco_data *data,
+                              pco_ctx *ctx UNUSED)
+{
+   nir_def *face;
+   nir_def *s;
+   nir_def *t;
+   nir_def *tex_meta;
+   nir_def *layer_size;
+   nir_def *base_addr;
+   nir_def *addr;
+   pco_smp_params face_params;
+   nir_intrinsic_instr *smp;
+
+   ge8320_cube_project(b, params->coords, &face, &s, &t);
+
+   tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, tex_elem,
+                                    .desc_set = tex_desc_set,
+                                    .binding = tex_binding);
+   layer_size = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+   base_addr = params->addr_lo
+                  ? nir_vec2(b, params->addr_lo, params->addr_hi)
+                  : usclib_tex_state_address(b, params->tex_state);
+   addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0),
+                        nir_channel(b, base_addr, 1),
+                        nir_imul(b, face, layer_size));
+
+   face_params = *params;
+   face_params.tex_state =
+      nir_load_tex_state_pco(b,
+                             ROGUE_NUM_TEXSTATE_DWORDS,
+                             tex_elem,
+                             .desc_set = tex_desc_set,
+                             .binding = tex_binding,
+                             .flags = 1 /* 2D face state */);
+   face_params.coords = nir_vec2(b, s, t);
+   face_params.sampler_dim = GLSL_SAMPLER_DIM_2D;
+   face_params.proj = NULL;
+   face_params.array_index = NULL;
+   face_params.offset = NULL;
+   face_params.lod_ddx = NULL;
+   face_params.lod_ddy = NULL;
+   face_params.addr_lo = nir_channel(b, addr, 0);
+   face_params.addr_hi = nir_channel(b, addr, 1);
+
+   /* The TPU derives an implicit LOD from interpolated varyings only, so a
+    * computed coordinate would always select magnification.  Build the
+    * explicit LOD for the face lookup from two sources:
+    *
+    *  - the scale factor computed from the face-local texel coordinates
+    *    gives the magnification/minification decision (a negative LOD selects
+    *    the magnification filter), and
+    *  - the hardware coefficient query on the cube coordinates gives the
+    *    clamped mip level the native lookup would use.
+    *
+    * Taking the minimum of both keeps the filter choice and the mip level of
+    * the native lookup.  An explicit textureLod() LOD is used unchanged.
+    */
+   if (params->lod_replace) {
+      face_params.lod_replace = params->lod_replace;
+   } else {
+      nir_def *size = usclib_tex_state_size(b, params->tex_state,
+                                            nir_imm_int(b, 2),
+                                            nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                            nir_imm_bool(b, false),
+                                            nir_imm_bool(b, false),
+                                            nir_imm_int(b, 0));
+      nir_def *sc, *tc, *ma, *dx_sc, *dx_tc, *dx_ma, *dy_sc, *dy_tc, *dy_ma;
+      ge8320_cube_axes(b, face, params->coords, &sc, &tc, &ma);
+      ge8320_cube_axes(b, face, nir_ddx(b, params->coords),
+                       &dx_sc, &dx_tc, &dx_ma);
+      ge8320_cube_axes(b, face, nir_ddy(b, params->coords),
+                       &dy_sc, &dy_tc, &dy_ma);
+      nir_def *inv_ma2 = nir_frcp(b, nir_fmul(b, ma, ma));
+      nir_def *sx = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 0)), 0.5f);
+      nir_def *sy = nir_fmul_imm(b, nir_u2f32(b, nir_channel(b, size, 1)), 0.5f);
+      nir_def *dx_u = nir_fmul(b, sx, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dx_sc, ma), nir_fmul(b, sc, dx_ma))));
+      nir_def *dx_v = nir_fmul(b, sy, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dx_tc, ma), nir_fmul(b, tc, dx_ma))));
+      nir_def *dy_u = nir_fmul(b, sx, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dy_sc, ma), nir_fmul(b, sc, dy_ma))));
+      nir_def *dy_v = nir_fmul(b, sy, nir_fmul(b, inv_ma2,
+         nir_fsub(b, nir_fmul(b, dy_tc, ma), nir_fmul(b, tc, dy_ma))));
+      nir_def *dx = nir_fadd(b, nir_fmul(b, dx_u, dx_u),
+                             nir_fmul(b, dx_v, dx_v));
+      nir_def *dy = nir_fadd(b, nir_fmul(b, dy_u, dy_u),
+                             nir_fmul(b, dy_v, dy_v));
+      nir_def *scale_lod =
+         nir_flog2(b, nir_fsqrt(b, nir_fmax(b, dx, dy)));
+      pco_smp_params lod_params = *params;
+      nir_def *level_lod;
+
+      lod_params.sample_coeffs = true;
+      lod_params.sample_components = 0;
+      lod_params.sample_raw = false;
+      lod_params.write_data = NULL;
+
+      level_lod = lower_tex_query_lod(b,
+                                      params->coords,
+                                      &pco_emit_nir_smp(b, &lod_params)->def,
+                                      &lod_params, data, ctx);
+
+      if (params->lod_bias) {
+         scale_lod = nir_fadd(b, scale_lod, params->lod_bias);
+         face_params.lod_bias = NULL;
+      }
+
+      /* Keep the hardware level (integer and fractional parts) for
+       * minification, and force magnification when the face scale factor is
+       * negative so the magnification filter is selected. */
+      nir_def *level_value = nir_channel(b, level_lod, 0);
+      nir_def *magnified =
+         nir_flt(b, scale_lod, nir_imm_float(b, 0.0f));
+
+      /* Samplers without mip levels always sample the base level, so the LOD
+       * only selects the filter; the hardware picks the magnification filter
+       * when the replaced LOD rounds to zero, so hold it outside that range.
+       */
+      nir_def *maxlod = nir_ior(
+         b, nir_ushr_imm(b, nir_channel(b, params->smp_state, 0), 23),
+         nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, params->smp_state, 1),
+                                      0x1u), 9));
+      nir_def *base_only = nir_ile_imm(b, maxlod, 16 /* 0.25 in 4.6 */);
+      nir_def *base_lod =
+         nir_bcsel(b, magnified, nir_imm_float(b, -1.0f),
+                   nir_imm_float(b, 1.0f));
+
+      face_params.lod_replace =
+         nir_bcsel(b, base_only, base_lod,
+                   nir_bcsel(b, magnified,
+                             nir_fadd_imm(b, level_value, -1.0f),
+                             level_value));
+      /* With a base-level clamp the TPU selects magnification regardless of
+       * the replacement LOD. Use a sampler whose two filters are the original
+       * minification filter when the face derivatives require it. */
+      nir_if *min_if = nir_push_if(b, nir_iand(b, base_only,
+                                               nir_inot(b, magnified)));
+      face_params.smp_state = nir_load_smp_state_pco(
+         b, ROGUE_NUM_TEXSTATE_DWORDS, smp_elem, .desc_set = smp_desc_set,
+         .binding = smp_binding, .flags = 2);
+      nir_def *min_result = &pco_emit_nir_smp(b, &face_params)->def;
+      nir_push_else(b, min_if);
+      face_params.smp_state = params->smp_state;
+      nir_def *normal_result = &pco_emit_nir_smp(b, &face_params)->def;
+      nir_pop_if(b, min_if);
+      data->common.uses.usclib = true;
+      return nir_if_phi(b, min_result, normal_result);
+   }
+
+   data->common.uses.usclib = true;
+
+   smp = pco_emit_nir_smp(b, &face_params);
+
+   return &smp->def;
 }
 
 static nir_def *lower_tex_shadow(nir_builder *b,
@@ -536,6 +1135,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    bool is_cube_array = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
                         tex->is_array;
    bool is_2d_view_of_3d = false;
+
+   /* Keep the untouched 2D float coordinate for the GE8320 SNORM raw-tap
+    * reconstruction: the image_2d_view_of_3d path below rewrites a 2D lookup
+    * into a 3D one, but the raw path is only valid for a true 2D image and
+    * therefore samples with the original coordinate. */
+   const bool ge8320_2d_sample = tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                                 !tex->is_array;
+   nir_def *ge8320_2d_coords =
+      ge8320_2d_sample && BITSET_TEST(tex_src_set, nir_tex_src_coord) &&
+            tex_src_is_float(tex, nir_tex_src_coord)
+         ? tex_srcs[nir_tex_src_coord]
+         : NULL;
 
    /* Special case, override buffers to be 2D. */
    if ((tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
@@ -725,6 +1336,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    assert(BITSET_IS_EMPTY(tex_src_set));
 
+   /* Compile-time eligibility for the GE8320 SNORM raw-tap reconstruction.
+    * The format/filter/address/mip half of the condition is evaluated at
+    * runtime by ge8320_snorm_raw_cond() from the descriptor words. */
+   bool ge8320_snorm_raw =
+      pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18) &&
+      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+       tex->op == nir_texop_txd || tex->op == nir_texop_txl) &&
+      ge8320_2d_coords && ge8320_2d_coords->num_components == 2 &&
+      !tex->is_shadow &&
+      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+      !params.proj && !params.offset && !params.ms_index;
+
    nir_def *result;
    nir_intrinsic_instr *smp;
    switch (tex->op) {
@@ -747,20 +1370,71 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.sample_components = tex->def.num_components;
       smp = pco_emit_nir_smp(b, &params);
       result = &smp->def;
+
+      if (ge8320_snorm_raw) {
+         nir_def *cond =
+            ge8320_snorm_raw_cond(b, tex_state, smp_state);
+         nir_if *nif = nir_push_if(b, cond);
+         nir_def *raw =
+            ge8320_lower_snorm_raw(b, &params, ge8320_2d_coords, data,
+                                   tex_state, smp_state,
+                                   (enum gl_access_qualifier)tex->backend_flags);
+
+         raw = nir_trim_vector(b, raw, tex->def.num_components);
+         nir_pop_if(b, nif);
+         result = nir_if_phi(b, raw, result);
+      }
       break;
 
-   case nir_texop_tg4:
+   case nir_texop_tg4: {
+      nir_def *swap[2] = { NULL, NULL };
+      if (pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18) &&
+          (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d))
+         adjust_ge8320_gather(b, &params, data, swap);
+
       params.sample_raw = true;
       params.sample_components = tex->component + 1;
       smp = pco_emit_nir_smp(b, &params);
-      result = lower_tex_gather(b, tex, &smp->def);
+      result = lower_tex_gather(b, tex, &smp->def, swap);
       break;
+   }
 
    default:
       UNREACHABLE("");
    }
 
    nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
+
+   /* GE8320 (Series 8XE) ignores the per-sampler cube edge filter
+    * (TEXSTATE_SAMPLER_WORD1.cemedge_dontfilter), so
+    * VK_EXT_non_seamless_cube_map is emulated: when the sampler descriptor
+    * asks for non-seamless cube sampling, the face and the face-local 2D
+    * coordinates are computed in the shader and that face is sampled as a 2D
+    * image.  The native cube lookup above stays outside the branch, so
+    * implicit derivatives are unaffected and its result remains the seamless
+    * fallback. */
+   bool ge8320_nonseamless_cube =
+      pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18) &&
+      tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+      (!tex->is_array || tex->is_shadow) &&
+      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+       tex->op == nir_texop_txl) &&
+      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+      !params.proj && !params.offset && !params.ms_index &&
+      params.coords->num_components == 3;
+
+   if (ge8320_nonseamless_cube) {
+      nir_if *nif = nir_push_if(b, ge8320_smp_nonseamless_cube(b, smp_state));
+      nir_def *face_result =
+         ge8320_lower_nonseamless_cube(b, &params, tex_elem, tex_desc_set,
+                                       tex_binding, smp_elem, smp_desc_set,
+                                       smp_binding, data, ctx);
+
+      nir_pop_if(b, nif);
+      face_result =
+         nir_trim_vector(b, face_result, tex->def.num_components);
+      result = nir_if_phi(b, face_result, result);
+   }
 
    if (tex->is_shadow) {
       nir_def *compare_op =

@@ -627,7 +627,7 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
       dst_format = src_format;
    }
 
-   if (pvr_vk_format_is_combined_ds(src_format) &&
+   if (pvr_vk_format_is_combined_ds(src->vk.format) &&
        pvr_vk_format_is_combined_ds(dst_format) &&
        region->srcSubresource.aspectMask !=
           (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
@@ -1379,7 +1379,8 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
                                       const struct pvr_image *image,
                                       const VkClearColorValue *pColor,
                                       const VkImageSubresourceRange *psRange,
-                                      uint32_t flags)
+                                      uint32_t flags,
+                                      const VkRect2D *rect)
 {
    const uint32_t layer_count =
       vk_image_subresource_layer_count(&image->vk, psRange);
@@ -1426,6 +1427,9 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
                                        format,
                                        psRange->aspectMask);
 
+            if (rect)
+               transfer_cmd->scissor = *rect;
+
             result =
                pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
             if (result != VK_SUCCESS) {
@@ -1451,7 +1455,7 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < rangeCount; i++) {
       const VkResult result =
-         pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0);
+         pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0, NULL);
       if (result != VK_SUCCESS)
          return;
    }
@@ -1461,7 +1465,8 @@ void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
                                    const struct pvr_image *image,
                                    const VkClearDepthStencilValue *pDepthStencil,
                                    uint32_t rangeCount,
-                                   const VkImageSubresourceRange *pRanges)
+                                   const VkImageSubresourceRange *pRanges,
+                                   const VkRect2D *rect)
 {
    for (uint32_t i = 0; i < rangeCount; i++) {
       const VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
@@ -1485,7 +1490,8 @@ void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
       clear_ds.uint32[1] = pDepthStencil->stencil;
 
       result =
-         pvr_clear_image_range(cmd_buffer, image, &clear_ds, pRanges + i, flags);
+         pvr_clear_image_range(cmd_buffer, image, &clear_ds, pRanges + i, flags,
+                               rect);
       if (result != VK_SUCCESS)
          return;
    }
@@ -1506,7 +1512,8 @@ void pvr_rogue_CmdClearDepthStencilImage(
                                  image,
                                  pDepthStencil,
                                  rangeCount,
-                                 pRanges);
+                                 pRanges,
+                                 NULL);
 }
 
 static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,

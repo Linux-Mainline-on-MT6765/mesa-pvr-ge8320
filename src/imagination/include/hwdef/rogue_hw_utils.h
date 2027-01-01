@@ -192,7 +192,7 @@ rogue_get_zls_tile_size_xy(const struct pvr_device_info *dev_info,
     * two or more ZLS tile rows; a single tile row stores every other
     * 16-pixel tile column. Address ZLS with its real tile size there.
     */
-   if (pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18)) {
+   if (PVR_HAS_FEATURE(dev_info, zls_32x32_tiles)) {
       *x_out *= 2;
       *y_out *= 2;
    }

@@ -45,6 +45,7 @@ struct wsi_swapchain;
 extern uint64_t WSI_DEBUG;
 
 enum wsi_image_type {
+   WSI_IMAGE_TYPE_HEADLESS,
    WSI_IMAGE_TYPE_CPU,
    WSI_IMAGE_TYPE_DRM,
    WSI_IMAGE_TYPE_DXGI,

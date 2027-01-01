@@ -71,6 +71,8 @@ static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
    .has_tile_size_x = true,
    .has_tile_size_y = true,
    .has_tpu_parallel_instances = true,
+   /* GE8320 interprets the static YUV CSC entries as signed 13-bit values. */
+   .has_tpu_yuv_csc_13bit = true,
    /* The firmware does not report XE_TPU2, but IMAGE_WORD1 still carries the
     * TPU compression mode. Without it block-compressed formats (ETC2/EAC) are
     * sampled as raw data instead of being decompressed. */
@@ -122,6 +124,28 @@ static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
     * D16_UNORM and D24_UNORM_S8_UINT at every depth exponent, while the
     * floating-point equation shortens the offset below 0.25. */
    .has_dbias_int = true,
+
+   /* GE8320-specific workarounds validated by hardware probes and CTS:
+    * dependent compute job split, 32x32 ZLS tile geometry, explicit
+    * depth/stencil clear draws, extra region-header page, integer texel
+    * buffer lookup, SNORM raw filtering, gather offset/reflection order,
+    * non-seamless cube emulation, ETC2 border metadata, linear compressed
+    * transfer-only sampling, row-pitch readback split, SIPF FAST_SCALE
+    * background-only passes, and enhanced iterator schedwdf.
+    */
+   .has_compute_barrier_split = true,
+   .has_zls_32x32_tiles = true,
+   .has_explicit_ds_clear_draw = true,
+   .has_isp_region_header_pad = true,
+   .has_sampler_integer_texel_buffer = true,
+   .has_sampler_snorm_raw_filter = true,
+   .has_sampler_mirrored_gather_fix = true,
+   .has_sampler_nonseamless_cube_emu = true,
+   .has_sampler_etc2_border_meta = true,
+   .has_tpu_linear_compressed_transfer_only = true,
+   .has_pbe_row_pitch_readback_split = true,
+   .has_sipf_fast_scale_background = true,
+   .has_usc_iterator_sched_wdf = true,
 };
 
 static const struct pvr_device_enhancements
@@ -135,6 +159,15 @@ static const struct pvr_device_quirks pvr_device_quirks_22_87_104_18 = {
    /* FW also reports 63553; the Mesa quirk table does not model it. */
    .has_brn49927 = true,
    .has_brn66011 = true,
+   /* The firmware does not report 74056, but textureQueryLod on this core
+    * returns the mip level in resource space (image view base level included)
+    * instead of view space. Measured with the CTS
+    * dEQP-VK.glsl.texture_functions.query.texturequerylod.* group: every
+    * non-zero-base-level case reported level=base_level+l, while the
+    * zero-base cases passed. The same cases fail on the M19 build. Enable the
+    * existing usclib resource-to-view-space conversion, which subtracts the
+    * texture state baselevel. */
+   .has_brn74056 = true,
 };
 
 static const struct pvr_device_info pvr_device_info_22_87_104_18 = {

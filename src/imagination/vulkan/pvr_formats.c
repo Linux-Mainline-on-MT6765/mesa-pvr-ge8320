@@ -270,8 +270,8 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
          /* GE8320 sampled reads address the wrong blocks on linear
           * compressed images. Raw block copies work with this layout.
           */
-         if (pvr_get_packed_bvnc(&pdevice->dev_info) !=
-             PVR_BVNC_PACK(22, 87, 104, 18))
+         if (!PVR_HAS_FEATURE(&pdevice->dev_info,
+                              tpu_linear_compressed_transfer_only))
             flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
 
          flags |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
@@ -614,6 +614,12 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    VkResult result;
 
    if (!pvr_format) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
+   /* Disjoint plane memory bindings are not implemented. */
+   if (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }

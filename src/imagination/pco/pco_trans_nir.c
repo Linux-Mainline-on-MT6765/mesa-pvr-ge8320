@@ -352,7 +352,8 @@ static inline pco_instr *build_itr(pco_builder *b,
                                    pco_ref wcoeffs,
                                    unsigned _itr_count,
                                    enum pco_itr_mode itr_mode,
-                                   bool d)
+                                   bool d,
+                                   bool sched_wdf)
 {
    pco_func *func = pco_cursor_func(b->cursor);
    pco_ref itr_count = pco_ref_val16(_itr_count);
@@ -370,6 +371,14 @@ static inline pco_instr *build_itr(pco_builder *b,
       instr->src[3] = itr_count;
 
    pco_instr_set_itr_mode(instr, itr_mode);
+
+   /* The enhanced iterator writes its result asynchronously.  GE8320 needs
+    * schedwdf encoded on DITR/DITRP so the WDF inserted after the DRC0 source
+    * serializes with the iterator result; without it, centroid interpolation
+    * intermittently reads partially updated results under sample-rate-full
+    * execution. */
+   if (d && sched_wdf)
+      pco_instr_set_sched(instr, PCO_SCHED_WDF);
 
    pco_builder_insert_instr(b, instr);
 
@@ -575,8 +584,12 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    pco_ref coeffs =
       pco_ref_hwreg_vec(coeffs_index, PCO_REG_CLASS_COEFF, chans_size);
 
+   const struct pvr_device_info *dev_info = tctx->pco_ctx->dev_info;
    bool usc_itrsmp_enhanced =
-      PVR_HAS_FEATURE(tctx->pco_ctx->dev_info, usc_itrsmp_enhanced);
+      PVR_HAS_FEATURE(dev_info, usc_itrsmp_enhanced);
+   bool ge8320_ditr_sched_wdf =
+      usc_itrsmp_enhanced &&
+      PVR_HAS_FEATURE(dev_info, usc_iterator_sched_wdf);
 
    switch (interp_mode) {
    case INTERP_MODE_SMOOTH: {
@@ -596,7 +609,8 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                        wcoeffs,
                        chans,
                        itr_mode,
-                       usc_itrsmp_enhanced);
+                       usc_itrsmp_enhanced,
+                       ge8320_ditr_sched_wdf);
    }
 
    case INTERP_MODE_FLAT: {
@@ -616,7 +630,8 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                        pco_ref_null(),
                        chans,
                        itr_mode,
-                       usc_itrsmp_enhanced);
+                       usc_itrsmp_enhanced,
+                       ge8320_ditr_sched_wdf);
 
    default:
       /* Should have been previously lowered. */
@@ -2025,22 +2040,32 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       if (smp && is_img_smp) {
          state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
+         state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
       }
    } else {
       assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
 
-      /* Sampler state comes after image state and metadata in combined image
-       * samplers.
+      /* The 2D cube face state comes after the image state and metadata. */
+      if (!smp && nir_intrinsic_flags(intr)) {
+         state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
+         state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
+      }
+
+      /* Sampler state comes after image state, metadata and the cube face
+       * state in combined image samplers.
        */
       if (smp && is_img_smp) {
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
          state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
+         state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
       }
 
       /* Gather sampler words come after standard sampler state and metadata. */
       if (smp && nir_intrinsic_flags(intr)) {
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
          state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
+         if (nir_intrinsic_flags(intr) == 2)
+            state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
       }
    }
 

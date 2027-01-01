@@ -168,7 +168,7 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
    srv_bo = vk_zalloc(ws->alloc,
                       sizeof(*srv_bo),
                       8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+                      ws->alloc_scope);
    if (!srv_bo)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -240,7 +240,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
    srv_bo = vk_zalloc(ws->alloc,
                       sizeof(*srv_bo),
                       8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+                      ws->alloc_scope);
    if (!srv_bo)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
