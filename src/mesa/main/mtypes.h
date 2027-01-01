@@ -785,6 +785,9 @@ struct gl_texture_image
    GLuint NumSamples;            /**< Sample count, or 0 for non-multisample */
    GLboolean FixedSampleLocations; /**< Same sample locations for all pixels? */
 
+   /* Keep non-finalized readback behavior if level 0 was migrated early. */
+   bool migrated_before_finalize;
+
    /* If stImage->pt != NULL, image data is stored here.
     * Else there is no image data.
     */

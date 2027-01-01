@@ -477,6 +477,7 @@ st_FreeTextureImageBuffer(struct gl_context *ctx,
    free(stImage->transfer);
    stImage->transfer = NULL;
    stImage->num_transfers = 0;
+   stImage->migrated_before_finalize = false;
 
    if (stImage->compressed_data &&
        pipe_reference(&stImage->compressed_data->reference, NULL)) {
@@ -1181,6 +1182,11 @@ guess_and_alloc_texture(struct st_context *st,
    return stObj->pt != NULL;
 }
 
+static void
+copy_image_data_to_texture(struct st_context *st,
+                           struct gl_texture_object *stObj,
+                           GLuint dstLevel,
+                           struct gl_texture_image *stImage);
 
 /**
  * If the texture object/buffer already has space for the indicated image,
@@ -1207,6 +1213,7 @@ st_AllocTextureImageBuffer(struct gl_context *ctx,
    const bool allowAllocateToStObj = !stObj->pt ||
                                      stObj->pt->last_level == 0 ||
                                      texImage->Level == 0;
+   struct gl_texture_image *base_to_promote = NULL;
 
    if (allowAllocateToStObj) {
       /* Look if the parent texture object has space for this image */
@@ -1218,7 +1225,21 @@ st_AllocTextureImageBuffer(struct gl_context *ctx,
          return GL_TRUE;
       }
 
-      /* The parent texture object does not have space for this image */
+      /* The parent texture object does not have space for this image. For
+       * decoded S3TC, leaving level 0 in a separate resource until draw can
+       * retain a large decoded image throughout a batch of texture uploads.
+       * Wait for level 1 so that base-only uploads still use one level.
+       */
+      struct gl_texture_image *base = stObj->Image[0][0];
+      if (stImage->Level == 1 &&
+          stObj->Target == GL_TEXTURE_2D &&
+          stObj->Attrib.BaseLevel == 0 && stObj->Attrib.MaxLevel >= 1 &&
+          !stObj->_RenderToTexture &&
+          base && base->pt && base->pt == stObj->pt &&
+          base->InternalFormat == stImage->InternalFormat &&
+          base->TexFormat == stImage->TexFormat &&
+          !st->has_s3tc && _mesa_is_format_s3tc(stImage->TexFormat))
+         base_to_promote = base;
 
       pipe_resource_reference(&stObj->pt, NULL);
       st_texture_release_all_sampler_views(st, stObj);
@@ -1238,6 +1259,15 @@ st_AllocTextureImageBuffer(struct gl_context *ctx,
 
    if (stObj->pt &&
        st_texture_match_image(st, stObj->pt, texImage)) {
+      /* Both images must fit. Move only the decoded backing; keep the exact
+       * compressed blocks on the original GL image for readback and copies.
+       */
+      if (base_to_promote && base_to_promote->pt->format == stObj->pt->format &&
+          st_texture_match_image(st, stObj->pt, base_to_promote)) {
+         copy_image_data_to_texture(st, stObj, 0, base_to_promote);
+         base_to_promote->migrated_before_finalize = true;
+      }
+
       /* The image will live in the object's mipmap memory */
       pipe_resource_reference(&stImage->pt, stObj->pt);
       assert(stImage->pt);
@@ -2715,7 +2745,7 @@ st_GetTexSubImage(struct gl_context * ctx,
       goto non_blit_transfer;
    }
 
-   if (stImage->pt != stObj->pt)
+   if (stImage->pt != stObj->pt || stImage->migrated_before_finalize)
       goto non_blit_transfer;
 
    /* Handle non-finalized textures. */
@@ -3394,6 +3424,8 @@ st_finalize_texture(struct gl_context *ctx,
                   ST_SET_FRAMEBUFFER_STATES(ctx->NewDriverState);
             }
          }
+         if (stImage && stImage->pt == tObj->pt)
+            stImage->migrated_before_finalize = false;
       }
    }
 
