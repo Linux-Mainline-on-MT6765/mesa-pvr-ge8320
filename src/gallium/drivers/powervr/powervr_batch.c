@@ -626,7 +626,7 @@ void powervr_batch_destroy(struct powervr_batch *batch)
       struct powervr_usc_cache *cache = &batch->ctx->screen->usc_cache;
 
       simple_mtx_lock(&cache->lock);
-      u_foreach_bit (slot, batch->usc_cache_slots) {
+      u_foreach_bit64 (slot, batch->usc_cache_slots) {
          assert(cache->entries[slot].pins);
          cache->entries[slot].pins--;
       }
@@ -1201,8 +1201,10 @@ powervr_usc_cache_pin(struct powervr_batch *batch,
                       unsigned slot,
                       struct powervr_usc_info *info)
 {
-   if (!(batch->usc_cache_slots & BITFIELD_BIT(slot))) {
-      batch->usc_cache_slots |= BITFIELD_BIT(slot);
+   STATIC_ASSERT(POWERVR_USC_CACHE_SLOTS == 64);
+   assert(slot < POWERVR_USC_CACHE_SLOTS);
+   if (!(batch->usc_cache_slots & BITFIELD64_BIT(slot))) {
+      batch->usc_cache_slots |= BITFIELD64_BIT(slot);
       entry->pins++;
    }
 

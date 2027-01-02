@@ -39,7 +39,7 @@ struct renderonly;
  * compared with the key, so equal numeric keys in different families never
  * alias.
  */
-#define POWERVR_USC_CACHE_SLOTS 32
+#define POWERVR_USC_CACHE_SLOTS 64
 
 enum powervr_usc_cache_space {
    POWERVR_USC_CACHE_BG,

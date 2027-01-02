@@ -2046,6 +2046,8 @@ test_usc_cache_policy(void)
    const uint64_t clear = BITFIELD64_BIT(63) | 2;
    const uint64_t load = ((uint64_t)PIPE_FORMAT_R8G8B8A8_UNORM << 32) | 2;
 
+   CHECK_EQ(sizeof(((struct powervr_batch *)0)->usc_cache_slots) * 8,
+            POWERVR_USC_CACHE_SLOTS);
    CHECK_EQ(powervr_usc_cache_find(&c, bg, clear), POWERVR_USC_CACHE_SLOTS);
    c.entries[0] = (struct powervr_usc_cache_entry){
       .valid = true, .space = bg, .key = clear,
@@ -2067,6 +2069,10 @@ test_usc_cache_policy(void)
    }
    /* Every slot is pinned: no victim, so the caller uses a private upload. */
    CHECK_EQ(powervr_usc_cache_victim(&c), POWERVR_USC_CACHE_SLOTS);
+   CHECK_EQ(powervr_usc_cache_find(&c, bg, 63), 63);
+   c.entries[63].pins = 0;
+   CHECK_EQ(powervr_usc_cache_victim(&c), 63);
+   c.entries[63].pins = 1;
    /* A pinned oldest entry is skipped, not evicted. */
    c.entries[0].pins = 0;
    CHECK_EQ(powervr_usc_cache_victim(&c), 0);

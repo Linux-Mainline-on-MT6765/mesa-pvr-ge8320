@@ -220,9 +220,10 @@ struct powervr_batch {
    struct powervr_private_memory private_memory[MESA_SHADER_STAGES][2];
 
    /* USC cache slots referenced by this batch, pinned until the batch
-    * completes. One bit per slot of the shared cache.
+    * completes. One bit per slot of the shared 64-slot cache; a multi-emit
+    * render's mip chain needs that capacity.
     */
-   uint32_t usc_cache_slots;
+   uint64_t usc_cache_slots;
 
    /* Visibility counter slot used by this batch, UINT32_MAX when no
     * occlusion query is active. The slot is owned by vis_query until the
