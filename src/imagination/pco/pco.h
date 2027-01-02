@@ -80,6 +80,8 @@ typedef bool (*pco_lower_resources_cb)(nir_shader *nir,
 struct pco_lower_nir_opts {
    /* Whether the input NIR follows Vulkan semantics for nir_opt_access. */
    bool is_vulkan;
+   /* Descriptor layout permits checked UBO reads in the preamble. */
+   bool checked_ubo_layout;
    /* 1x rasterization with bit 0 of the sample mask set and A2C disabled,
     * guaranteed for every use of the shader.
     */

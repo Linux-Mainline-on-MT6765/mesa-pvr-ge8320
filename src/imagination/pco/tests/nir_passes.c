@@ -545,7 +545,7 @@ check_draw_parameters_stay_in_main(void)
 
       pco_data data = { 0 };
       /* Positive control: an otherwise identical uniform can be hoisted. */
-      bool hoisted = pco_nir_opt_preamble(b.shader, &data);
+      bool hoisted = pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_VULKAN);
       CHECK(hoisted == (param == 4));
       CHECK(data.common.uses.preamble == (param == 4));
       ralloc_free(b.shader);
@@ -566,7 +566,7 @@ check_draw_parameters_stay_in_main(void)
                                          .num_slots = 1 });
 
       pco_data data = { 0 };
-      CHECK(pco_nir_opt_preamble(b.shader, &data));
+      CHECK(pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_VULKAN));
       nir_function_impl *pre = nir_shader_get_entrypoint(b.shader)->preamble->impl;
       bool draw_in_preamble = false;
       nir_foreach_block(block, pre) {
@@ -594,7 +594,7 @@ check_draw_parameters_stay_in_main(void)
          nir_store_shared(&b, val, nir_imm_int(&b, 0), .write_mask = 1);
 
       pco_data data = { 0 };
-      CHECK(pco_nir_opt_preamble(b.shader, &data));
+      CHECK(pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_VULKAN));
       CHECK(data.common.uses.preamble);
       ralloc_free(b.shader);
    }
@@ -623,7 +623,7 @@ check_gallium_preamble_cost(void)
       /* Don't schedule a kick just to copy a shared register. Arithmetic
        * using that register and real memory loads are still eligible.
        */
-      CHECK(pco_nir_opt_gallium_preamble(b.shader, &data) == (i != 0));
+      CHECK(pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_GALLIUM) == (i != 0));
       CHECK(data.common.uses.preamble == (i != 0));
       ralloc_free(b.shader);
    }
@@ -662,7 +662,7 @@ check_gallium_vertex_preamble_bounds(bool inline_cb0)
    /* Even as a dependency of uniform arithmetic, an unguarded explicit
     * read or an indirect inline read belongs in main.
     */
-   CHECK(pco_nir_opt_gallium_preamble(b.shader, &data));
+   CHECK(pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_GALLIUM));
    nir_opt_dce(b.shader);
    nir_function_impl *main = nir_shader_get_entrypoint(b.shader);
    unsigned pre_loads = 0, unchecked_loads = 0;
@@ -706,7 +706,7 @@ check_descriptor_vec_stays_const(void)
    nir_frag_store_pco(&b, val, .base = 0);
 
    pco_data data = { 0 };
-   CHECK(pco_nir_opt_preamble(b.shader, &data));
+   CHECK(pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_VULKAN));
    pco_nir_lower_preamble_to_scalar(b.shader);
 
    nir_intrinsic_instr *ssbo = nir_def_as_intrinsic(val);
@@ -719,6 +719,150 @@ check_descriptor_vec_stays_const(void)
          nir_intrinsic_load_preamble);
 
    ralloc_free(b.shader);
+   test_case = NULL;
+}
+
+static bool
+ubo_guarded(nir_intrinsic_instr *intr)
+{
+   nir_block *block = intr->instr.block; nir_cf_node *parent = block->cf_node.parent;
+   if (!parent || parent->type != nir_cf_node_if) return false;
+   nir_if *nif = nir_cf_node_as_if(parent);
+   if (block != nir_if_first_then_block(nif) || block != nir_if_last_then_block(nif)) return false;
+   if (exec_list_is_empty(&nif->else_list) || nir_if_first_else_block(nif) != nir_if_last_else_block(nif)) return false;
+   nir_instr *ci = nir_def_instr(nif->condition.ssa);
+   if (ci->type != nir_instr_type_alu || nir_instr_as_alu(ci)->op != nir_op_inot)
+      return false;
+   nir_instr *ni = nir_def_instr(nir_instr_as_alu(ci)->src[0].src.ssa);
+   if (ni->type != nir_instr_type_intrinsic) return false;
+   nir_intrinsic_instr *is_null = nir_instr_as_intrinsic(ni);
+   if (is_null->intrinsic != nir_intrinsic_is_null_descriptor ||
+       is_null->src[0].ssa != intr->src[0].ssa) return false;
+   nir_block *eb = nir_if_first_else_block(nif); nir_cf_node *next = nir_cf_node_next(&nif->cf_node);
+   if (!next || next->type != nir_cf_node_block) return false;
+   nir_foreach_phi(phi, nir_cf_node_as_block(next)) {
+      nir_phi_src *ts = nir_phi_get_src_from_block(phi, block);
+      nir_phi_src *es = nir_phi_get_src_from_block(phi, eb);
+      if (ts && es && ts->src.ssa == &intr->def &&
+          nir_src_is_zero(es->src) &&
+          (nir_def_instr(es->src.ssa)->block == eb ||
+           exec_list_is_empty(&eb->instr_list)))
+         return true;
+   }
+   return false;
+}
+static void
+check_guarded_ubo_nir(nir_shader *nir, bool expect_pre)
+{
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   nir_function_impl *pre = entry->preamble ? entry->preamble->impl : NULL;
+   unsigned el = 0, pl = 0, sizes = 0, ps = 0, nulls = 0;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) { nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_is_null_descriptor) ++nulls;
+            else if (intr->intrinsic == nir_intrinsic_get_ubo_size) {
+               CHECK(ubo_guarded(intr)); ++sizes; ps += impl == pre;
+            } else if (intr->intrinsic == nir_intrinsic_load_ubo) {
+               CHECK(ubo_guarded(intr));
+               if (impl == pre) ++pl; else if (impl == entry) ++el;
+            }
+         }
+      }
+   }
+   CHECK(sizes >= 1 && nulls >= 1); if (expect_pre) CHECK(pre && pl == 4 && ps >= 1 && el == 0);
+   else CHECK(pl == 0 && el == 4);
+}
+static void
+check_guarded_ubo_lower(pco_ctx *ctx)
+{
+   for (unsigned demote = 0; demote < 2; ++demote) {
+      test_case = demote ? "guarded_ubo_lower_demote" : "guarded_ubo_lower";
+      pco_binding_data binding = { .used = true,
+         .range = { .start = 0, .count = 4, .stride = 4 } };
+      pco_data data = { 0 };
+      data.common.robust_buffer_access = data.common.null_descriptor = true;
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .used = true, .binding_count = 1, .bindings = &binding };
+      data.fs.outputs[FRAG_RESULT_DATA0].count = 4;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_nir_options(),
+                                                     "guarded_ubo_lower");
+      b.shader->info.internal = false;
+      nir_def *idx = nir_vulkan_resource_index(&b, 3, 32,
+         nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *desc3 = nir_load_vulkan_descriptor(&b, 3, 32, idx,
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *desc = nir_trim_vector(&b, desc3, 2);
+      if (demote)
+         nir_demote(&b);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *size = nir_get_ubo_size(&b, 32, desc);
+         nir_def *off = nir_bcsel(&b,
+            nir_ult(&b, nir_imm_int(&b, 4 * i + 3), size),
+            nir_imm_int(&b, 4 * i), nir_imm_int(&b, 0));
+         nir_def *u = nir_load_ubo(&b, 1, 32, desc, off,
+                                   .align_mul = 4, .range = 4);
+         nir_frag_store_pco(&b, u, .base = i);
+      }
+      pco_preprocess_nir(ctx, b.shader, &data);
+      const struct pco_lower_nir_opts opts = {
+         .is_vulkan = true,
+         .checked_ubo_layout = true,
+      };
+      CHECK(pco_lower_nir_with_abi(ctx, b.shader, &data, &opts));
+      nir_validate_shader(b.shader, test_case);
+      check_guarded_ubo_nir(b.shader, !demote);
+      ralloc_free(b.shader);
+   }
+   test_case = NULL;
+}
+
+static void
+check_guarded_ubo_preamble(pco_ctx *ctx)
+{
+   for (unsigned k = 0; k < 3; ++k) {
+      test_case = k == 0 ? "guarded_ubo" : k == 1 ? "guarded_ubo_if" : "guarded_ubo_after_if";
+      pco_binding_data binding = { .used = true,
+         .range = { .start = 0, .count = 4, .stride = 4 } };
+      pco_data data = { 0 }; data.common.robust_buffer_access = data.common.null_descriptor = true;
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .used = true, .binding_count = 1, .bindings = &binding };
+      data.fs.outputs[FRAG_RESULT_DATA0].count = 4;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, pco_nir_options(), "guarded_ubo");
+      b.shader->info.internal = false;
+      if (k) nir_push_if(&b, nir_load_front_face(&b, 1));
+      if (k == 2) { nir_frag_store_pco(&b, nir_imm_int(&b, 0), .base = 0); nir_pop_if(&b, NULL); }
+      nir_def *desc = nir_imm_ivec2(&b, 0, 0); for (unsigned i = 0; i < 4; ++i) {
+         nir_def *size = nir_get_ubo_size(&b, 32, desc);
+         nir_def *off = nir_bcsel(&b, nir_ult(&b, nir_imm_int(&b, 4 * i + 3), size),
+                                  nir_imm_int(&b, 4 * i), nir_imm_int(&b, 0));
+         nir_def *u = nir_load_ubo(&b, 1, 32, desc, off, .align_mul = 4, .range = 4);
+         nir_frag_store_pco(&b, u, .base = i);
+      }
+      if (k == 1) nir_pop_if(&b, NULL);
+      nir_opt_constant_folding(b.shader); nir_opt_cse(b.shader); nir_opt_dce(b.shader);
+      bool hoisted = pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_CHECKED_UBO);
+      CHECK(k == 1 || hoisted);
+      pco_nir_lower_preamble_to_scalar(b.shader);
+      CHECK(pco_nir_lower_null_descriptors(b.shader, pco_nir_lower_null_descriptor_ubo));
+      nir_validate_shader(b.shader, test_case); check_guarded_ubo_nir(b.shader, k != 1);
+      if (k == 0) {
+         data.common.preamble.start = 4; data.common.shareds = 4 + data.common.preamble.count;
+         CHECK(pco_postprocess_nir(ctx, b.shader, &data));
+         pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader); CHECK(shader);
+         unsigned el = 0, pl = 0; pco_foreach_func_in_shader (func, shader)
+            pco_foreach_instr_in_func (instr, func)
+               if (instr->op == PCO_OP_LD) { if (func == pco_entrypoint(shader)) ++el; else ++pl; }
+         pco_process_ir(ctx, shader); pco_encode_ir(ctx, shader);
+         const pco_common_data *common = &pco_shader_data(shader)->common;
+         CHECK(el == 0 && pl == 4); CHECK(common->spilled_temps == 0 && !common->spill_info.count);
+         CHECK(count_igrps(pco_entrypoint(shader)) <= 8); CHECK(common->shareds <= 8);
+      }
+      ralloc_free(b.shader);
+   }
    test_case = NULL;
 }
 
@@ -750,6 +894,8 @@ main(void)
    check_gallium_vertex_preamble_bounds(false);
    check_gallium_vertex_preamble_bounds(true);
    check_descriptor_vec_stays_const();
+   check_guarded_ubo_preamble(ctx);
+   check_guarded_ubo_lower(ctx);
 
    ralloc_free(ctx);
    glsl_type_singleton_decref();

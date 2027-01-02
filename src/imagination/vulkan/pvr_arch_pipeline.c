@@ -3071,6 +3071,33 @@ unsupported:
    return false;
 }
 
+static bool
+pvr_checked_ubo_layout(const struct vk_pipeline_layout *layout,
+                       const pco_data *data, mesa_shader_stage stage)
+{
+   uint64_t dw = data->common.shareds;
+   if (stage == MESA_SHADER_FRAGMENT)
+      dw += data->fs.tile_buffers.count;
+   for (unsigned s = 0; s < layout->set_count; ++s) {
+      if (!layout->set_layouts[s])
+         return false;
+      const struct pvr_descriptor_set_layout *set =
+         vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
+      if (!(set->stage_flags & BITFIELD_BIT(stage)))
+         continue;
+      if (set->dynamic_buffer_count || set->size % sizeof(uint32_t))
+         return false;
+      dw += set->size / sizeof(uint32_t);
+      for (unsigned b = 0; b < set->binding_count; ++b)
+         if (set->bindings[b].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            return false;
+   }
+   /* Reserve half for preamble, system values, alignment, push constants,
+    * blend, auxiliary samplers, scratch and spill state. */
+   return dw <= MIN2(ROGUE_MAX_PIXEL_SHARED_REGISTERS,
+                     ROGUE_MAX_VERTEX_SHARED_REGISTERS) / 2;
+}
+
 /* Compile at pipeline creation so recording cannot introduce compilation or
  * mutate the pipeline. The generic pass has already collected every pair
  * for which a specializable workaround would be emitted.
@@ -3093,6 +3120,8 @@ pvr_compile_native_fs(struct pvr_device *device,
    pco_lower_nir_with_abi(ctx, nir, data,
                           &(const struct pco_lower_nir_opts){
                              .is_vulkan = true,
+                             .checked_ubo_layout = pvr_checked_ubo_layout(
+                                pipeline->base.layout, data, MESA_SHADER_FRAGMENT),
                              .fs_1x_no_a2c = fs_1x_no_a2c,
                              .fs_no_alpha_to_one = fs_no_alpha_to_one,
                              .skip_fixup = pvr_tex_fastpath_check_pair,
@@ -3596,6 +3625,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       struct pco_lower_nir_opts lower_opts = {
          .is_vulkan = true,
+         .checked_ubo_layout = pvr_checked_ubo_layout(
+            layout, &shader_data[stage], stage),
          .fs_1x_no_a2c = fs_1x_no_a2c,
          .fs_no_alpha_to_one = fs_no_alpha_to_one,
       };

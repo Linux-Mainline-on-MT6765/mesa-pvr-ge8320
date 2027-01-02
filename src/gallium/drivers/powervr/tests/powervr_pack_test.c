@@ -3590,7 +3590,7 @@ test_cs_preamble_num_workgroups(void)
    nir_store_global(&b, val, nir_imm_int64(&b, 0x1000), .write_mask = 1);
 
    pco_data data = { 0 };
-   CHECK(pco_nir_opt_preamble(b.shader, &data));
+   CHECK(pco_nir_opt_preamble(b.shader, &data, PCO_PREAMBLE_VULKAN));
    CHECK(data.common.uses.preamble);
    CHECK(data.common.preamble.count > 0);
    ralloc_free(b.shader);
@@ -3603,7 +3603,7 @@ test_cs_preamble_num_workgroups(void)
                     .write_mask = 1);
 
    pco_data data_nw = { 0 };
-   CHECK(!pco_nir_opt_preamble(b_nw.shader, &data_nw));
+   CHECK(!pco_nir_opt_preamble(b_nw.shader, &data_nw, PCO_PREAMBLE_VULKAN));
    CHECK(!data_nw.common.uses.preamble);
    ralloc_free(b_nw.shader);
 }

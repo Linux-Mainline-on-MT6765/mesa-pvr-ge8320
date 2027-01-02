@@ -161,8 +161,29 @@ is_load_num_workgroups(UNUSED nir_builder *b,
    return intr->intrinsic == nir_intrinsic_load_num_workgroups;
 }
 
-static bool opt_preamble(nir_shader *shader, pco_data *data, bool gallium)
+static bool
+checked_ubo_can_move(const nir_instr *instr, UNUSED const void *data)
 {
+   if (instr->type != nir_instr_type_intrinsic)
+      return true;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_get_ubo_size &&
+       intr->intrinsic != nir_intrinsic_load_ubo)
+      return true;
+
+   return intr->src[0].ssa->num_components == 2 &&
+          nir_src_is_const(intr->src[0]) &&
+          nir_src_comp_as_uint(intr->src[0], 1) == 0 &&
+          !nir_intrinsic_access(intr) &&
+          instr->block->cf_node.parent->type == nir_cf_node_function;
+}
+
+bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data,
+                          enum pco_preamble_mode mode)
+{
+   const bool gallium = mode == PCO_PREAMBLE_GALLIUM;
+
    /* Compute preambles run before num_workgroups is populated. */
    if (shader->info.stage == MESA_SHADER_COMPUTE &&
        nir_shader_intrinsics_pass(shader,
@@ -188,6 +209,8 @@ static bool opt_preamble(nir_shader *shader, pco_data *data, bool gallium)
                               ? vertex_can_move : NULL,
       .cb_data = gallium ? &data->common : NULL,
    };
+   if (mode == PCO_PREAMBLE_CHECKED_UBO)
+      options.can_move_instr_cb = checked_ubo_can_move;
 
    unsigned size[nir_preamble_num_classes] = { 0u };
    bool progress = false;
@@ -205,16 +228,6 @@ static bool opt_preamble(nir_shader *shader, pco_data *data, bool gallium)
    };
 
    return true;
-}
-
-bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
-{
-   return opt_preamble(shader, data, false);
-}
-
-bool pco_nir_opt_gallium_preamble(nir_shader *shader, pco_data *data)
-{
-   return opt_preamble(shader, data, true);
 }
 
 static bool lower_vec_load_preamble(nir_builder *b, nir_intrinsic_instr *intr)

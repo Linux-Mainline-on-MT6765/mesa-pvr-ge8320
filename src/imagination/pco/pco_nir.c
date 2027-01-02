@@ -1185,11 +1185,23 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       data->cs.global_shmem = true;
    }
 
+   const bool preamble_on =
+      PCO_DEBUG(PREAMBLE) ||
+      (opts->is_vulkan && (pco_ctx_perf_options(ctx) & PCO_PERF_PREAMBLE));
+   bool late_ubo = opts->is_vulkan && opts->checked_ubo_layout &&
+      !opts->lower_resources && !internal && preamble_on &&
+      data->common.null_descriptor && data->common.robust_buffer_access &&
+      (nir->info.stage == MESA_SHADER_VERTEX ||
+       (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.fs.uses_discard));
+
    if (data->common.null_descriptor) {
       NIR_PASS(_,
                nir,
                pco_nir_lower_null_descriptors,
-               pco_nir_lower_null_descriptor_all);
+               late_ubo
+                  ? (pco_nir_lower_null_descriptor_all &
+                     ~pco_nir_lower_null_descriptor_ubo)
+                  : pco_nir_lower_null_descriptor_all);
    }
 
    if (opts->lower_resources)
@@ -1330,19 +1342,30 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
    }
 
+   if (late_ubo && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (data->fs.uses.demote || nir->info.fs.uses_discard)) {
+      NIR_PASS(_, nir, pco_nir_lower_null_descriptors,
+               pco_nir_lower_null_descriptor_ubo);
+      late_ubo = false;
+   }
+
    /* The early reassociating preamble path is Vulkan-only; Gallium enables
     * its graphics preambles later, after resource lowering, and rejects
     * preamble artifacts in its linked disk cache.
     */
-   const bool preamble_on =
-      PCO_DEBUG(PREAMBLE) ||
-      (opts->is_vulkan && (pco_ctx_perf_options(ctx) & PCO_PERF_PREAMBLE));
    if (!nir->info.internal && preamble_on && !gallium) {
       NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_scalar_math |
                                             nir_reassociate_cse_heuristic);
 
-      NIR_PASS(_, nir, pco_nir_opt_preamble, data);
+      NIR_PASS(_, nir, pco_nir_opt_preamble, data,
+               late_ubo ? PCO_PREAMBLE_CHECKED_UBO : PCO_PREAMBLE_VULKAN);
       NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
+      /* Perform the same guard in the implementation that will execute each
+       * load/size; never transport a precomputed value across it. Not
+       * conditional on extraction progress. */
+      if (late_ubo)
+         NIR_PASS(_, nir, pco_nir_lower_null_descriptors,
+                  pco_nir_lower_null_descriptor_ubo);
    }
 
    if (data->common.uses.usclib) {
@@ -1399,7 +1422,7 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
        !nir->info.num_images && !nir->info.writes_memory &&
        !nir->scratch_size && !data->common.scratch &&
        !data->common.native_image_mask) {
-      NIR_PASS(_, nir, pco_nir_opt_gallium_preamble, data);
+      NIR_PASS(_, nir, pco_nir_opt_preamble, data, PCO_PREAMBLE_GALLIUM);
       NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
    }
 
